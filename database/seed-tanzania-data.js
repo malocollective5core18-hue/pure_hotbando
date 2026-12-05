@@ -4,6 +4,14 @@
  */
 
 const db = require('../config/database');
+const { encrypt } = require('../utils/encryption');
+
+if (process.env.NODE_ENV === 'production') throw new Error('Demo location/router seeding is disabled in production.');
+const seedRouterPassword = process.env.SEED_ROUTER_PASSWORD;
+if (!seedRouterPassword || seedRouterPassword.length < 16) {
+    throw new Error('Set SEED_ROUTER_PASSWORD to a unique value of at least 16 characters before seeding.');
+}
+const encryptedSeedRouterPassword = encrypt(seedRouterPassword);
 
 const tanzaniaLocations = [
     // Dar es Salaam - Universities
@@ -234,11 +242,11 @@ async function seedData() {
                 try {
                     await db.execute(
                         `INSERT INTO mikrotiks (router_id, router_name, location, location_id, host, port, user, password, ssid, status, is_active, created_at, updated_at)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 1, NOW(), NOW())
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', 1, NOW(), NOW())
                          ON DUPLICATE KEY UPDATE
                             router_name = VALUES(router_name),
                             location_id = VALUES(location_id)`,
-                        [routerId, routerName, location.city, location.id, wireguardIP, template.port, 'admin', 'admin123', template.ssid]
+                        [routerId, routerName, location.city, location.id, wireguardIP, template.port, 'hotbando-seed', encryptedSeedRouterPassword, template.ssid]
                     );
                     console.log(`  ✅ ${routerName} (${wireguardIP})`);
                     routerCount++;

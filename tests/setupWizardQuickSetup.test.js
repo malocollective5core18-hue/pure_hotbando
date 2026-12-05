@@ -47,7 +47,7 @@ describe('setup wizard quick-setup verification contract', () => {
 
         const response = await request(app)
             .post('/api/setup-wizard/quick-setup/RT-001')
-            .send({ serverIP: '10.7.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
+            .send({ host: '10.7.0.4', user: 'operator-api', password: 'router-secret-from-operator', radiusSecret: 'radius-secret-from-operator', serverIP: '10.7.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
 
         expect(response.status).toBe(200);
         expect(response.body).toMatchObject({ success: false, step: 5 });
@@ -72,9 +72,18 @@ describe('setup wizard quick-setup verification contract', () => {
 
         const response = await request(app)
             .post('/api/setup-wizard/quick-setup/RT-001')
-            .send({ serverIP: '10.7.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
+            .send({ host: '10.7.0.4', user: 'operator-api', password: 'router-secret-from-operator', radiusSecret: 'radius-secret-from-operator', serverIP: '10.7.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
 
         expect(response.body.success).toBe(true);
         expect(response.body.verification.configured).toBe(true);
+    });
+
+    test('refuses quick setup without operator-supplied router credentials', async () => {
+        const response = await request(app)
+            .post('/api/setup-wizard/quick-setup/RT-001')
+            .send({ serverIP: '10.7.0.1', radiusSecret: 'radius-secret-from-operator' });
+        expect(response.status).toBe(400);
+        expect(routerManager.registerVerifiedRouter).not.toHaveBeenCalled();
+        expect(routerManager.configureRouter).not.toHaveBeenCalled();
     });
 });

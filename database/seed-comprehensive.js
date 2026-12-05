@@ -5,12 +5,25 @@
 
 const db = require('../config/database');
 const bcrypt = require('bcryptjs');
+const { encrypt } = require('../utils/encryption');
+require('dotenv').config();
 
 async function seedComprehensive() {
     console.log('🌱 Starting comprehensive database seeding...\n');
 
+    if (process.env.NODE_ENV === 'production') throw new Error('Sample data seeding is disabled in production.');
+    const seedPassword = process.env.SEED_PASSWORD;
+    const seedRouterPassword = process.env.SEED_ROUTER_PASSWORD;
+    if (!seedPassword || Buffer.byteLength(seedPassword, 'utf8') < 12 || Buffer.byteLength(seedPassword, 'utf8') > 72) {
+        throw new Error('Set SEED_PASSWORD to a unique value between 12 and 72 UTF-8 bytes before seeding.');
+    }
+    if (!seedRouterPassword || seedRouterPassword.length < 16) {
+        throw new Error('Set SEED_ROUTER_PASSWORD to a unique value of at least 16 characters before seeding.');
+    }
+    const encryptedSeedRouterPassword = encrypt(seedRouterPassword);
+
     try {
-        const hashedPassword = await bcrypt.hash('password123', 12);
+        const hashedPassword = await bcrypt.hash(seedPassword, 12);
 
         // ========================================
         // 1. PACKAGES - Internet Packages
@@ -69,10 +82,10 @@ async function seedComprehensive() {
         // ========================================
         console.log('\n🔌 Seeding mikrotiks...');
         const routers = [
-            { router_id: 'ROUTER_DAR_001', router_name: 'Dar es Salaam - Mlimani', host: '192.168.1.1', port: 8728, user: 'admin', password: 'admin123', location_name: 'Dar es Salaam - Mlimani City', ssid: 'HotBando-Mlimani', status: 'online' },
-            { router_id: 'ROUTER_MWANZA_001', router_name: 'Mwanza - City Center', host: '192.168.2.1', port: 8728, user: 'admin', password: 'admin123', location_name: 'Mwanza - Rock City Mall', ssid: 'HotBando-Mwanza', status: 'online' },
-            { router_id: 'ROUTER_ARUSHA_001', router_name: 'Arusha - Safari', host: '192.168.3.1', port: 8728, user: 'admin', password: 'admin123', location_name: 'Arusha - Clock Tower', ssid: 'HotBando-Arusha', status: 'online' },
-            { router_id: 'ROUTER_DODOMA_001', router_name: 'Dodoma - Central', host: '192.168.4.1', port: 8728, user: 'admin', password: 'admin123', location_name: 'Dodoma - Univ of Dodoma', ssid: 'HotBando-Dodoma', status: 'offline' }
+            { router_id: 'ROUTER_DAR_001', router_name: 'Dar es Salaam - Mlimani', host: '192.168.1.1', port: 8728, user: 'hotbando-seed', password: encryptedSeedRouterPassword, location_name: 'Dar es Salaam - Mlimani City', ssid: 'HotBando-Mlimani', status: 'offline' },
+            { router_id: 'ROUTER_MWANZA_001', router_name: 'Mwanza - City Center', host: '192.168.2.1', port: 8728, user: 'hotbando-seed', password: encryptedSeedRouterPassword, location_name: 'Mwanza - Rock City Mall', ssid: 'HotBando-Mwanza', status: 'offline' },
+            { router_id: 'ROUTER_ARUSHA_001', router_name: 'Arusha - Safari', host: '192.168.3.1', port: 8728, user: 'hotbando-seed', password: encryptedSeedRouterPassword, location_name: 'Arusha - Clock Tower', ssid: 'HotBando-Arusha', status: 'offline' },
+            { router_id: 'ROUTER_DODOMA_001', router_name: 'Dodoma - Central', host: '192.168.4.1', port: 8728, user: 'hotbando-seed', password: encryptedSeedRouterPassword, location_name: 'Dodoma - Univ of Dodoma', ssid: 'HotBando-Dodoma', status: 'offline' }
         ];
 
         for (const router of routers) {

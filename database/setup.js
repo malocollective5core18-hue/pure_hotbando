@@ -105,13 +105,10 @@ async function setupDatabase() {
         console.log(`   ✅ System Settings: ${settings[0].count} records`);
 
         const [admins] = await connection.query("SELECT COUNT(*) as count FROM users WHERE role = 'super_admin'");
-        console.log(`   ✅ Super Admin: ${admins[0].count} account(s)`);
+        console.log(`   ℹ️ Super Admin accounts: ${admins[0].count}; provision explicitly with the secured bootstrap process.`);
 
         console.log('\n🎉 Database setup completed successfully!');
-        console.log('\n📝 Default Admin Credentials:');
-        console.log('   Phone: +255700000000');
-        console.log('   Password: Admin@123');
-        console.log('   ⚠️  Please change the password after first login!\n');
+        console.log('\n📝 No default administrator credentials are created. Provision an administrator explicitly.\n');
 
     } catch (error) {
         console.error('❌ Setup failed:', error.message);

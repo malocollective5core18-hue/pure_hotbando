@@ -179,9 +179,11 @@ router.post('/quick-setup/:routerID', async (req, res) => {
 
         logger.info(`🚀 Starting quick setup for router ${routerID}...`);
 
-        const host = req.body.host || '10.7.0.4';
-        const user = req.body.user || 'admin';
-        const password = req.body.password || 'admin';
+        const host = req.body.host;
+        const user = req.body.user;
+        const password = req.body.password;
+        if (!host || !user || !password) return res.status(400).json({ success: false, message: 'Router host and explicit API credentials are required' });
+        if (!radiusSecret) return res.status(503).json({ success: false, message: 'RADIUS shared secret is not configured; router setup was not started' });
         const physical = await mikrotikDetector.verifyMikrotik(host, 8728, user, password);
         if (!physical.isMikrotik || !physical.serialNumber) {
             return res.status(409).json({ success: false, message: 'Router verification did not return a stable hardware serial', step: 'identity' });
@@ -585,7 +587,8 @@ function getStep7Instructions(routerID) {
 
 async function executeStep1_Register(routerID, config) {
     try {
-        const { host = '192.168.88.1', user = 'admin', password = process.env.MIKROTIK_DEFAULT_PASSWORD || 'admin', routerName, ssid } = config;
+        const { host, user, password, routerName, ssid } = config;
+        if (!host || !user || !password) return { success: false, message: 'Router host and explicit API credentials are required' };
         const physical = await mikrotikDetector.verifyMikrotik(host, config.port || 8728, user, password);
         if (!physical.isMikrotik || !physical.serialNumber) {
             return { success: false, message: 'Router verification did not return a stable hardware serial', instructions: getStep1Instructions(routerID) };
@@ -671,6 +674,8 @@ async function executeStep3_ConfigureHotspot(routerID, config) {
             hotspotNet = process.env.HOTSPOT_SUBNET || '10.5.50.0',
             ssid = 'HotBando-Free-WiFi'
         } = config;
+
+        if (!radiusSecret) return { success: false, message: 'RADIUS shared secret is not configured; no router settings were changed' };
 
         const result = await routerManager.configureRouter(routerID, {
             serverIP,
@@ -839,6 +844,8 @@ async function executeStep6_ConfigureRADIUS(routerID, config) {
             serverIP,
             radiusSecret = process.env.RADIUS_SECRET || ''
         } = config;
+
+        if (!radiusSecret) return { success: false, message: 'RADIUS shared secret is not configured; no router settings were changed' };
 
         if (!serverIP) {
             const isNumericId = /^\d+$/.test(String(routerID));

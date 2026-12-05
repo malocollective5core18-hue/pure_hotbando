@@ -1,9 +1,10 @@
-INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('John Mwangi', '+255711000001', 'john.mwangi@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 1);
-INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Fatima Hassan', '+255711000002', 'fatima.hassan@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'sponsor', 1);
-INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Bank of Tanzania', '+255711000003', 'bof@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'bank_partner', 1);
-INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Franchise Owner', '+255711000004', 'franchise@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 1);
-INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Test Reseller', '+255711000005', 'reseller@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 1);
-INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Test Investor', '+255711000006', 'investor@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 1);
+-- These known-hash demo users are disabled and are only for isolated fixture data.
+INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('John Mwangi', '+255711000001', 'john.mwangi@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 0);
+INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Fatima Hassan', '+255711000002', 'fatima.hassan@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'sponsor', 0);
+INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Bank of Tanzania', '+255711000003', 'bof@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'bank_partner', 0);
+INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Franchise Owner', '+255711000004', 'franchise@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 0);
+INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Test Reseller', '+255711000005', 'reseller@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 0);
+INSERT IGNORE INTO users (name, phone_number, email, password, role, is_active) VALUES ('Test Investor', '+255711000006', 'investor@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 0);
 
 INSERT IGNORE INTO staff (user_id, employee_id, branch_id, department, job_title, employment_type, hire_date, salary, status) VALUES (2, 'EMP-0002', 1, 'Operations', 'Branch Manager', 'full_time', '2024-03-15', 1500000, 'active');
 INSERT IGNORE INTO staff (user_id, employee_id, branch_id, department, job_title, employment_type, hire_date, salary, status) VALUES (3, 'EMP-0003', 5, 'Finance', 'Accountant', 'full_time', '2024-06-01', 1200000, 'active');

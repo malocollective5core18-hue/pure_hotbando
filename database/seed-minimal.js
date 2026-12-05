@@ -5,7 +5,13 @@ require('dotenv').config();
 async function seed() {
     console.log('Seeding minimal test data...\n');
 
-    const hash = await bcrypt.hash(process.env.SEED_PASSWORD || 'password123', 12);
+    if (process.env.NODE_ENV === 'production') throw new Error('Sample data seeding is disabled in production.');
+
+    const seedPassword = process.env.SEED_PASSWORD;
+    if (!seedPassword || Buffer.byteLength(seedPassword, 'utf8') < 12 || Buffer.byteLength(seedPassword, 'utf8') > 72) {
+        throw new Error('Set SEED_PASSWORD to a unique value between 12 and 72 UTF-8 bytes before seeding.');
+    }
+    const hash = await bcrypt.hash(seedPassword, 12);
 
     // 1. Users
     const users = [
@@ -69,12 +75,7 @@ async function seed() {
     }
 
     console.log('\nDone!');
-    console.log('\nCredentials:');
-    console.log('  Admin:      admin@hotbando.com / Admin@123');
-    console.log('  Sponsor:    john@example.com / password123');
-    console.log('  Bank:       jane@bank.co.tz / password123');
-    console.log('  Franchise:  peter@franchise.com / password123');
-    console.log('  Reseller:   (Test Reseller in DB, no email set)');
+    console.log('\nSeeded account passwords come from the operator-provided SEED_PASSWORD.');
     process.exit(0);
 }
 

@@ -93,11 +93,12 @@ router.get('/status', async (req, res) => {
  */
 router.post('/verify', async (req, res) => {
     try {
-        const { ip, port = 8728, user = 'admin', password = '' } = req.body;
+        const { ip, port = 8728, user, password } = req.body;
         
         if (!ip) {
             return res.status(400).json({ success: false, message: 'IP address is required' });
         }
+        if (!user || !password) return res.status(400).json({ success: false, message: 'Router API username and password are required' });
 
         logger.info(`🔍 Verifying ${ip}...`);
         const result = await mikrotikDetector.verifyMikrotik(ip, port, user, password);
@@ -122,8 +123,8 @@ router.post('/quick-setup', async (req, res) => {
         const {
             ip,
             port = 8728,
-            user = 'admin',
-            password = process.env.MIKROTIK_DEFAULT_PASSWORD || 'admin',
+            user,
+            password,
             routerName,
             serverIP,
             radiusSecret = process.env.RADIUS_SECRET || '',
@@ -141,10 +142,12 @@ router.post('/quick-setup', async (req, res) => {
         if (!ip) {
             return res.status(400).json({ success: false, message: 'Router IP is required' });
         }
+        if (!user || !password) return res.status(400).json({ success: false, message: 'Router API username and password are required' });
 
         if (!serverIP) {
             return res.status(400).json({ success: false, message: 'Server IP is required' });
         }
+        if (!radiusSecret) return res.status(503).json({ success: false, message: 'RADIUS shared secret is not configured; router setup was not started' });
 
         logger.info(`🚀 Quick setup for ${ip}...`);
 

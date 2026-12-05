@@ -84,14 +84,14 @@ INSERT INTO asset_categories (name, description, created_at) VALUES
 ('Office Equipment', 'Copiers, projectors, phones', NOW());
 
 -- ==================== SEED SOME USERS (various roles) ====================
--- Passwords are bcrypt hashed 'Admin@123'
+-- Demo accounts are deliberately inactive; set a private password and explicitly activate only in an isolated test database.
 INSERT INTO users (name, phone_number, email, password, role, is_active, created_at) VALUES
-('John Mwangi', '+255711000001', 'john.mwangi@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 1, NOW()),
-('Fatima Hassan', '+255711000002', 'fatima.hassan@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'sponsor', 1, NOW()),
-('Bank of Tanzania', '+255711000003', 'bof@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'bank_partner', 1, NOW()),
-('Franchise Owner', '+255711000004', 'franchise@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 1, NOW()),
-('Test Reseller', '+255711000005', 'reseller@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 1, NOW()),
-('Test Investor', '+255711000006', 'investor@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 1, NOW());
+('John Mwangi', '+255711000001', 'john.mwangi@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 0, NOW()),
+('Fatima Hassan', '+255711000002', 'fatima.hassan@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'sponsor', 0, NOW()),
+('Bank of Tanzania', '+255711000003', 'bof@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'bank_partner', 0, NOW()),
+('Franchise Owner', '+255711000004', 'franchise@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 0, NOW()),
+('Test Reseller', '+255711000005', 'reseller@hotbando.com', '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'franchise_owner', 0, NOW()),
+('Test Investor', '+255711000006', 'investor@hotbando.com', '$2a$10$92IXUNpkjO0rO5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'admin', 0, NOW());
 
 -- Add staff for branches
 INSERT INTO staff (user_id, employee_id, branch_id, department, job_title, employment_type, hire_date, salary, status, created_at) VALUES

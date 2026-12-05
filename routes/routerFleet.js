@@ -10,6 +10,7 @@
  */
 
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const db = require('../config/database');
 const { adminAuth } = require('../middleware/authMiddleware');
@@ -125,7 +126,7 @@ router.post('/mikrotik', async (req, res) => {
 router.post('/register', async (req, res) => {
     try {
         const {
-            routerName, host, port = 8728, user = 'admin', password = '',
+            routerName, host, port = 8728, user = 'admin', password,
             ssid, locationName, latitude, longitude, collectorKey, routerKey
         } = req.body;
         if (!routerName || !host || !collectorKey || !routerKey) {
@@ -154,7 +155,10 @@ router.post('/register', async (req, res) => {
             host,
             port,
             user,
-            password,
+            // Collector-managed routers authenticate through their collector.
+            // Store a unique non-default sentinel until direct API credentials
+            // are supplied by an administrator.
+            password: password || crypto.randomBytes(32).toString('hex'),
             ssid,
             model: board['board-name'] || null
         });

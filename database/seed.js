@@ -13,6 +13,12 @@ require('dotenv').config();
 async function seedDatabase() {
     console.log('🌱 Starting database seeding...\n');
 
+    if (process.env.NODE_ENV === 'production') throw new Error('Sample data seeding is disabled in production.');
+    const seedPassword = process.env.SEED_PASSWORD;
+    if (!seedPassword || Buffer.byteLength(seedPassword, 'utf8') < 12 || Buffer.byteLength(seedPassword, 'utf8') > 72) {
+        throw new Error('Set SEED_PASSWORD to a unique value between 12 and 72 UTF-8 bytes before seeding.');
+    }
+
     try {
         // Check if migration has been run
         console.log('🔍 Checking database schema...');
@@ -27,7 +33,7 @@ async function seedDatabase() {
 
         // 1. Create sample users (only new ones, don't duplicate)
         console.log('👤 Creating sample users...');
-        const hashedPassword = await bcrypt.hash(process.env.SEED_PASSWORD || 'password123', 12);
+        const hashedPassword = await bcrypt.hash(seedPassword, 12);
 
         const users = [
             {
@@ -465,9 +471,7 @@ async function seedDatabase() {
         console.log(`   - Revenue sharing records ready\n`);
 
         console.log('🔑 Test Login Credentials:');
-        console.log('   Sponsor: john@example.com / password123');
-        console.log('   Bank Partner: jane@bank.co.tz / password123');
-        console.log('   Franchise: peter@franchise.com / password123\n');
+        console.log('   Sample accounts use the operator-provided SEED_PASSWORD.\n');
 
         process.exit(0);
 

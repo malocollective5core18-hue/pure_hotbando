@@ -41,11 +41,11 @@ async function inspectWanRoute(conn) {
 /**
  * Register (or update) a router in the database
  */
-async function registerVerifiedRouter({ serialNumber, expectedRouterID, routerName, host, port = 8728, user = 'admin', password = 'admin', ssid = DEFAULT_SSID, model = null, firmware = null }) {
+async function registerVerifiedRouter({ serialNumber, expectedRouterID, routerName, host, port = 8728, user = 'admin', password, ssid = DEFAULT_SSID, model = null, firmware = null }) {
     try {
         const normalizedSerial = normalizeSerial(serialNumber);
-        if (!normalizedSerial || !host) {
-            return { success: false, message: 'A verified physical serial number and host are required' };
+        if (!normalizedSerial || !host || !password) {
+            return { success: false, message: 'A verified physical serial, host, and explicit router password are required' };
         }
         const identity = await resolveRouterIdentity({ serial: serialNumber }, db);
         const routerID = identity.router?.router_id || routerIdFromSerial(serialNumber);
