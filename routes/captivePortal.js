@@ -5,7 +5,6 @@
 
 const express = require('express');
 const router = express.Router();
-const { logoutHotspotSession } = require('../utils/hotspotLogout');
 
 /**
  * Captive Portal Detection Route
@@ -69,14 +68,6 @@ router.get('/status', (req, res) => {
     onWifi: !!req.session.onWifi,
     timestamp: new Date().toISOString()
   });
-});
-
-/**
- * Logout Endpoint
- * Clears user session completely
- */
-router.get('/logout', async (req, res) => {
-  return logoutHotspotSession(req, res);
 });
 
 module.exports = router;

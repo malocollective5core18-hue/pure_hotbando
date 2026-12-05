@@ -54,11 +54,8 @@ describe('hotspot logout identity and lifecycle', () => {
         mikrotikService.removeUserFromRouter.mockResolvedValue(true);
     });
 
-    test.each([
-        ['GET /api/hotspot/logout', 'get', 'hotspot', '/api/hotspot/logout'],
-        ['POST /api/hotspot/logout', 'post', 'hotspot', '/api/hotspot/logout']
-    ])('%s disconnects only current verified MAC, router, and IP', async (_label, method, route, path) => {
-        const response = await request(makeApp(verifiedCurrentSession(), { route }))[method](path)
+    test('POST /api/hotspot/logout disconnects only current verified MAC, router, and IP', async () => {
+        const response = await request(makeApp(verifiedCurrentSession(), { route: 'hotspot' })).post('/api/hotspot/logout')
             .set('x-forwarded-for', '10.0.0.20');
 
         expect(response.status).toBe(200);
@@ -73,9 +70,9 @@ describe('hotspot logout identity and lifecycle', () => {
         ['current MAC missing', { ...verifiedCurrentSession(), mac: null }],
         ['current router missing', { ...verifiedCurrentSession(), routerID: null }],
         ['historical identity only', { hotbando_user: historicalUser }]
-    ])('GET /api/hotspot/logout destroys web session but does not disconnect when %s', async (_case, session) => {
+    ])('POST /api/hotspot/logout destroys web session but does not disconnect when %s', async (_case, session) => {
         const response = await request(makeApp(session))
-            .get('/api/hotspot/logout')
+            .post('/api/hotspot/logout')
             .set('x-forwarded-for', '10.0.0.20');
 
         expect(response.status).toBe(200);
@@ -117,14 +114,11 @@ describe('hotspot logout identity and lifecycle', () => {
         expect(destroy).toHaveBeenCalledTimes(1);
     });
 
-    test('captive portal logout uses verified current identity, not account history', async () => {
+    test('GET logout is no longer a state-changing route', async () => {
         const response = await request(makeApp(verifiedCurrentSession(), { route: 'captive' }))
-            .get('/logout')
-            .set('x-forwarded-for', '10.0.0.20');
-
-        expect(response.status).toBe(200);
-        expect(response.body.success).toBe(true);
-        expect(mikrotikService.removeUserFromRouter).toHaveBeenCalledWith('BB:BB:BB:BB:BB:BB', 'router-b', '10.0.0.20');
+            .get('/logout');
+        expect(response.status).toBe(404);
+        expect(mikrotikService.removeUserFromRouter).not.toHaveBeenCalled();
     });
 
     test('session destruction errors are surfaced as logout failure', async () => {

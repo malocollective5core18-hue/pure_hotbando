@@ -2,10 +2,11 @@ const express = require('express');
 const router = express.Router();
 const resellerController = require('../controllers/resellerController');
 const { resellerAuth } = require('../middleware/authMiddleware');
+const { authRateLimit } = require('../middleware/security');
 
 // Public routes
-router.post('/register', (req, res) => resellerController.register(req, res));
-router.post('/login', (req, res) => resellerController.login(req, res));
+router.post('/register', authRateLimit, (req, res) => resellerController.register(req, res));
+router.post('/login', authRateLimit, (req, res) => resellerController.login(req, res));
 
 // Protected routes — reseller session
 router.use(resellerAuth);

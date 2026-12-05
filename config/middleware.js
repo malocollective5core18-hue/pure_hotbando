@@ -2,8 +2,11 @@ const express = require('express');
 const session = require('express-session');
 const MySQLStore = require('express-mysql-session')(session);
 const db = require('./database');
+const { validateProductionSecrets } = require('../utils/authSecurity');
+const { sessionOptions } = require('./session');
 
 module.exports = function(app) {
+    validateProductionSecrets();
     // Session store
     const sessionStore = new MySQLStore({
         expiration: 86400000,
@@ -25,15 +28,7 @@ module.exports = function(app) {
 
     // Session middleware
     app.use(session({
-        key: 'hotbando_session',
-        secret: process.env.SESSION_SECRET || 'hotbando-secret-key-2025',
-        store: sessionStore,
-        resave: false,
-        saveUninitialized: false,
-        cookie: {
-            maxAge: 24 * 60 * 60 * 1000, // 24 hours
-            secure: false
-        }
+        ...sessionOptions(sessionStore)
     }));
 
     // Client IP middleware

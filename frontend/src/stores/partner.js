@@ -35,7 +35,7 @@ export const usePartnerStore = defineStore('partner', () => {
   }
 
   async function logout() {
-    await api.get('/logout')
+    await api.post('/logout', {})
     user.value = null
   }
 

@@ -1,5 +1,6 @@
 const db = require('../config/database');
 const bcrypt = require('bcryptjs');
+const { validatePassword } = require('../utils/authSecurity');
 
 class PartnerController {
   async register(req, res) {
@@ -15,8 +16,8 @@ class PartnerController {
       if (!phone || !/^[0-9]{9,15}$/.test(phone.replace(/\+/g, ''))) {
         return res.status(400).json({ success: false, message: 'Invalid phone number' });
       }
-      if (!password || password.length < 6) {
-        return res.status(400).json({ success: false, message: 'Password must be at least 6 characters' });
+      if (!validatePassword(password)) {
+        return res.status(400).json({ success: false, message: 'Password must be 12 to 72 UTF-8 bytes' });
       }
 
       const cleanPhone = phone.startsWith('+') ? phone : (phone.startsWith('255') ? '+' + phone : '+255' + phone.replace(/^0+/, ''));
@@ -28,7 +29,7 @@ class PartnerController {
         return res.status(400).json({ success: false, message: 'User already exists' });
       }
 
-      const hashedPassword = await bcrypt.hash(password, 10);
+      const hashedPassword = await bcrypt.hash(password, 12);
       let role = 'reseller';
       if (type === 'franchiser' || type === 'franchise') role = 'franchise_owner';
       else if (type === 'partner' || type === 'bank') role = 'bank_partner';

@@ -4,6 +4,7 @@
 const express = require('express');
 const db = require('../config/database');
 const router = express.Router();
+const { validatePassword } = require('../utils/authSecurity');
 
 const str = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
 const num = (v) => Number(v || 0);
@@ -447,9 +448,9 @@ router.post('/resellers/:id/update', async (req, res) => {
     }
     if (b.password) {
       const pw = String(b.password);
-      if (pw.length < 8 || pw.length > 72) return res.status(400).json({ error: 'Password must be 8-72 characters' });
+      if (!validatePassword(pw)) return res.status(400).json({ error: 'Password must be 12-72 bytes' });
       let bcrypt; try { bcrypt = require('bcryptjs'); } catch (_) { bcrypt = require('bcrypt'); }
-      sets.push('password = ?'); vals.push(await bcrypt.hash(pw, 10));
+      sets.push('password = ?'); vals.push(await bcrypt.hash(pw, 12));
     }
     if (b.status !== undefined) {
       if (!['active', 'suspended'].includes(b.status)) return res.status(400).json({ error: 'Status must be active or suspended' });

@@ -4,6 +4,7 @@
 const express = require('express');
 const db = require('../config/database');
 const router = express.Router();
+const { validatePassword } = require('../utils/authSecurity');
 
 const actor = (req) => (req.user && req.user.id) || null;
 const num = (v) => Number(v || 0);
@@ -136,7 +137,7 @@ router.post('/resellers', async (req, res) => {
     const password = String(req.body.password || '');
     if (name.length < 2 || name.length > 100) return res.status(400).json({ error: 'Name must be 2-100 characters' });
     if (!phone) return res.status(400).json({ error: 'Phone must look like 2557XXXXXXXX or 07XXXXXXXX' });
-    if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    if (!validatePassword(password)) return res.status(400).json({ error: 'Password must be 12-72 bytes' });
     const [dup] = await db.execute('SELECT id FROM users WHERE phone_number = ? LIMIT 1', [phone]);
     if (dup.length) return res.status(409).json({ error: 'A user with this phone already exists' });
     if (email) {
@@ -145,7 +146,7 @@ router.post('/resellers', async (req, res) => {
     }
     let bcrypt;
     try { bcrypt = require('bcryptjs'); } catch (_) { bcrypt = require('bcrypt'); }
-    const hash = await bcrypt.hash(password, 10);
+    const hash = await bcrypt.hash(password, 12);
 
     const id = await withTx(async (c) => {
       const uid = await insertRow(c, 'users', {

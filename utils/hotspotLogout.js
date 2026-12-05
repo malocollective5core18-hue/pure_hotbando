@@ -62,6 +62,7 @@ async function logoutHotspotSession(req, res, message = 'Logged out successfully
             console.error('[hotspot-logout] Web session destruction failed');
             return res.status(500).json({ success: false, error: 'Logout failed' });
         }
+        res.clearCookie('hotbando.sid', { path: '/', httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' || process.env.COOKIE_SECURE === 'true' });
         return res.json({ success: true, message, routerDisconnectStatus });
     });
 }

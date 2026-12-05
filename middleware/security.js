@@ -101,7 +101,7 @@ const rateLimit = (options = {}) => {
         try {
             if (typeof options.key === 'function') {
                 const k = options.key(req);
-                if (k) identifier = identifier + '|' + String(k).toLowerCase();
+                if (k) identifier = identifier + '|' + String(k).trim().toLowerCase();
             }
         } catch (_) {}
         const now = Date.now();
@@ -306,7 +306,7 @@ module.exports = {
 // generous per-account bucket + firm per-IP ceiling against spraying.
 const authAccount = (idField) => rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 30,
+    max: 10,
     key: (req) => (req.body && (req.body[idField] || req.body.phone_number || req.body.email)) || ''
 });
 // Several customers may authenticate from one hotspot public IP. Keep

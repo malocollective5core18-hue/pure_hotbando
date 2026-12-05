@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs');
 const MIN_RESELLER_SALE_PRICE = 500;
 const WITHDRAWAL_FEE_RATE = 0.10;
 const { normalizePhone } = require('../services/withdrawalPayouts');
+const { validatePassword, establishAuthenticatedSession } = require('../utils/authSecurity');
 
 const PACKAGE_VALUES = {
   'MASAA 6': { id: 1, price: 500 },
@@ -27,8 +28,8 @@ class ResellerController {
       if (!phone || !/^[0-9]{9,15}$/.test(phone)) {
         return res.status(400).json({ success: false, message: 'Namba ya simu sio sahihi' });
       }
-      if (!password || password.length < 6) {
-        return res.status(400).json({ success: false, message: 'Neno la siri linahitajika (angalau herufi 6)' });
+      if (!validatePassword(password)) {
+        return res.status(400).json({ success: false, message: 'Neno la siri liwe na herufi 12 hadi 72 bytes' });
       }
 
       const [existingUsers] = await db.execute(
@@ -58,7 +59,7 @@ class ResellerController {
       const [resellerRows] = await db.execute('SELECT * FROM resellers WHERE user_id = ?', [userId]);
       const reseller = resellerRows[0];
 
-      req.session.reseller_user = {
+      await establishAuthenticatedSession(req, 'reseller_user', {
         id: userId,
         name: name.trim(),
         email,
@@ -67,7 +68,7 @@ class ResellerController {
         reseller_id: reseller.id,
         location: location || null,
         login_time: new Date()
-      };
+      });
 
       return res.json({
         success: true,
@@ -120,7 +121,7 @@ class ResellerController {
 
       const reseller = resellerRows[0];
 
-      req.session.reseller_user = {
+      await establishAuthenticatedSession(req, 'reseller_user', {
         id: user.id,
         name: user.name,
         email: user.email,
@@ -129,7 +130,7 @@ class ResellerController {
         reseller_id: reseller.id,
         location: user.location,
         login_time: new Date()
-      };
+      });
 
       return res.json({
         success: true,
@@ -685,8 +686,8 @@ class ResellerController {
       if (new_password !== confirm_password) {
         return res.status(400).json({ success: false, message: 'Neno la siri jipya halifanani.' });
       }
-      if (new_password.length < 8) {
-        return res.status(400).json({ success: false, message: 'Neno la siri linapaswa kuwa na herufi angalau 8.' });
+      if (!validatePassword(new_password)) {
+        return res.status(400).json({ success: false, message: 'Neno la siri liwe na herufi 12 hadi 72 bytes.' });
       }
       const [users] = await db.execute('SELECT password FROM users WHERE id = ?', [resellerUserId]);
       if (users.length === 0) {

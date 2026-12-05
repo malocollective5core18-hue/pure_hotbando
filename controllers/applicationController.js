@@ -3,6 +3,7 @@ const logger = require('../utils/logger');
 const clickpesa = require('../utils/clickpesa');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const { validatePassword } = require('../utils/authSecurity');
 
 const APPLICATION_FEES = {
   franchise_owner: 50000,
@@ -43,6 +44,9 @@ exports.submitApplication = async (req, res) => {
     }
     if (!APPLICATION_FEES.hasOwnProperty(role)) {
       return res.status(400).json({ error: 'Aina ya usajili si sahihi' });
+    }
+    if (!validatePassword(password)) {
+      return res.status(400).json({ error: 'Nenosiri liwe na herufi 12 hadi 72 bytes' });
     }
 
     const normalizedPhone = phone.startsWith('255') ? phone : phone.replace(/^0/, '255');

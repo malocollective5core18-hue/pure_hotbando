@@ -41,6 +41,10 @@ const { connectRedis } = require('./config/redis');
 const { securityHeaders, sanitizeBody, rateLimit, csrfProtection } = require('./middleware/security');
 const { setupCollectorTunnel } = require('./utils/collectorTunnel');
 const requestContext = require('./middleware/requestContext');
+const { validateProductionSecrets } = require('./utils/authSecurity');
+const { sessionOptions } = require('./config/session');
+
+validateProductionSecrets();
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -105,25 +109,8 @@ const sessionStore = new MySQLStore({
     expiration: 86400000 // 24 hours
 });
 
-// The captive portal is often reached over plain HTTP (especially through a
-// MikroTik login.html). A hard-coded Secure cookie silently breaks sessions in
-// that case, so only force Secure when both relevant env flags allow it.
-const forceSecureCookies = process.env.COOKIE_SECURE === 'true' && process.env.SESSION_SECURE !== 'false';
-app.use(session({
-    key: 'hotbando_session',
-    secret: process.env.SESSION_SECRET || require('crypto').randomBytes(64).toString('hex'),
-    store: sessionStore,
-    resave: false,
-    saveUninitialized: false,
-    cookie: { 
-        secure: forceSecureCookies ? true : 'auto',
-        httpOnly: process.env.SESSION_HTTP_ONLY !== 'false',
-        maxAge: parseInt(process.env.SESSION_MAX_AGE || '', 10) || 24 * 60 * 60 * 1000,
-        sameSite: 'lax',
-        path: '/'
-    },
-    name: 'hotbando.sid'
-}));
+// Public production sessions require HTTPS; development can use auto-detection.
+app.use(session(sessionOptions(sessionStore)));
 
 // Hotspot and partner clients often share a public IP through NAT/CGNAT.
 // Limit authenticated traffic per account so one busy client cannot throttle
@@ -161,21 +148,7 @@ app.use((req, res, next) => {
     const skipPaths = [
         '/api/clickpesa/webhook',
         '/api/webhooks/clickpesa',
-        '/api/partners/register',
-        '/api/reseller/register',
         '/api/clickpesa/ussd-webhook',
-        '/api/admin/login',
-        '/api/admin/logout',
-        '/api/reseller/login',
-        '/api/reseller/logout',
-        '/api/reseller/withdraw',
-        '/api/hotspot/login',
-        '/api/hotspot/register',
-        '/debug-register',
-        '/debug-simple-login',
-        '/api/login',
-        '/api/logout',
-        '/api/admin/withdrawals',
     ];
     if (skipPaths.some(p => req.path === p || req.path.startsWith(p + '/'))) {
         return next();
@@ -332,8 +305,8 @@ app.get('/api/me', (req, res) => {
 
 // POST /api/login — JSON login for all partner/admin accounts
 app.post('/api/login',
-  rateLimit({ windowMs: 15 * 60 * 1000, max: 30, key: (req) => (req.body && req.body.email) || '' }),
-  rateLimit({ windowMs: 15 * 60 * 1000, max: 1000 }),
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 10, key: (req) => (req.body && req.body.email) || '' }),
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 100 }),
   async (req, res) => {
     try {
         const { email, password } = req.body || {};
@@ -341,9 +314,10 @@ app.post('/api/login',
             return res.status(400).json({ error: 'Email and password are required' });
         }
         const bcrypt = require('bcryptjs');
+        const normalizedEmail = String(email).trim().toLowerCase();
         const [users] = await db.execute(
             'SELECT * FROM users WHERE email = ? AND role IN ("admin","super_admin","sponsor","bank_partner","franchise_owner","reseller","investor") AND is_active = 1',
-            [email]
+            [normalizedEmail]
         );
         if (users.length === 0) {
             return res.status(401).json({ error: 'Invalid email or password' });
@@ -401,8 +375,12 @@ app.post('/api/login',
 });
 
 // POST /api/logout
-app.post('/api/logout', (req, res) => {
-    req.session.destroy(() => res.json({ success: true }));
+app.post('/api/logout', async (req, res, next) => {
+    try {
+        if (req.session) await new Promise((resolve, reject) => req.session.destroy(err => err ? reject(err) : resolve()));
+        res.clearCookie('hotbando.sid', { path: '/', httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production' || process.env.COOKIE_SECURE === 'true' });
+        res.json({ success: true });
+    } catch (error) { next(error); }
 });
 
 // Health check endpoint (used by Docker healthcheck)
@@ -475,11 +453,6 @@ app.get('/', (req, res, next) => {
 app.get(['/apply/reseller', '/apply/reseller/*'], serveSPA);
 
 // Debug: registration test
-app.post('/debug-register', async (req, res) => {
-    const debugRegister = require('./utils/debugRegister');
-    await debugRegister(req, res);
-});
-
 // 404 handler — API requests get JSON, browser routes get the Vue app shell.
 app.use((req, res) => {
     if (req.path.startsWith('/api/')) {
@@ -503,18 +476,6 @@ app.use((err, req, res, next) => {
         error_id: errorId,
         request_id: req.requestId
     });
-});
-
-// Debug endpoint for Stanslaus (temporary)
-app.get('/debug-stanslaus', async (req, res) => {
-    const checkStanslaus = require('./utils/checkStanslausEndpoint');
-    await checkStanslaus(req, res);
-});
-
-// Debug endpoint for testing password
-app.get('/debug-test-password', async (req, res) => {
-    const testPassword = require('./utils/testPassword');
-    await testPassword(req, res);
 });
 
 const PORT = process.env.PORT || 3000;

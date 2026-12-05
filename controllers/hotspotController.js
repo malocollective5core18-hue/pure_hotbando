@@ -7,6 +7,7 @@ const Campaign = require('../models/Campaign');
 const { LIVE_AD_SQL, MAX_DAILY_AD_REWARD_BYTES } = require('../utils/adPolicy');
 const { claimPendingGrants } = require('../utils/pendingGrants');
 const { currentPortalIdentity } = require('../utils/hotspotLogout');
+const { validatePassword } = require('../utils/authSecurity');
 
 // Utility functions
 function normalizePhoneNumber(raw) {
@@ -334,8 +335,8 @@ const hotspotController = {
                 errors.phone_number = 'Namba ya simu inapaswa kuwa na tarakimu 10 na kuanza na 0.';
             }
             
-            if (!password || password.length < 6) {
-                errors.password = 'Neno siri linapaswa kuwa na angalau tarakimu 6.';
+            if (!validatePassword(password)) {
+                errors.password = 'Neno siri liwe na herufi 12 hadi 72 bytes.';
             }
             
             if (password !== password_confirm) {
@@ -1721,6 +1722,10 @@ const hotspotController = {
     async resetPassword(req, res) {
         try {
             const { phone_number, old_password, new_password } = req.body;
+
+            if (!validatePassword(new_password)) {
+                return res.status(400).json({ success: false, message: 'Neno siri liwe na herufi 12 hadi 72 bytes.' });
+            }
 
             // Require the caller to be the account owner (no unauthenticated resets)
             const customer = req.session.hotbando_user;

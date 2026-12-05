@@ -2194,8 +2194,8 @@ async getAdViewsForAnalytics(req, res) {
       if (new_password !== confirm_password) {
         return res.status(400).json({ success: false, message: 'Neno la siri jipya halifanani.' });
       }
-      if (new_password.length < 8) {
-        return res.status(400).json({ success: false, message: 'Neno la siri linapaswa kuwa na herufi angalau 8.' });
+      if (!require('../utils/authSecurity').validatePassword(new_password)) {
+        return res.status(400).json({ success: false, message: 'Neno la siri liwe na herufi 12 hadi 72 bytes.' });
       }
 
       const [users] = await db.execute('SELECT password FROM users WHERE id = ?', [adminId]);

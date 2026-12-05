@@ -6,6 +6,7 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const db = require('../config/database');
 const { rateLimit } = require('../middleware/security');
+const { validatePassword } = require('../utils/authSecurity');
 const router = express.Router();
 
 const str = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
@@ -75,7 +76,7 @@ router.post('/', submitIpLimit, submitPhoneLimit, async (req, res) => {
     if (name.length < 2) return res.status(400).json({ error: 'Andika jina lako kamili' });
     if (!phone) return res.status(400).json({ error: 'Namba ya simu si sahihi (mfano 0712345678)' });
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Barua pepe si sahihi' });
-    if (password.length < 8 || password.length > 72) return res.status(400).json({ error: 'Nenosiri liwe na herufi 8 hadi 72' });
+    if (!validatePassword(password)) return res.status(400).json({ error: 'Nenosiri liwe na herufi 12 hadi 72 bytes' });
     if (!region || !district) return res.status(400).json({ error: 'Chagua mkoa na andika wilaya' });
     if (expected !== null && (!Number.isFinite(expected) || expected < 0 || expected > 100000)) {
       return res.status(400).json({ error: 'Idadi ya wateja si sahihi' });

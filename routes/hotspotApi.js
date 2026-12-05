@@ -353,11 +353,6 @@ router.post('/notifications/read', async (req, res) => {
     }
 });
 
-// Logout (JSON)
-router.get('/logout', async (req, res) => {
-    return logoutHotspotSession(req, res);
-});
-
 // CAPTIVE PORTAL DETECTION ENDPOINTS
 router.get('/captive/generate_204', (req, res) => {
   if (!req.session.hotbando_user) {
