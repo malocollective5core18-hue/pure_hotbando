@@ -264,10 +264,7 @@ node database/setup.js reset
 node database/setup.js check
 ```
 
-**Default Admin Credentials:**
-- Phone: +255700000000
-- Password: Admin@123
-- ⚠️ **CHANGE THIS IMMEDIATELY AFTER FIRST LOGIN!**
+No default administrator credentials are created. Use the one-time operator bootstrap described in `docs/DEPLOYMENT.md`.
 
 ### Step 4: Start the Server
 

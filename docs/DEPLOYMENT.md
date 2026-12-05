@@ -159,16 +159,17 @@ Test from a router later with:
 /radius print
 ```
 
-## Step 7 — Add an admin account
+## Step 7 — Provision the first administrator
 
-The `database/schema.sql` seeds the initial admin
-(`admin@hotbando.com` / `Admin@123`). **Change this password immediately** after
-first login. To create another admin, either use the portal or insert a row with
-a bcrypt hash:
+The schema creates no default administrator. Use the operator-controlled one-time bootstrap script with a unique password of 12–72 UTF-8 bytes. The script only creates a super-admin when none exists. Do not use sample credentials or share the bootstrap secret.
 
 ```bash
-docker compose exec -T db mysql -uroot -p"$DB_ROOT_PASSWORD" hotbando \
-  -e "SELECT id,email FROM admins;"
+BOOTSTRAP_ADMIN_CONFIRM=CREATE_SUPER_ADMIN \
+BOOTSTRAP_ADMIN_EMAIL=admin@example.com \
+BOOTSTRAP_ADMIN_NAME="Platform Administrator" \
+BOOTSTRAP_ADMIN_PHONE=+255700000000 \
+BOOTSTRAP_ADMIN_PASSWORD='<unique-secret-from-a-secret-manager>' \
+node scripts/create-superuser.js
 ```
 
 ## Optional — HTTPS reverse proxy (recommended)

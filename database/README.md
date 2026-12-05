@@ -51,15 +51,7 @@ node database/seed.js
 
 ---
 
-## Test Login Credentials
-
-After seeding, you can login with these accounts:
-
-| Role | Email | Phone | Password |
-|------|-------|-------|----------|
-| **Sponsor** | john@example.com | 0712345678 | password123 |
-| **Bank Partner** | jane@bank.co.tz | 0723456789 | password123 |
-| **Franchise Owner** | peter@franchise.com | 0734567890 | password123 |
+Sample seed accounts share the operator-provided `SEED_PASSWORD`. Never seed production; use a unique value and rotate/delete sample accounts after local testing.
 
 ---
 
