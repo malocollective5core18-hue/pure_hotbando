@@ -9,9 +9,35 @@
 const { Pool } = require('pg');
 const logger = require('../utils/logger');
 
-const connectionString = process.env.DATABASE_URL;
+function resolveConnectionString(env = process.env) {
+    if (!env.DATABASE_URL) return undefined;
+    const url = new URL(env.DATABASE_URL);
+    const sslMode = String(env.DB_SSLMODE || '').toLowerCase();
+    if (sslMode && !url.searchParams.has('sslmode')) url.searchParams.set('sslmode', sslMode);
+    // pg-connection-string currently treats `require` like `verify-full` unless
+    // libpq compatibility is enabled. Supabase's documented require mode
+    // encrypts traffic but does not validate the certificate chain.
+    if (url.searchParams.get('sslmode') === 'require' && !url.searchParams.has('uselibpqcompat')) {
+        url.searchParams.set('uselibpqcompat', 'true');
+    }
+    return url.toString();
+}
+
+const connectionString = resolveConnectionString();
 const sessionTimezone = process.env.DB_SESSION_TIMEZONE || 'Africa/Dar_es_Salaam';
 if (!/^[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)*$/.test(sessionTimezone)) throw new Error('Invalid DB_SESSION_TIMEZONE');
+
+function resolveSslOptions(env = process.env) {
+    const sslMode = String(env.DB_SSLMODE || '').toLowerCase();
+    const sslRequired = env.DB_SSL === 'true' || ['require', 'verify-ca', 'verify-full'].includes(sslMode);
+    if (!sslRequired) return undefined;
+    return {
+        // `require` means encrypt the connection. Certificate verification is
+        // enabled by default; only disable it when explicitly requested.
+        rejectUnauthorized: env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+    };
+}
+
 const pool = new Pool({
     ...(connectionString ? { connectionString } : {
         host: process.env.DB_HOST || 'localhost',
@@ -23,7 +49,7 @@ const pool = new Pool({
     max: Number(process.env.DB_POOL_SIZE || 10),
     idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS || 30000),
     connectionTimeoutMillis: Number(process.env.DB_CONNECT_TIMEOUT_MS || 10000),
-    ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' } : undefined,
+    ssl: connectionString ? undefined : resolveSslOptions(),
     application_name: 'hotbando',
     options: `-c timezone=${sessionTimezone}`,
 });
@@ -205,6 +231,8 @@ const db = {
     end: () => pool.end(),
     pool,
     rewriteSql,
+    resolveSslOptions,
+    resolveConnectionString,
 };
 
 pool.query('SELECT 1').then(() => logger.info('PostgreSQL database connected successfully'))
