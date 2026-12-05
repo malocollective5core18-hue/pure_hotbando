@@ -1,0 +1,22 @@
+node_modules/
+.env
+logs/
+*.log
+.DS_Store
+dist/
+frontend/dist/
+public/uploads/
+coverage/
+tmp/
+.qodo/
+Modelfile
+.aider*
+
+*.rsc
+data/host-arp.txt
+*-summary.md
+backups/
+
+# Never commit deployment-specific environment files
+.env.*
+!.env.example

@@ -1,0 +1,16 @@
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.git/
+.env
+*.md
+logs/
+Dockerfile
+.dockerignore
+tmp/
+public/uploads/
+public/ads/
+
+# Never copy deployment environment files into container images
+.env.*
+!.env.example
