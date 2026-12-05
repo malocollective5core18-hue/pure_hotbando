@@ -99,7 +99,7 @@ async function activatePackage(userId, packageId, amount, extraData = {}, conn =
 async function creditWallet(userId, amount, orderReference, description, executor) {
   // A wallet is created on first deposit; locking the row serializes concurrent credits.
   await executor.execute(
-    'INSERT INTO wallets (user_id, balance, total_deposited) VALUES (?, 0, 0) ON DUPLICATE KEY UPDATE user_id = VALUES(user_id)',
+    'INSERT INTO wallets (user_id, balance, total_deposited) VALUES (?, 0, 0) ON CONFLICT (user_id) DO NOTHING',
     [userId]
   );
   const [walletRows] = await executor.execute('SELECT id, balance FROM wallets WHERE user_id = ? FOR UPDATE', [userId]);
@@ -238,7 +238,7 @@ async function fulfillClickPesaPayment({ orderReference, amount, currency, provi
       logger.info('Router split recorded', { orderReference, router: extra.router_id, hq: split.hq, reseller: split.reseller });
     }
   } catch (e) {
-    if (e && e.code === 'ER_LOCK_DEADLOCK') throw e;
+    if (e && (e.code === 'ER_LOCK_DEADLOCK' || e.code === '40P01')) throw e;
     logger.error('Router split failed (payment still fulfilled)', { orderReference, error: e.message });
   }
 

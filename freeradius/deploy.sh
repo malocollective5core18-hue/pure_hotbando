@@ -1,107 +1,77 @@
 #!/usr/bin/env bash
-# ============================================================================
-# HotBando FreeRADIUS Deployment Script
-# Run this on the FreeRADIUS server to install and configure everything.
-#
-# Usage:
-#   sudo bash freeradius/deploy.sh
-#
-# Prerequisites:
-#   - Ubuntu/Debian server (tested on 22.04+)
-#   - MySQL root credentials (for creating the freeradius DB user)
-#   - HotBando database already running on localhost
-# ============================================================================
+# Install the PostgreSQL-backed FreeRADIUS service on Debian/Ubuntu.
 set -euo pipefail
 
-echo "=== HotBando FreeRADIUS Deployment ==="
-echo ""
+if [ "$(id -u)" -ne 0 ]; then echo 'Run this script with sudo.' >&2; exit 1; fi
+: "${DATABASE_URL:?Set DATABASE_URL from Supabase Connect before applying the schema}"
+: "${DB_HOST:?Set DB_HOST from the same Supabase Connect details}"
+: "${DB_USER:?Set DB_USER from the same Supabase Connect details}"
+: "${DB_PASSWORD:?Set DB_PASSWORD from the same Supabase Connect details}"
+DB_PORT=${DB_PORT:-5432}
+DB_NAME=${DB_NAME:-postgres}
+DB_SSLMODE=${DB_SSLMODE:-require}
+RADIUS_SECRET=${RADIUS_SECRET:?Set a unique shared secret for your MikroTik NAS clients}
+export DB_HOST DB_PORT DB_NAME DB_USER DB_PASSWORD DB_SSLMODE
 
-# -- Config -----------------------------------------------------------------
-FR_USER="freeradius"
-FR_PASS=$(openssl rand -base64 24)
-FR_CONF_DIR="/etc/freeradius/3.0"
-FR_SQL_CONF_DIR="$FR_CONF_DIR/mods-config/sql/main/mysql"
+FR_CONF_DIR=/etc/freeradius/3.0
+FR_SQL_CONF_DIR="$FR_CONF_DIR/mods-config/sql/main/postgresql"
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
-# -- 1. Install FreeRADIUS ---------------------------------------------------
-echo "[1/8] Installing FreeRADIUS + MySQL module..."
+echo '[1/7] Installing FreeRADIUS PostgreSQL and Perl DBI drivers...'
 apt-get update -qq
-apt-get install -y -qq freeradius freeradius-mysql
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq freeradius freeradius-postgresql libdbi-perl libdbd-pg-perl postgresql-client gettext-base
 
-# -- 2. Create DB user -------------------------------------------------------
-echo "[2/8] Creating freeradius MySQL user..."
-mysql -e "
-    CREATE USER IF EXISTS '$FR_USER'@'localhost' IDENTIFIED BY '$FR_PASS';
-    GRANT SELECT, INSERT, UPDATE ON hotbando.* TO '$FR_USER'@'localhost';
-    FLUSH PRIVILEGES;
-"
-echo "  User: $FR_USER / Password: $FR_PASS"
-echo "  SAVE THIS PASSWORD — it goes into the sql module config"
+echo '[2/7] Applying the PostgreSQL schema and RADIUS views...'
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$PROJECT_DIR/database/schema.postgres.sql" >/dev/null
 
-# -- 3. Run SQL views --------------------------------------------------------
-echo "[3/8] Creating SQL views and indexes..."
-mysql hotbando < "$PROJECT_DIR/freeradius/sql-views.sql"
+echo '[3/7] Installing PostgreSQL SQL queries and module configuration...'
+mkdir -p "$FR_SQL_CONF_DIR"
+cp "$PROJECT_DIR/freeradius/sql/postgresql/queries.conf" "$FR_SQL_CONF_DIR/queries.conf"
+envsubst '${DB_HOST} ${DB_PORT} ${DB_NAME} ${DB_USER} ${DB_PASSWORD}' \
+  < "$PROJECT_DIR/freeradius/mods-available/sql" > "$FR_CONF_DIR/mods-available/sql"
 
-# -- 4. Copy configuration files --------------------------------------------
-echo "[4/8] Copying FreeRADIUS config files..."
-
-# SQL module config
-cp "$PROJECT_DIR/freeradius/mods-available/sql" "$FR_CONF_DIR/mods-available/sql"
-sed -i "s/password = \"changeme\"/password = \"$FR_PASS\"/" "$FR_CONF_DIR/mods-available/sql"
-
-# SQL queries
-cp "$PROJECT_DIR/freeradius/sql/mysql/queries.conf" "$FR_SQL_CONF_DIR/queries.conf"
-
-# Site config
+echo '[4/7] Installing the HotBando site, Perl accounting module, and dictionary...'
 cp "$PROJECT_DIR/freeradius/sites-available/hotbando" "$FR_CONF_DIR/sites-available/hotbando"
-
-# Dictionary
+cp "$PROJECT_DIR/freeradius/perl/hotbando_auth.pl" "$FR_CONF_DIR/mods-config/perl/hotbando_auth.pl"
+cp "$PROJECT_DIR/freeradius/perl/HotBandoAccounting.pm" "$FR_CONF_DIR/mods-config/perl/HotBandoAccounting.pm"
+cp "$PROJECT_DIR/freeradius/mods-available/perl" "$FR_CONF_DIR/mods-available/perl"
 cp "$PROJECT_DIR/freeradius/dictionary.hotbando" "$FR_CONF_DIR/dictionary.hotbando"
-if ! grep -q "dictionary.hotbando" "$FR_CONF_DIR/dictionary" 2>/dev/null; then
-    echo '$INCLUDE dictionary.hotbando' >> "$FR_CONF_DIR/dictionary"
-fi
+grep -q 'dictionary.hotbando' "$FR_CONF_DIR/dictionary" || echo '$INCLUDE dictionary.hotbando' >> "$FR_CONF_DIR/dictionary"
+envsubst '${RADIUS_SECRET}' < "$PROJECT_DIR/freeradius/clients.conf" >> "$FR_CONF_DIR/clients.conf"
 
-# Clients (append template)
-cat "$PROJECT_DIR/freeradius/clients.conf" >> "$FR_CONF_DIR/clients.conf"
-
-# -- 5. Enable modules -------------------------------------------------------
-echo "[5/8] Enabling SQL module and hotbando site..."
-
-# Enable SQL module
+echo '[5/7] Enabling SQL, Perl, and the HotBando site...'
 ln -sf "$FR_CONF_DIR/mods-available/sql" "$FR_CONF_DIR/mods-enabled/sql"
-
-# Disable default site, enable hotbando
+ln -sf "$FR_CONF_DIR/mods-available/perl" "$FR_CONF_DIR/mods-enabled/perl"
 rm -f "$FR_CONF_DIR/sites-enabled/default"
 ln -sf "$FR_CONF_DIR/sites-available/hotbando" "$FR_CONF_DIR/sites-enabled/hotbando"
 
-# -- 6. Tune FreeRADIUS for 1M users -----------------------------------------
-echo "[6/8] Tuning FreeRADIUS for scale..."
+# Keep Perl's DBI::Pg connection settings available to systemd as well.
+# A mode-0600 EnvironmentFile avoids putting credentials in the unit file.
+install -d -m 0700 /etc/hotbando
+python3 - <<'PY'
+import os
+from pathlib import Path
 
-# Increase max requests
-sed -i 's/max_requests = 4096/max_requests = 65536/' "$FR_CONF_DIR/radiusd.conf" 2>/dev/null || true
-sed -i 's/max_requests = 16384/max_requests = 65536/' "$FR_CONF_DIR/radiusd.conf" 2>/dev/null || true
+keys = ('DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD', 'DB_SSLMODE')
+def quote(value):
+    if '\n' in value or '\r' in value:
+        raise SystemExit('Database settings may not contain line breaks')
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
-# -- 7. Fix permissions ------------------------------------------------------
-echo "[7/8] Setting permissions..."
-chown -R freerad:freerad "$FR_CONF_DIR"
-chmod 640 "$FR_CONF_DIR/mods-enabled/sql"
+Path('/etc/hotbando/freeradius.env').write_text(''.join(f'{key}={quote(os.environ[key])}\n' for key in keys))
+Path('/etc/hotbando/freeradius.env').chmod(0o600)
+dropin = Path('/etc/systemd/system/freeradius.service.d')
+dropin.mkdir(parents=True, exist_ok=True)
+(dropin / 'hotbando.conf').write_text('[Service]\nEnvironmentFile=/etc/hotbando/freeradius.env\n')
+PY
+systemctl daemon-reload
 
-# -- 8. Restart and verify ---------------------------------------------------
-echo "[8/8] Starting FreeRADIUS..."
+echo '[6/7] Validating FreeRADIUS configuration...'
+export PGSSLMODE="$DB_SSLMODE"
+freeradius -XC
+
+echo '[7/7] Restarting and enabling FreeRADIUS...'
 systemctl restart freeradius
 systemctl enable freeradius
-
-echo ""
-echo "=== Deployment Complete ==="
-echo ""
-echo "  Status: $(systemctl is-active freeradius)"
-echo "  SQL Password: $FR_PASS"
-echo ""
-echo "  Next steps:"
-echo "    1. Test locally:   radtest 0712345678 <password> localhost 0 \$RADIUS_SECRET"
-echo "    2. Add MikroTik routers to $FR_CONF_DIR/clients.conf"
-echo "    3. Configure each MikroTik:"
-echo "       /radius add address=<server-ip> secret=<your-radius-secret> service=hotspot"
-echo "       /radius incoming set accept=yes"
-echo "    4. Check logs:     tail -f /var/log/freeradius/radius.log"
-echo ""
+systemctl is-active --quiet freeradius
+echo 'FreeRADIUS installed. Verify a test authentication and accounting Start/Interim/Stop against Supabase before serving customers.'

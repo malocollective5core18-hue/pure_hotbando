@@ -29,7 +29,7 @@ async function healthCheck() {
     // Session store check
     try {
         const [sessionResult] = await db.execute(
-            'SELECT COUNT(*) as count FROM sessions WHERE expires > UNIX_TIMESTAMP()'
+            'SELECT COUNT(*) as count FROM sessions WHERE expire > NOW()'
         );
         result.checks.sessions = {
             status: 'healthy',

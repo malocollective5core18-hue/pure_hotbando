@@ -90,7 +90,7 @@ async function recordRouterSplit(executor, conn, p) {
     }
     return { recorded: true, hq: s.hq, reseller: s.reseller, repayment: s.repay, percent: s.pct, financing_completed: completed };
   } catch (e) {
-    if (e && e.code === 'ER_LOCK_DEADLOCK') throw e; // whole tx is already rolled back; let the webhook retry
+    if (e && (e.code === 'ER_LOCK_DEADLOCK' || e.code === '40P01')) throw e; // let the outer transaction roll back and retry
     if (useSavepoint) { try { await conn.query('ROLLBACK TO SAVEPOINT router_split'); } catch (_) {} }
     throw e;
   }

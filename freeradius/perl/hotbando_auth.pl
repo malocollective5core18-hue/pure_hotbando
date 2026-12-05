@@ -19,7 +19,7 @@ use lib '/etc/raddb/mods-config/perl';
 use HotBandoAccounting qw(calculate_usage_delta split_allowance_delta);
 
 my $db_host = $ENV{DB_HOST} || 'db';
-my $db_port = $ENV{DB_PORT} || '3306';
+my $db_port = $ENV{DB_PORT} || '5432';
 my $db_name = $ENV{DB_NAME} || 'hotbando';
 my $db_user = $ENV{DB_USER} || 'hotbando';
 my $db_pass = $ENV{DB_PASSWORD} || 'hotbando_pass';
@@ -35,9 +35,9 @@ use constant {
 
 sub _db_connect {
     return DBI->connect(
-        "DBI:mysql:database=$db_name;host=$db_host;port=$db_port",
+        "DBI:Pg:dbname=$db_name;host=$db_host;port=$db_port;sslmode=" . ($ENV{DB_SSLMODE} || 'require'),
         $db_user, $db_pass,
-        { RaiseError => 0, PrintError => 0, mysql_connect_timeout => 3 }
+        { RaiseError => 0, PrintError => 0, connect_timeout => 3 }
     );
 }
 
@@ -115,7 +115,7 @@ sub _load_allowance {
     }
 
     my $sql = "SELECT u.free_bytes, u.paid_bytes_remaining, u.paid_data_limit_bytes,
-                      GREATEST(TIMESTAMPDIFF(SECOND, NOW(), u.usage_until), 0) AS seconds_left,
+                      GREATEST(TRUNC(EXTRACT(EPOCH FROM (u.usage_until - NOW()))), 0)::bigint AS seconds_left,
                       (u.usage_until > NOW() AND (u.paid_data_limit_bytes = 0 OR u.paid_bytes_remaining > 0)) AS paid
                FROM users u
                WHERE $where
@@ -277,9 +277,9 @@ sub _write_connection_log {
 
     if ($status eq 'start') {
         $dbh->do(
-            "INSERT IGNORE INTO user_connection_logs
+            "INSERT INTO user_connection_logs
                 (user_id, mac_address, router_id, ip_address, nas_identity, acct_session_id, session_generation, action, session_duration, bytes_uploaded, bytes_downloaded)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'connect', ?, 0, 0)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'connect', ?, 0, 0) ON CONFLICT DO NOTHING",
             undef, $user_id, ($mac || ''), $router_id, ($nas_ip || undef), $nas_identity, $session_id, $generation, $session_time
         );
     } elsif ($status eq 'interim-update') {
@@ -298,9 +298,9 @@ sub _write_connection_log {
         );
     } elsif ($status eq 'stop') {
         $dbh->do(
-            "INSERT IGNORE INTO user_connection_logs
+            "INSERT INTO user_connection_logs
                 (user_id, mac_address, router_id, ip_address, nas_identity, acct_session_id, session_generation, action, session_duration, bytes_uploaded, bytes_downloaded)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'disconnect', ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'disconnect', ?, ?, ?) ON CONFLICT DO NOTHING",
             undef, $user_id, ($mac || ''), $router_id, ($nas_ip || undef), $nas_identity, $session_id, $generation, $session_time, $output, $input
         );
     }
@@ -355,7 +355,7 @@ sub accounting {
         my $user = _resolve_accounting_user($dbh, $username);
         if ($status eq 'start') {
             $dbh->do(
-                'INSERT IGNORE INTO radius_usage_sessions (nas_identity, acct_session_id) VALUES (?, ?)',
+                'INSERT INTO radius_usage_sessions (nas_identity, acct_session_id) VALUES (?, ?) ON CONFLICT (nas_identity, acct_session_id) DO NOTHING',
                 undef, $nas, $session_id
             );
         }
@@ -434,7 +434,7 @@ sub accounting {
             $session->{input_octets}, $session->{output_octets}, $input, $output
         );
         $dbh->do(
-            "UPDATE radius_usage_sessions SET input_octets = GREATEST(input_octets, ?), output_octets = GREATEST(output_octets, ?), last_accounting_at = NOW(), ended_at = IF(? = 'stop', NOW(), ended_at), last_event_timestamp = ?, last_event_status = ?, last_event_input_octets = ?, last_event_output_octets = ? WHERE nas_identity = ? AND acct_session_id = ?",
+            "UPDATE radius_usage_sessions SET input_octets = GREATEST(input_octets, ?), output_octets = GREATEST(output_octets, ?), last_accounting_at = NOW(), ended_at = CASE WHEN ? = 'stop' THEN NOW() ELSE ended_at END, last_event_timestamp = ?, last_event_status = ?, last_event_input_octets = ?, last_event_output_octets = ? WHERE nas_identity = ? AND acct_session_id = ?",
             undef, $input, $output, $status, $event_timestamp, $status, $input, $output, $nas, $session_id
         );
 

@@ -10,12 +10,12 @@ services:
     environment:
       - NODE_ENV=production
       - DB_HOST=db
-      - DB_NAME=hotbando
+      - DB_NAME=${DB_NAME:-hotbando}
       - REDIS_ENABLED=true
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - TRUST_PROXY=true
-      - DB_PORT=3306
+      - DB_PORT=5432
       - DB_POOL_SIZE=50
       #- COOKIE_SECURE=true
       #- SESSION_SECURE=true
@@ -53,18 +53,17 @@ services:
       - hotbando-net
 
   db:
-    image: mysql:8.0
+    image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      MYSQL_DATABASE: hotbando
-      MYSQL_USER: hotbando
-      MYSQL_PASSWORD: ${DB_PASSWORD}
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root_pass}
+      POSTGRES_DB: ${DB_NAME:-hotbando}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
     volumes:
-      - mysql_data:/var/lib/mysql
-      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/schema.postgres.sql:/docker-entrypoint-initdb.d/01-schema.sql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -106,10 +105,12 @@ services:
     env_file:
       - .env
     environment:
-      - DB_HOST=db
-      - DB_PORT=3306
-      - DB_NAME=hotbando
-      - DB_USER=hotbando
+      - DB_HOST=${RADIUS_DB_HOST:-db}
+      - DB_PORT=${RADIUS_DB_PORT:-5432}
+      - DB_NAME=${RADIUS_DB_NAME:-${DB_NAME:-hotbando}}
+      - DB_USER=${RADIUS_DB_USER:-${DB_USER:-postgres}}
+      - DB_PASSWORD=${RADIUS_DB_PASSWORD:-${DB_PASSWORD}}
+      - DB_SSLMODE=${DB_SSLMODE:-disable}
     depends_on:
       db:
         condition: service_healthy
@@ -142,13 +143,15 @@ services:
       - hotbando-net
 
   backup:
-    image: mysql:8.0
+    image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      MYSQL_HOST: db
-      MYSQL_USER: root
-      MYSQL_PASSWORD: ${DB_ROOT_PASSWORD}
-      MYSQL_DATABASE: hotbando
+      PGHOST: ${DB_HOST:-db}
+      PGPORT: ${DB_PORT:-5432}
+      PGUSER: ${DB_USER:-postgres}
+      PGPASSWORD: ${DB_PASSWORD}
+      PGDATABASE: ${DB_NAME:-hotbando}
+      DATABASE_URL: ${DATABASE_URL:-}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
     volumes:
       - ./scripts/backup.sh:/backup.sh
@@ -161,7 +164,7 @@ services:
       - hotbando-net
 
 volumes:
-  mysql_data:
+  postgres_data:
   redis_data:
   uploads:
   backup_data:

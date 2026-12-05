@@ -1,9 +1,8 @@
 # HotBando FreeRADIUS SQL Module Configuration
 # Place at: /etc/freeradius/3.0/mods-available/sql (or mods-enabled/sql)
 #
-# This connects FreeRADIUS to the existing HotBando MySQL database.
-# The SQL views (radius_radcheck, radius_radreply, etc.) map the HotBando schema
-# to FreeRADIUS-compatible format.
+# Connect FreeRADIUS to the shared HotBando PostgreSQL/Supabase database.
+# The PostgreSQL schema migration creates radius_radcheck/radius_radreply views.
 #
 # For 1M users:
 #   - num_sql_socks: Increase from default 5 to 25 for connection pooling
@@ -12,19 +11,19 @@
 #   - mysql_option: Enable compression for large result sets
 
 sql {
-    driver = "rlm_sql_mysql"
+    driver = "rlm_sql_postgresql"
 
-    # Dialect must be "mysql" for MySQL-specific query syntax
-    dialect = "mysql"
+    dialect = "postgresql"
 
-    # Connection details — point to MySQL (host network or Docker service)
-    server = "db"
-    port = 3306
-    login = "hotbando"
-    password = "hotbando_pass"
+    # These values are substituted by docker-entrypoint.sh. In production use
+    # the host/user/port from Supabase Connect and DB_SSLMODE=require.
+    server = "${DB_HOST}"
+    port = ${DB_PORT}
+    login = "${DB_USER}"
+    password = "${DB_PASSWORD}"
 
-    # Database name (use the same hotbando database)
-    radius_db = "hotbando"
+    # Connect to the database selected in Supabase Connect (or local Compose).
+    radius_db = "${DB_NAME}"
 
     # Connection pooling for 1M users
     num_sql_socks = 25
@@ -42,23 +41,7 @@ sql {
     # Custom queries file — included into this module section so the
     # accounting reference + type queries are picked up by rlm_sql 3.2.
     # ====================================================================
-    $INCLUDE ${modconfdir}/${.:name}/main/mysql/queries.conf
-
-    # ====================================================================
-    # MySQL-specific options
-    # ====================================================================
-    mysql {
-        # Enable compression for large data transfers
-        compression = 1
-
-        # Use TLS if the DB is on a different host
-        # tls {
-        #     ca_file = /etc/ssl/certs/ca-certificates.crt
-        # }
-
-        # Auto-reconnect on connection loss
-        auto_reconnect = yes
-    }
+    $INCLUDE ${modconfdir}/${.:name}/main/postgresql/queries.conf
 
     # ====================================================================
     # Safe characters configuration

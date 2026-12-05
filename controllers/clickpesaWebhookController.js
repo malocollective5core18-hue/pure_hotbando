@@ -182,7 +182,7 @@ exports.handleWebhook = async (req, res) => {
     );
     eventId = insert.insertId;
   } catch (error) {
-    if (error.code !== 'ER_DUP_ENTRY') {
+    if (error.code !== 'ER_DUP_ENTRY' && error.code !== '23505') {
       logger.error('Failed to store ClickPesa webhook event', { eventType, orderRef, error: error.message });
       return res.status(503).json({ error: 'Could not store webhook event' });
     }

@@ -21,7 +21,7 @@ const crypto = require('crypto');
 // The SQL expression keeps the lookup compatible with legacy rows that were
 // stored before the normalized generated column and unique index were added.
 const SERIAL_NORMALIZED_SQL =
-    "UPPER(REGEXP_REPLACE(serial_number, '[^A-Za-z0-9_-]', '')) = ?";
+    "UPPER(REGEXP_REPLACE(serial_number, '[^A-Za-z0-9_-]', '', 'g')) = ?";
 
 class RouterIdentityError extends Error {
     constructor(message, code) {

@@ -1,22 +1,16 @@
 const express = require('express');
 const session = require('express-session');
-const MySQLStore = require('express-mysql-session')(session);
+const PgSession = require('connect-pg-simple')(session);
 const db = require('./database');
 
 module.exports = function(app) {
     // Session store
-    const sessionStore = new MySQLStore({
-        expiration: 86400000,
-        createDatabaseTable: true,
-        schema: {
-            tableName: 'sessions',
-            columnNames: {
-                session_id: 'session_id',
-                expires: 'expires',
-                data: 'data'
-            }
-        }
-    }, db);
+    const sessionStore = new PgSession({
+        pool: db.pool,
+        tableName: 'sessions',
+        createTableIfMissing: true,
+        ttl: 86400,
+    });
 
     // Middleware
     app.use(express.json());

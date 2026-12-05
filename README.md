@@ -2,7 +2,7 @@
 
 **Version:** 2.0
 **Last Updated:** 2025-12-03
-**Status:** Production Ready
+**Status:** PostgreSQL/Supabase migration branch; verify on the target Supabase project before production use.
 
 ## 📋 Table of Contents
 
@@ -24,7 +24,9 @@
 ## 📚 Developer Guides
 
 - **[Deploy to the Cloud (VPS)](docs/DEPLOYMENT.md)** — step-by-step: put the
-  platform on a public VPS with Docker (app, MySQL, FreeRADIUS, Redis, backups).
+  platform on a public VPS with Docker (review its legacy database steps before use).
+- **[Connect to Supabase](docs/SUPABASE_SETUP.md)** — set the PostgreSQL connection,
+  apply the schema, configure FreeRADIUS, and validate the deployment.
 - **[Connect a Fresh MikroTik Router](docs/ROUTER_ONBOARDING.md)** — step-by-step:
   onboard a brand-new MikroTik router through the **Admin Portal**, from adding
   the router to a working captive portal with RADIUS.
@@ -164,7 +166,7 @@ HotBando is a comprehensive WiFi hotspot management platform that provides **fre
 ┌─────────────────────────────────────────────────────────────┐
 │                      DATA LAYER                              │
 ├─────────────────────────────────────────────────────────────┤
-│                    MySQL Database                            │
+│                 PostgreSQL / Supabase                        │
 │  ┌──────────────────────────────────────────────────────┐  │
 │  │  26 Tables: users, campaigns, wallets, locations... │  │
 │  └──────────────────────────────────────────────────────┘  │
@@ -185,9 +187,9 @@ HotBando is a comprehensive WiFi hotspot management platform that provides **fre
 ### Technology Stack
 
 - **Backend**: Node.js + Express.js (JSON API only)
-- **Database**: MySQL 5.7+
+- **Database**: PostgreSQL 17 (Supabase-compatible schema)
 - **Frontend**: Vue 3 + Vite, TailwindCSS, Chart.js
-- **Session Store**: express-mysql-session
+- **Session Store**: connect-pg-simple
 - **Router Integration**: node-routeros (MikroTik API)
 - **Authentication**: Session-based with bcrypt
 
@@ -198,7 +200,7 @@ HotBando is a comprehensive WiFi hotspot management platform that provides **fre
 ### Prerequisites
 
 - Node.js 16+ and npm
-- MySQL 5.7+ or MariaDB 10+
+- Supabase PostgreSQL project or PostgreSQL 17+
 - MikroTik Router (for production)
 - Linux/Windows/Mac OS
 
@@ -217,11 +219,10 @@ npm install
 Create `.env` file:
 
 ```bash
-# Database Configuration
-DB_HOST=localhost
-DB_USER=root
-DB_PASSWORD=your_secure_password
-DB_NAME=hotbando
+# Database Configuration (Supabase Project Settings > Connect)
+DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@db.YOUR_PROJECT_REF.supabase.co:5432/postgres?sslmode=require
+DB_POOL_SIZE=10
+DB_SESSION_TIMEZONE=Africa/Dar_es_Salaam
 
 # Application
 NODE_ENV=development
@@ -254,15 +255,13 @@ SMTP_PASS=
 ### Step 3: Set Up Database
 
 ```bash
-# Run database setup (creates tables + default data)
-node database/setup.js setup
-
-# Or reset database (⚠️ DESTRUCTIVE - deletes all data)
-node database/setup.js reset
-
-# Check database status
-node database/setup.js check
+# Apply PostgreSQL schema to a new/empty database
+npm run db:setup
 ```
+
+The PostgreSQL schema is tracked at `supabase/migrations/20261205000000_initial_schema.sql`. You can apply it using the Supabase SQL Editor, or run `supabase link` followed by `supabase db push` with the Supabase CLI. Use a direct connection URI for servers with IPv6; choose the Supabase session pooler URI if your server only has IPv4. Keep SSL enabled (`sslmode=require`) and keep the database URI out of frontend configuration and Git. `npm run db:setup` also inserts default package/settings rows and a default super-admin account; change its password immediately.
+
+Schema setup does not transfer data from the old MySQL database. The Node.js app, schema, RADIUS views, and Perl accounting DSN now target PostgreSQL, but several legacy MySQL maintenance/migration scripts remain. The FreeRADIUS image built and its runtime connected to local PostgreSQL; authentication and accounting still need verification against the actual Supabase project before production traffic is moved. Configure the RADIUS `DB_*` variables from the same Supabase Connect details; `.env.example` shows the required values.
 
 **Default Admin Credentials:**
 - Phone: +255700000000
@@ -674,7 +673,7 @@ Configure commission rates:
 ## ☁️ Deploy to the Cloud (VPS)
 
 Put the platform on a public server so it is visible on the internet (admin
-portal, hotspot portal, and RADIUS) with one Docker stack: app, MySQL,
+portal, hotspot portal, and RADIUS) with one Docker stack: app, PostgreSQL,
 FreeRADIUS, Redis, and automated backups.
 
 ▶️ **Follow the full guide: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**
@@ -707,7 +706,7 @@ portal + FreeRADIUS auth + accounting).
 
 - [ ] Change default admin password
 - [ ] Set strong `SESSION_SECRET` in .env
-- [ ] Configure MySQL with secure password
+- [ ] Configure Supabase PostgreSQL `DATABASE_URL` and SSL
 - [ ] Set up SSL/TLS (HTTPS)
 - [ ] Configure firewall rules
 - [ ] Set up automated backups
@@ -745,13 +744,8 @@ pm2 save
 ### Database Connection Failed
 
 ```bash
-# Check MySQL is running
-sudo systemctl status mysql
-
-# Test connection
-mysql -u root -p -e "SELECT 1"
-
-# Verify credentials in .env match MySQL
+# Apply/check the Supabase PostgreSQL schema
+npm run db:setup
 ```
 
 ### MikroTik Router Connection Issues
@@ -775,12 +769,12 @@ telnet 10.7.0.4 8728
 node database/setup.js check
 
 # Clear old sessions
-# MySQL: DELETE FROM sessions WHERE expires < UNIX_TIMESTAMP()
+# Session expiry is managed by connect-pg-simple
 ```
 
 ### Low Performance
 
-- Enable MySQL query cache
+- Tune PostgreSQL indexes and connection limits for your Supabase plan
 - Add database indexes (already included in schema)
 - Use connection pooling (already configured)
 - Enable compression for static assets

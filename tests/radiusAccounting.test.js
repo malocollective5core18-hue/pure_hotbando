@@ -8,7 +8,8 @@ const dockerfile = fs.readFileSync(path.join(__dirname, '..', 'freeradius', 'Doc
 const schema = fs.readFileSync(path.join(__dirname, '..', 'database', 'schema.sql'), 'utf8');
 const migration = fs.readFileSync(path.join(__dirname, '..', 'database', 'migrations', '20261203_add_radius_usage_sessions.sql'), 'utf8');
 const lifecycleMigration = fs.readFileSync(path.join(__dirname, '..', 'database', 'migrations', '20261203_harden_radius_session_lifecycle.sql'), 'utf8');
-const sqlQueries = fs.readFileSync(path.join(__dirname, '..', 'freeradius', 'sql', 'mysql', 'queries.conf'), 'utf8');
+const sqlQueries = fs.readFileSync(path.join(__dirname, '..', 'freeradius', 'sql', 'postgresql', 'queries.conf'), 'utf8');
+const postgresSchema = fs.readFileSync(path.join(__dirname, '..', 'database', 'schema.postgres.sql'), 'utf8');
 
 function perlJson(expression) {
   const output = execFileSync('perl', [
@@ -51,6 +52,10 @@ describe('FreeRADIUS accounting invariants', () => {
     expect(authSource).toMatch(/return RLM_MODULE_FAIL;/);
     expect(authSource).toMatch(/HB-RADIUS-ACCOUNTING-001/);
     expect(dockerfile).toMatch(/COPY perl\/HotBandoAccounting\.pm \/etc\/raddb\/mods-config\/perl\/HotBandoAccounting\.pm/);
+    expect(authSource).toContain('DBI:Pg:dbname=');
+    expect(dockerfile).toContain('sql/postgresql/queries.conf');
+    expect(postgresSchema).toContain('CREATE OR REPLACE VIEW radius_radcheck');
+    expect(postgresSchema).toContain('CREATE OR REPLACE VIEW radius_active_sessions');
   });
 
   test('upgrade migration defines the same idempotent per-session table as fresh schema', () => {
@@ -81,7 +86,7 @@ describe('FreeRADIUS accounting invariants', () => {
     expect(authSource).toMatch(/\$session->\{session_generation\}\+\+/);
     expect(authSource).toMatch(/UPDATE user_connection_logs[\s\S]*?session_generation = \? AND action = 'connect'/);
     expect(authSource).toMatch(/status eq 'start' \|\| \$status eq 'interim-update' \|\| \$status eq 'stop'/);
-    expect(authSource).toMatch(/INSERT IGNORE INTO user_connection_logs[\s\S]*?VALUES \(\?, \?, \?, \?, \?, \?, \?, 'connect'/);
+    expect(authSource).toMatch(/INSERT INTO user_connection_logs[\s\S]*?VALUES \(\?, \?, \?, \?, \?, \?, \?, 'connect'[^;]*ON CONFLICT DO NOTHING/);
     expect(sqlQueries).not.toMatch(/%\{(?:NAS-IP-Address|NAS-Identifier|Acct-Session-Id|Calling-Station-Id)/);
     expect(sqlQueries).toMatch(/start\s*\{\s*-query = "SELECT 1"/);
     expect(lifecycleMigration).toContain('uniq_radius_log_session_action');

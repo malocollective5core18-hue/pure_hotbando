@@ -38,7 +38,7 @@ router.get('/plans', async (req, res) => {
       `SELECT p.id, p.name, p.plan_type, p.equipment_list, p.total_price, p.deposit, p.financed_amount,
               p.repayment_percent, p.maintenance_percent, ep.name AS partner_name
        FROM equipment_plans p LEFT JOIN equipment_partners ep ON ep.id = p.partner_id
-       WHERE p.is_active = 1 ORDER BY FIELD(p.plan_type, 'hq_supplied', 'outright', 'financed'), p.total_price`
+       WHERE p.is_active = 1 ORDER BY CASE p.plan_type WHEN 'hq_supplied' THEN 1 WHEN 'outright' THEN 2 WHEN 'financed' THEN 3 ELSE 4 END, p.total_price`
     );
     res.json({
       plans: rows.map(r => ({
@@ -106,7 +106,7 @@ router.post('/', submitIpLimit, submitPhoneLimit, async (req, res) => {
         );
         id = r.insertId;
       } catch (e) {
-        if (e.code !== 'ER_DUP_ENTRY') throw e;
+        if (e.code !== 'ER_DUP_ENTRY' && e.code !== '23505') throw e;
       }
     }
     if (!id) throw new Error('Could not allocate an application reference');

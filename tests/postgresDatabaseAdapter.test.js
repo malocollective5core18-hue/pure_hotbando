@@ -1,0 +1,55 @@
+jest.mock('pg', () => ({
+    Pool: class {
+        on() {}
+        query() { return Promise.resolve({ rows: [] }); }
+        connect() { return Promise.resolve({ query: jest.fn(), release: jest.fn() }); }
+        end() { return Promise.resolve(); }
+    }
+}));
+
+const { rewriteSql } = require('../config/database');
+
+describe('PostgreSQL SQL compatibility adapter', () => {
+    test('converts placeholders and MySQL date/null functions without touching quoted text', () => {
+        const q = rewriteSql("SELECT IFNULL(name, 'NOW(?)'), DATE_SUB(NOW(), INTERVAL ? DAY) FROM users WHERE id = ?", [2, 9]);
+        expect(q.text).toBe("SELECT COALESCE(name, 'NOW(?)'), (CURRENT_TIMESTAMP - ($1 * INTERVAL '1 day')) FROM users WHERE id = $2");
+        expect(q.values).toEqual([2, 9]);
+    });
+
+    test('expands mysql2 object-form insert and update statements safely', () => {
+        expect(rewriteSql('INSERT INTO campaigns SET ?', [{ title: 'Launch', active: 1 }])).toEqual({
+            text: 'INSERT INTO campaigns (title, active) VALUES ($1, $2) RETURNING id',
+            values: ['Launch', 1]
+        });
+        expect(rewriteSql('UPDATE campaigns SET ? WHERE id = ?', [{ active: 1, title: 'Launch' }, 8])).toEqual({
+            text: 'UPDATE campaigns SET active = $1, title = $2 WHERE id = $3',
+            values: [1, 'Launch', 8]
+        });
+    });
+
+    test('supports ignore inserts and rejects ambiguous MySQL upserts', () => {
+        expect(rewriteSql('INSERT IGNORE INTO sessions (session_id) VALUES (?)', ['sid']).text)
+            .toBe('INSERT INTO sessions (session_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id');
+        expect(() => rewriteSql('INSERT INTO t (id) VALUES (?) ON DUPLICATE KEY UPDATE id = VALUES(id)', [1]))
+            .toThrow(/explicit PostgreSQL ON CONFLICT/);
+    });
+
+    test('quotes MySQL router credential column named user for PostgreSQL', () => {
+        expect(rewriteSql('UPDATE mikrotiks SET user = ? WHERE id = ?', ['router-admin', 3]).text)
+            .toMatch(/^UPDATE mikrotiks SET "user"\s*= \$1 WHERE id = \$2$/);
+    });
+
+    test('converts JSON extraction, IF, and timestamp differences', () => {
+        const q = rewriteSql("SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.value')), IF(active = 1, 'yes', 'no'), TIMESTAMPDIFF(MINUTE, started_at, NOW()) FROM t");
+        expect(q.text).toContain("payload::jsonb #>> '{data,value}'");
+        expect(q.text).toContain("CASE WHEN active = 1 THEN 'yes' ELSE 'no' END");
+        expect(q.text).toContain('TRUNC(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - started_at)) / 60)::bigint');
+    });
+
+    test('converts JSON containment, MySQL date formatting, and Unix time', () => {
+        const q = rewriteSql("SELECT JSON_CONTAINS(target_locations, ?), DATE_FORMAT(created_at, '%Y-%m-%d %H:%i'), UNIX_TIMESTAMP() FROM campaigns", ['12']);
+        expect(q.text).toContain('target_locations @> ($1)::jsonb');
+        expect(q.text).toContain("TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI')");
+        expect(q.text).toContain('EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)::bigint');
+    });
+});

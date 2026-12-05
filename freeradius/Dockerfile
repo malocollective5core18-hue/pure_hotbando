@@ -1,5 +1,11 @@
 FROM freeradius/freeradius-server:latest
 
+# The upstream image includes rlm_sql_postgresql; DBI::Pg is needed by the
+# HotBando Perl accounting module.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libdbd-pg-perl \
+    && rm -rf /var/lib/apt/lists/*
+
 # Remove default site, add HotBando site
 RUN rm -f /etc/raddb/sites-enabled/default
 
@@ -7,12 +13,13 @@ RUN rm -f /etc/raddb/sites-enabled/default
 COPY sites-available/hotbando /etc/raddb/sites-available/hotbando
 RUN ln -sf /etc/raddb/sites-available/hotbando /etc/raddb/sites-enabled/hotbando
 
-# Copy SQL module config (MySQL connection)
+# Copy PostgreSQL SQL module config
 COPY mods-available/sql /etc/raddb/mods-available/sql
 RUN ln -sf /etc/raddb/mods-available/sql /etc/raddb/mods-enabled/sql
 
-# Copy custom SQL queries
-COPY sql/mysql/queries.conf /etc/raddb/mods-config/sql/main/mysql/queries.conf
+# Copy PostgreSQL query config
+RUN mkdir -p /etc/raddb/mods-config/sql/main/postgresql
+COPY sql/postgresql/queries.conf /etc/raddb/mods-config/sql/main/postgresql/queries.conf
 
 # Override radiusd.conf to set require_message_authenticator = no
 COPY radiusd.conf /etc/raddb/radiusd.conf

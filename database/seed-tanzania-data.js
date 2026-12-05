@@ -186,12 +186,10 @@ async function seedData() {
             try {
                 const [result] = await db.execute(
                     `INSERT INTO locations (name, location_name, location_type, address, city, region, latitude, longitude, is_active, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
-                     ON DUPLICATE KEY UPDATE
-                        latitude = VALUES(latitude),
-                        longitude = VALUES(longitude),
-                        is_active = VALUES(is_active)`,
-                    [loc.name, loc.name, loc.location_type, loc.address, loc.city, loc.region, loc.latitude, loc.longitude, loc.is_active]
+                     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW()
+                     WHERE NOT EXISTS (SELECT 1 FROM locations WHERE name = ?)
+                     RETURNING id`,
+                    [loc.name, loc.name, loc.location_type, loc.address, loc.city, loc.region, loc.latitude, loc.longitude, loc.is_active, loc.name]
                 );
 
                 let locationId;
@@ -235,9 +233,9 @@ async function seedData() {
                     await db.execute(
                         `INSERT INTO mikrotiks (router_id, router_name, location, location_id, host, port, user, password, ssid, status, is_active, created_at, updated_at)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'online', 1, NOW(), NOW())
-                         ON DUPLICATE KEY UPDATE
-                            router_name = VALUES(router_name),
-                            location_id = VALUES(location_id)`,
+                         ON CONFLICT (router_id) DO UPDATE SET
+                            router_name = EXCLUDED.router_name,
+                            location_id = EXCLUDED.location_id`,
                         [routerId, routerName, location.city, location.id, wireguardIP, template.port, 'admin', 'admin123', template.ssid]
                     );
                     console.log(`  ✅ ${routerName} (${wireguardIP})`);

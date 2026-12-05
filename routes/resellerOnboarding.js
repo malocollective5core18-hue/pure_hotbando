@@ -494,7 +494,7 @@ router.post('/resellers/:id/delete', async (req, res) => {
     console.log('[resellers-v2] reseller ' + id + ' (' + out.name + ') deleted by admin ' + adminId(req));
     res.json({ success: true });
   } catch (e) {
-    if (e && (e.code === 'ER_ROW_IS_REFERENCED_2' || e.code === 'ER_ROW_IS_REFERENCED')) {
+    if (e && (e.code === 'ER_ROW_IS_REFERENCED_2' || e.code === 'ER_ROW_IS_REFERENCED' || e.code === '23503')) {
       return res.status(409).json({ error: 'Cannot delete: other records still refer to this user. Suspend the reseller instead.' });
     }
     fail(res, e, 'reseller delete');

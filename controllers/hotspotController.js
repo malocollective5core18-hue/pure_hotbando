@@ -443,7 +443,7 @@ const hotspotController = {
             
         } catch (error) {
             console.error('❌ REAL Registration error:', error);
-            if (error && (error.code === 'ER_DUP_ENTRY' || error.errno === 1062)) {
+            if (error && (error.code === 'ER_DUP_ENTRY' || error.code === '23505' || error.errno === 1062)) {
                 return res.status(400).json({ error: 'Namba hii ya simu imesajiliwa tayari. Tafadhali ingia au tumia namba tofauti.' });
             }
             return res.status(500).json({ error: 'Tatizo limetokea wakati wa usajili. Tafadhali jaribu tena.' });
