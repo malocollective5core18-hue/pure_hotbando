@@ -25,17 +25,16 @@ const wireguardService = require('./wireguard');
 const logger = require('./logger');
 const { encrypt } = require('./encryption');
 const { resolveRouterIdentity, normalizeRouterId, routerIdFromSerial } = require('./routerIdentity');
+const { getPublicBaseUrl } = require('./publicBaseUrl');
 
 const ROUTER_REGISTRATION_SECRET = process.env.ROUTER_REGISTRATION_SECRET || '';
+// Public UDP endpoint for WireGuard/RADIUS, not the customer-facing app URL.
+// Render's HTTP hostname belongs in PUBLIC_BASE_URL and cannot receive UDP.
 const SERVER_PUBLIC_HOST = process.env.SERVER_PUBLIC_HOST || process.env.SERVER_PUBLIC_IP || 'hotbandowifi.online';
 const SERVER_PUBLIC_IS_IP = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(SERVER_PUBLIC_HOST);
 
 function resolvePublicBaseUrl() {
-    const configured = process.env.PUBLIC_BASE_URL || process.env.APP_URL || '';
-    if (configured && !/^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?$/i.test(configured)) {
-        return configured.replace(/\/+$/, '');
-    }
-    return `https://${SERVER_PUBLIC_HOST}`;
+    return getPublicBaseUrl();
 }
 
 const PUBLIC_BASE_URL = resolvePublicBaseUrl();

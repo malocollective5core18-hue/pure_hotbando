@@ -4,7 +4,7 @@
  * Cloud-side WebSocket tunnel for remote router collectors.
  *
  * Collectors (customer LAN containers) connect outbound to:
- *   wss://hotbandowifi.online/api/collector/ws?key=COLLECTOR_KEY
+ *   wss://pure-hotbando.onrender.com/api/collector/ws?key=COLLECTOR_KEY
  *
  * The cloud can then proxy MikroTik API commands through the tunnel so
  * administrators can auto-detect and manage routers from anywhere, even

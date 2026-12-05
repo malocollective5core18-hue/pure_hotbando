@@ -14,7 +14,7 @@ const { logoutHotspotSession } = require('../utils/hotspotLogout');
  * Examples:
  * - http://example.com/hotspot/redirect (MikroTik redirect)
  * - http://192.168.1.1:8900/ (HotBando Portal)
- * - http://hotbandowifi.online/hotspot (Our portal)
+ * - https://pure-hotbando.onrender.com/hotspot (Our portal)
  */
 router.get('/redirect', (req, res) => {
   // MikroTik commonly redirects to this

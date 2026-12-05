@@ -27,7 +27,8 @@ and the router talks to FreeRADIUS (UDP 1812/1813) for hotspot auth/accounting.
 ## Prerequisites
 
 1. A **running HotBando instance** with a trusted HTTPS hostname reachable by the router.
-   Current server: `https://hotbandowifi.online` (port `443`).
+   Customer portal/dashboard: `https://pure-hotbando.onrender.com` (HTTPS port `443`).
+   The WireGuard/RADIUS endpoint is a separate UDP-capable server and must not be set to the Render web-service hostname.
 2. **RADIUS enabled** and `RADIUS_SECRET` set in `.env`.
 3. **Zero-touch only:** `ROUTER_REGISTRATION_SECRET` set in the server `.env`
    (reveal it only to installers).
@@ -107,7 +108,7 @@ The full hotspot + RADIUS configuration lives in one script:
 
 1. Copy the script from the repo (or download the raw file from GitHub).
 2. Replace these placeholders:
-   - `<HOTBANDO_SERVER_IP>` → your HotBando public **HTTPS hostname** (e.g. `hotbandowifi.online`)
+   - `<HOTBANDO_SERVER_IP>` → your HotBando public **HTTPS hostname** (currently `pure-hotbando.onrender.com` for the customer portal; use your configured public base URL if it changes)
    - `<RADIUS_SECRET>` → the same `RADIUS_SECRET` from `.env`
    - `<WAN_INTERFACE>` → the interface facing your modem (hAP: `ether1`)
    - `<HOTSPOT_INTERFACE>` → the client-facing interface (hAP: `bridge1`)

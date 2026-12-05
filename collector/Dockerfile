@@ -15,7 +15,7 @@ COPY server.js ./
 # Health: collector reports itself to cloud; this port is local-only.
 EXPOSE 3001
 
-ENV CLOUD_WS_URL="wss://hotbandowifi.online/api/collector/ws"
+ENV CLOUD_WS_URL="wss://pure-hotbando.onrender.com/api/collector/ws"
 ENV COLLECTOR_KEY=""
 ENV COLLECTOR_NAME="site-collector"
 

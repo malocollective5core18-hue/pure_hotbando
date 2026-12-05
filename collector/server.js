@@ -17,7 +17,7 @@ const RouterOSAPI = require('node-routeros').RouterOSAPI;
 
 const COLLECTOR_KEY = process.env.COLLECTOR_KEY || '';
 const COLLECTOR_NAME = process.env.COLLECTOR_NAME || 'site-collector';
-const CLOUD_WS_URL = process.env.CLOUD_WS_URL || 'wss://hotbandowifi.online/api/collector/ws';
+const CLOUD_WS_URL = process.env.CLOUD_WS_URL || 'wss://pure-hotbando.onrender.com/api/collector/ws';
 const HEARTBEAT_MS = 15000;
 const RECONNECT_MS = 5000;
 

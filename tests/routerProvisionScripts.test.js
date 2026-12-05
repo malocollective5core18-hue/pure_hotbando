@@ -75,6 +75,7 @@ describe('generateWaitScript security', () => {
 
     test('poll and heartbeat fetches verify TLS and never use HTTP', () => {
         expect(script).toContain('mode=https check-certificate=yes');
+        expect(script).toContain('https://example.test/api/zero-touch/provision/');
         expect(script).not.toMatch(/mode=http\b/);
         expect(script).not.toContain('check-certificate=no');
     });
@@ -110,6 +111,12 @@ describe('generateProvisionScript secret handling', () => {
     test('never embeds a hardcoded hotspot admin password', () => {
         expect(script).not.toContain('hotbando2024');
         expect(script).not.toMatch(/\/ip hotspot user add name="admin"/);
+    });
+
+    test('sends customers to the configured public app domain for the portal', () => {
+        expect(script).toContain('https://example.test/hotspot?router_id=RT-1');
+        expect(script).toContain('dst-host="example.test"');
+        expect(script).not.toContain('hotbandowifi.online/hotspot');
     });
 
     test('refuses provisioning before changes if no WAN default route is configured', () => {

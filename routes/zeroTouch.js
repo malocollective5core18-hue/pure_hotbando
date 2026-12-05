@@ -23,13 +23,14 @@ const crypto = require('crypto');
 const { registerRouter, provisionRouter, ROUTER_REGISTRATION_SECRET } = require('../utils/routerProvision');
 const { httpStatusForIdentityError, isRouterIdentityError } = require('../utils/routerIdentity');
 const { safeSecretEqual } = require('../utils/secretComparison');
+const { getPublicBaseUrl } = require('../utils/publicBaseUrl');
 const db = require('../config/database');
 const logger = require('../utils/logger');
 const mikrotikService = require('../utils/mikrotik');
 
 // Base URL the routers themselves use to reach this server (proven by the
 // heartbeat they already send every 2 minutes).
-const REPAIR_SCRIPT_BASE_URL = (process.env.PUBLIC_BASE_URL || process.env.APP_URL || 'https://hotbandowifi.online').replace(/\/+$/, '');
+const REPAIR_SCRIPT_BASE_URL = getPublicBaseUrl();
 
 // ── Remote repair delivery ─────────────────────────────────────────────────
 // A file data/router-repairs/<ROUTER_ID>.rsc is applied to that router via the

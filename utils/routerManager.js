@@ -3,6 +3,7 @@
 const db = require('../config/database');
 const mikrotikService = require('./mikrotik');
 const logger = require('./logger');
+const { getPublicBaseUrl } = require('./publicBaseUrl');
 const { encrypt } = require('./encryption');
 const { resolveRouterIdentity, normalizeSerial, routerIdFromSerial } = require('./routerIdentity');
 
@@ -402,11 +403,8 @@ async function configureRouter(routerID, options = {}) {
 
     // The portal host (and bare server IP) must be reachable before login.
     const portalHost = (() => {
-        try {
-            return new URL(process.env.PUBLIC_BASE_URL || process.env.APP_URL || `https://${process.env.SERVER_PUBLIC_HOST || 'hotbandowifi.online'}`).hostname;
-        } catch (e) {
-            return process.env.SERVER_PUBLIC_HOST || 'hotbandowifi.online';
-        }
+        try { return new URL(getPublicBaseUrl()).hostname; }
+        catch (e) { return 'pure-hotbando.onrender.com'; }
     })();
     const serverIp = process.env.SERVER_PUBLIC_IP || '';
     const portalHosts = [portalHost];

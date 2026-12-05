@@ -47,6 +47,8 @@ const WG_STATUS_FILE = process.env.WG_STATUS_FILE || (
 
 class WireGuardService {
     constructor() {
+        // This must be a reachable UDP/WireGuard host. Do not use the Render
+        // app domain here; customer-facing HTTPS URLs use PUBLIC_BASE_URL.
         this.serverPublicIp = process.env.SERVER_PUBLIC_HOST || process.env.SERVER_PUBLIC_IP || 'hotbandowifi.online';
         this.listenPort = WG_PORT;
         this.networkCidr = WG_NETWORK;
