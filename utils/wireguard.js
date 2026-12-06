@@ -1,7 +1,6 @@
 /**
- * WireGuard Service — Self-contained (no external VPS dependency)
- * The HotBando server itself is the WireGuard hub.
- * MikroTik routers connect as peers over the public internet.
+ * WireGuard Service — Render is the control plane; a dedicated Linux host
+ * owns the live WireGuard interface, private key, and router peers.
  */
 
 const crypto = require('crypto');
@@ -9,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../config/database');
 const logger = require('./logger');
+const hostAgent = require('./wireguardHostAgentClient');
 const {
     allocateWireGuardIp,
     parseReservedList,
@@ -44,6 +44,7 @@ const WG_STATUS_FILE = process.env.WG_STATUS_FILE || (
         ? '/var/run/hotbando/wg-status-result'
         : path.join(WG_HOST_DIR, '.wg-status-result')
 );
+const REMOTE_AGENT_CONFIGURED = Boolean(String(process.env.WG_HOST_AGENT_URL || '').trim() || String(process.env.WG_HOST_AGENT_HMAC_SECRET || '').trim());
 
 class WireGuardService {
     constructor() {
@@ -182,8 +183,6 @@ class WireGuardService {
     // descriptor of an approved router whenever the flag is still 0 — which is
     // exactly how a connected router loses its tunnel peer after a resync.
     async syncPeerFilesFromDb() {
-        if (!this.ensurePeersDir()) return false;
-
         let peers = [];
         try {
             const [rows] = await db.execute(`
@@ -198,6 +197,23 @@ class WireGuardService {
             logger.warn('Could not read WireGuard peers from DB: ' + e.message);
             return false;
         }
+
+        if (REMOTE_AGENT_CONFIGURED) {
+            try {
+                const identity = await hostAgent.request('server-identity', {});
+                if (identity.result?.publicKey !== this.ensureServerKeys().publicKey) {
+                    throw new Error('Configured WG_SERVER_PUBLIC_KEY does not match the live WireGuard host identity');
+                }
+                const response = await hostAgent.request('sync-peers', { peers: peers.map(peer => ({
+                    routerId: String(peer.router_id), publicKey: peer.wireguard_public_key, ip: peer.wireguard_ip
+                })) });
+                return response.result?.status?.running === true && response.result.status.applyBlocked !== true;
+            } catch (error) {
+                logger.error('Remote WireGuard host peer sync failed:', error.message);
+                return false;
+            }
+        }
+        if (!this.ensurePeersDir()) return false;
 
         const approved = new Set(peers.map(p => String(p.router_id)));
         for (const peer of peers) {
@@ -245,6 +261,18 @@ class WireGuardService {
     // ── Apply peer descriptors (host watcher does the privileged work) ──
 
     async applyServerConfig() {
+        if (REMOTE_AGENT_CONFIGURED) {
+            try {
+                const synced = await this.syncPeerFilesFromDb();
+                if (!synced) return { success: false, message: 'Remote WireGuard host did not confirm peer synchronization' };
+                const status = await this.getServerStatus();
+                return status.running && !status.applyBlocked
+                    ? { success: true, message: 'Remote WireGuard host and approved peers are ready', status }
+                    : { success: false, message: 'Remote WireGuard host is not ready', status };
+            } catch (error) {
+                return { success: false, message: error.message };
+            }
+        }
         const synced = await this.syncPeerFilesFromDb();
         if (!synced) return { success: false, message: 'Could not synchronize approved WireGuard peers' };
         if (!this.triggerApply()) return { success: false, message: 'Could not signal the host WireGuard watcher' };
@@ -253,8 +281,10 @@ class WireGuardService {
             // Give the host watcher a moment to apply when it is trigger-driven.
             await new Promise(resolve => setTimeout(resolve, 2000));
             const status = await this.getServerStatus();
-            if (!status?.running) {
-                return { success: false, message: 'Host WireGuard status does not confirm a running server', status };
+            if (!status?.running || status.applyBlocked) {
+                return { success: false, message: status?.applyBlocked
+                    ? 'Host WireGuard peer-preservation check blocked the apply'
+                    : 'Host WireGuard status does not confirm a running server', status };
             }
             return {
                 success: true,
@@ -271,6 +301,21 @@ class WireGuardService {
 
     async addPeerToServer(routerId, routerPublicKey, routerIp) {
         try {
+            const identity = this.ensureServerKeys();
+            if (REMOTE_AGENT_CONFIGURED) {
+                const remoteIdentity = await hostAgent.request('server-identity', {});
+                if (remoteIdentity.result?.publicKey !== identity.publicKey) {
+                    throw new Error('Configured WG_SERVER_PUBLIC_KEY does not match the live WireGuard host identity');
+                }
+                const response = await hostAgent.request('apply-peer', {
+                    routerId: String(routerId), publicKey: routerPublicKey, ip: routerIp
+                });
+                const applied = response.result?.peer;
+                if (!applied || applied.publicKey !== routerPublicKey || applied.ip !== routerIp) {
+                    throw new Error('Remote WireGuard host did not confirm the requested peer identity');
+                }
+                return { success: true, applied: true, status: response.result.status };
+            }
             const written = this.writePeerFile({
                 routerId,
                 publicKey: routerPublicKey,
@@ -281,7 +326,17 @@ class WireGuardService {
             });
             if (!written) throw new Error('Could not write WireGuard peer descriptor');
             if (!this.triggerApply()) throw new Error('Could not signal the host WireGuard watcher');
-            return { success: true };
+            // Descriptor creation is not proof of a live peer. Wait briefly for
+            // the host watcher and verify its published allowed-IP snapshot.
+            const deadline = Date.now() + 10000;
+            while (Date.now() < deadline) {
+                const status = await this.getServerStatus();
+                if (status.running && !status.applyBlocked && Array.isArray(status.allowedIps) && status.allowedIps.includes(routerIp)) {
+                    return { success: true, applied: true, status };
+                }
+                await new Promise(resolve => setTimeout(resolve, 500));
+            }
+            throw new Error('Host watcher did not confirm the WireGuard peer was applied');
         } catch (error) {
             return { success: false, message: error.message };
         }
@@ -292,6 +347,14 @@ class WireGuardService {
     async removePeerFromServer(routerPublicKey) {
         try {
             if (!routerPublicKey) throw new Error('routerPublicKey is required');
+            if (REMOTE_AGENT_CONFIGURED) {
+                const identity = await hostAgent.request('server-identity', {});
+                if (identity.result?.publicKey !== this.ensureServerKeys().publicKey) {
+                    throw new Error('Configured WG_SERVER_PUBLIC_KEY does not match the live WireGuard host identity');
+                }
+                const response = await hostAgent.request('remove-peer', { publicKey: routerPublicKey });
+                return { success: true, removed: response.result?.removed === true, status: response.result?.status };
+            }
             if (!this.ensurePeersDir()) throw new Error('Peers directory is unavailable');
             let removed = false;
             for (const name of fs.readdirSync(WG_PEERS_DIR)) {
@@ -303,7 +366,7 @@ class WireGuardService {
                     removed = true;
                 }
             }
-            this.triggerApply();
+            if (!this.triggerApply()) throw new Error('Could not signal the host WireGuard watcher');
             return { success: true, removed };
         } catch (error) {
             return { success: false, message: error.message };
@@ -321,6 +384,20 @@ class WireGuardService {
             serverPublicIp: this.serverPublicIp,
             network: this.networkCidr
         };
+        if (REMOTE_AGENT_CONFIGURED) {
+            try {
+                const response = await hostAgent.request('interface-status', {});
+                const status = response.result || {};
+                const identity = await hostAgent.request('server-identity', {});
+                if (identity.result?.publicKey !== this.ensureServerKeys().publicKey) {
+                    return { ...base, ...status, running: false, hostAgentReachable: true, identityMatches: false, error: 'Configured server public key does not match the live host identity' };
+                }
+                return { ...base, ...status, hostAgentReachable: true, identityMatches: true, serverPublicKey: identity.result.publicKey,
+                    serverPublicIp: this.serverPublicIp, network: this.networkCidr };
+            } catch (error) {
+                return { ...base, running: false, hostAgentReachable: false, error: error.message };
+            }
+        }
         // Host watcher status (written by /usr/local/bin/hotbando-wg-apply)
         const statusResult = WG_STATUS_FILE;
 
@@ -342,10 +419,7 @@ class WireGuardService {
             }
         } catch (e) { /* fall through */ }
 
-        // Fallback: check if config file exists and parse peers from DB
-        let configExists = false;
-        try { configExists = fs.existsSync(WG_CONF); } catch (e) {}
-
+        // A config file alone does not prove the interface is active.
         const peers = [];
         try {
             const [rows] = await db.execute(`
@@ -362,7 +436,7 @@ class WireGuardService {
         } catch (e) { /* columns may not exist */ }
 
         return {
-            running: configExists,
+            running: false,
             interface: this.interfaceName,
             listenPort: this.listenPort,
             serverIp: this.serverIp,
@@ -437,11 +511,7 @@ class WireGuardService {
 
     async getWireGuardPeers() {
         try {
-            let runtimeStatus = null;
-            try {
-                const statusFile = WG_STATUS_FILE;
-                if (fs.existsSync(statusFile)) runtimeStatus = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
-            } catch (e) { /* use database status if host status is unavailable */ }
+            const runtimeStatus = await this.getServerStatus();
 
             const [peers] = await db.execute(`
                 SELECT router_id, router_name, wireguard_ip, wireguard_public_key, status, last_seen,
@@ -450,36 +520,31 @@ class WireGuardService {
                 WHERE wireguard_configured = 1 OR wireguard_ip IS NOT NULL
                 ORDER BY wireguard_ip
             `);
-            const configuredPeers = peers.filter(p => Number(p.wireguard_configured) === 1 && p.setup_status === 'configured');
-            const singleActiveConfiguredRouter = runtimeStatus?.running && Number(runtimeStatus.activePeers) === 1 && configuredPeers.length === 1
-                ? configuredPeers[0].router_id
-                : null;
             return {
                 success: true,
                 peers: peers.map(p => {
                     const handshake = Number(runtimeStatus?.peerHandshakes?.[p.wireguard_public_key]) || 0;
                     const handshakeIsFresh = handshake > 0 && (Date.now() / 1000 - handshake) <= 180;
                     const hasHandshakeData = !!runtimeStatus?.peerHandshakes;
-                    const activeBySinglePeerCount = p.router_id === singleActiveConfiguredRouter;
                     const peerIsOnline = hasHandshakeData
                         ? runtimeStatus.running && handshakeIsFresh
-                        : activeBySinglePeerCount;
-                    const observedAt = Number(runtimeStatus?.updatedAt) || 0;
+                        : false;
                     return {
                         routerId: p.router_id,
                         name: p.router_name,
                         wgIp: p.wireguard_ip,
                         publicKey: p.wireguard_public_key,
-                        status: peerIsOnline ? 'online' : (hasHandshakeData ? 'offline' : p.status),
+                        status: peerIsOnline ? 'online' : 'offline',
                         lastHandshakeAt: handshake > 0 ? new Date(handshake * 1000).toISOString() : null,
                         lastSeen: handshake > 0
                             ? new Date(handshake * 1000).toISOString()
-                            : (activeBySinglePeerCount && observedAt ? new Date(observedAt * 1000).toISOString() : p.last_seen)
+                            : p.last_seen
                     };
                 })
             };
         } catch (error) {
-            return { success: true, peers: [] };
+            logger.error('Could not read WireGuard peer runtime status:', error.message);
+            return { success: false, peers: [], message: error.message };
         }
     }
 
@@ -494,10 +559,13 @@ class WireGuardService {
     }
 
     getVpsSetupGuide() {
-        return `# This server IS the WireGuard hub. No external VPS needed.
-# WireGuard is managed automatically by the system.
+        return `# Host-managed WireGuard deployment
+# Render runs the HotBando web app; a separate Linux host runs the WireGuard interface.
+# Install scripts/install-wg-watcher.sh and scripts/install-wg-host-agent.sh on that host.
+# Configure WG_HOST_AGENT_URL, WG_HOST_AGENT_HMAC_SECRET, and the live WG_SERVER_PUBLIC_KEY in Render.
+# Never copy the server private key into Render.
 # Server public host: ${this.serverPublicIp}
-# WireGuard port: ${this.listenPort}
+# WireGuard UDP port: ${this.listenPort}
 # Network: ${this.networkCidr}`;
     }
 }

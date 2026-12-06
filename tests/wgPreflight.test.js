@@ -35,6 +35,7 @@ const BASH = bashCandidates.find((candidate) => fs.existsSync(candidate));
 const KEY2 = 'PUBKEY2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 const KEY4 = 'PUBKEY4BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=';
 const KEY5 = 'PUBKEY5CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=';
+const REMOVE_KEY = Buffer.alloc(32, 2).toString('base64');
 
 const liveAllowedIps = [
     `${KEY2}\t10.7.0.2/32`,
@@ -131,8 +132,8 @@ function setupFixture(opts) {
     return { dir, prefix, confDir, peersDir, fixtureDir, bin, candidate, commandOpts };
 }
 
-function runPreflight(fixture, mode = '--preflight') {
-    return spawnSync(BASH, [watcher.replace(/\\/g, '/'), mode], fixture.commandOpts);
+function runPreflight(fixture, mode = '--preflight', key = null) {
+    return spawnSync(BASH, [watcher.replace(/\\/g, '/'), mode, ...(key ? [key] : [])], fixture.commandOpts);
 }
 
 function descriptor(key, ip) {
@@ -180,7 +181,7 @@ describe.each(BASH ? ['bash'] : [])('watcher preflight (%s)', () => {
         ['10.7.0.5', KEY5]
     ])('rejects a config that would remove %s (%s)', (ip, key) => {
         const kept = [
-            { key: KEY2, ip: '10.7.0.2' },
+            { key: REMOVE_KEY, ip: '10.7.0.2' },
             { key: KEY4, ip: '10.7.0.4' },
             { key: KEY5, ip: '10.7.0.5' }
         ].filter((p) => p.ip !== ip);
@@ -381,6 +382,51 @@ describe.each(BASH ? ['bash'] : [])('watcher preflight (%s)', () => {
         } finally {
             fs.rmSync(fx.dir, { recursive: true, force: true });
         }
+    });
+
+    test('allows removal of one explicitly owned live peer while preserving every other peer', () => {
+        const conf = configWith([
+            { key: REMOVE_KEY, ip: '10.7.0.2' },
+            { key: KEY4, ip: '10.7.0.4' },
+            { key: KEY5, ip: '10.7.0.5' }
+        ], true);
+        const next = configWith([
+            { key: KEY4, ip: '10.7.0.4' },
+            { key: KEY5, ip: '10.7.0.5' }
+        ], true);
+        const fx = setupFixture({ conf, next, changed: true,
+            livePeers: `${REMOVE_KEY}\n${KEY4}\n${KEY5}\n`,
+            liveAllowedIps: `${REMOVE_KEY}\t10.7.0.2/32\n${KEY4}\t10.7.0.4/32\n${KEY5}\t10.7.0.5/32\n`,
+            descriptors: {
+            '10.7.0.4.peer': descriptor(KEY4, '10.7.0.4'),
+            '10.7.0.5.peer': descriptor(KEY5, '10.7.0.5')
+        } });
+        try {
+            const r = runPreflight(fx, '--remove-owned-peer', REMOVE_KEY);
+            expect(r.status).toBe(0);
+            expect(fs.readFileSync(path.join(fx.confDir, 'wg0.conf'), 'utf8')).toBe(next);
+        } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
+    });
+
+    test('still blocks removal that would also lose a different live peer', () => {
+        const conf = configWith([
+            { key: REMOVE_KEY, ip: '10.7.0.2' },
+            { key: KEY4, ip: '10.7.0.4' },
+            { key: KEY5, ip: '10.7.0.5' }
+        ], true);
+        const next = configWith([{ key: KEY5, ip: '10.7.0.5' }], true);
+        const fx = setupFixture({ conf, next, changed: true,
+            livePeers: `${REMOVE_KEY}\n${KEY4}\n${KEY5}\n`,
+            liveAllowedIps: `${REMOVE_KEY}\t10.7.0.2/32\n${KEY4}\t10.7.0.4/32\n${KEY5}\t10.7.0.5/32\n`,
+            descriptors: {
+            '10.7.0.5.peer': descriptor(KEY5, '10.7.0.5')
+        } });
+        try {
+            const r = runPreflight(fx, '--remove-owned-peer', REMOVE_KEY);
+            expect(r.status).toBe(2);
+            expect(r.stderr).toContain(KEY4);
+            expect(fs.readFileSync(path.join(fx.confDir, 'wg0.conf'), 'utf8')).toBe(conf);
+        } finally { fs.rmSync(fx.dir, { recursive: true, force: true }); }
     });
 
     test('never prints the interface private key', () => {

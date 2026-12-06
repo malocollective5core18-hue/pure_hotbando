@@ -240,7 +240,7 @@ async function connectRouter(routerID, payload = {}) {
 
     // Add WG peer to the server + apply tunnel config
     const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
-    if (!peerResult.success) {
+    if (!peerResult.success || peerResult.applied !== true) {
         logger.error('connectRouter: addPeerToServer failed:', peerResult.message);
         throw new Error('Failed to add WireGuard peer: ' + (peerResult.message || 'unknown'));
     }
@@ -452,7 +452,10 @@ async function provisionRouter(payload = {}) {
     const serverKeys = wireguardService.ensureServerKeys();
 
     // Ensure the WG peer is present on the server (re-applying configs can re-trigger)
-    await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
+    const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
+    if (!peerResult?.success || peerResult.applied !== true) {
+        throw new Error(`WireGuard host has not confirmed router peer readiness: ${peerResult?.message || 'peer apply was not confirmed'}`);
+    }
 
     const credentials = await require('../services/routerCredentials').getRouterCredentialSet(routerID);
     if (!credentials) throw new Error('Router credentials are missing or revoked');

@@ -289,7 +289,8 @@ router.get('/bootstrap', (_req, res) => res.status(410).json({
 router.get('/server-status', async (req, res) => {    try {
         const status = await wireguardService.getServerStatus();
         const peers = await wireguardService.getWireGuardPeers();
-        res.json({ success: true, server: status, peers: peers.peers || [] });
+        res.json({ success: peers.success !== false, server: status, peers: peers.peers || [],
+            ...(peers.success === false ? { peerStatusError: peers.message || 'Host peer status is unavailable' } : {}) });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }

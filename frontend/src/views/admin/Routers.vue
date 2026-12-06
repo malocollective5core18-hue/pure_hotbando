@@ -457,12 +457,22 @@
         <div class="section-card">
           <div class="section-header">
             <h3 class="section-title"><i class="fas fa-shield-halved" style="color: #FF7A30"></i> WireGuard Server</h3>
-            <span v-if="wgServer.running" class="text-xs px-2 py-0.5 rounded-full bg-green-500/10 text-green-400">
+            <span v-if="wgServer.hostAgentReachable === false" class="text-xs px-2 py-0.5 rounded-full bg-red-500/10 text-red-400">
+              <i class="fas fa-link-slash mr-1"></i> Host unreachable
+            </span>
+            <span v-else-if="wgServer.running" class="text-xs px-2 py-0.5 rounded-full bg-green-500/10 text-green-400">
               <i class="fas fa-check-circle mr-1"></i> Running
             </span>
-            <span v-else class="text-xs px-2 py-0.5 rounded-full bg-red-500/10 text-red-400">Stopped</span>
+            <span v-else class="text-xs px-2 py-0.5 rounded-full bg-red-500/10 text-red-400">Not running</span>
           </div>
           <div class="section-body space-y-4">
+            <div class="p-3 rounded-xl text-xs space-y-1" style="background: #0a0a0f; border: 1px solid var(--border)">
+              <div class="flex justify-between"><span style="color: #6b7280">Host control</span><span class="font-mono" :class="wgServer.identityMatches === false ? 'text-red-400' : wgServer.hostAgentReachable === true ? 'text-green-400' : 'text-gray-400'">{{ wgServer.identityMatches === false ? 'Identity mismatch' : wgServer.hostAgentReachable === true ? 'Reachable' : wgServer.hostAgentReachable === false ? 'Unreachable or unconfigured' : 'Shared-host status' }}</span></div>
+              <div v-if="wgServer.identityMatches === true" class="flex justify-between"><span style="color: #6b7280">Server key</span><span class="font-mono text-green-400">Verified</span></div>
+              <div v-if="wgServer.applyBlocked" class="text-amber-400">Peer preservation check blocked a host change. Review host status before retrying.</div>
+              <div v-if="wgServer.error" class="text-red-300 break-words">{{ wgServer.error }}</div>
+              <div v-if="wgServer.peerStatusError" class="text-red-300 break-words">{{ wgServer.peerStatusError }}</div>
+            </div>
             <div v-if="wgServer.running" class="p-4 rounded-xl space-y-2" style="background: #0a0a0f; border: 1px solid var(--border)">
               <div class="flex justify-between text-sm"><span style="color: #6b7280">Interface</span><span class="font-mono text-white">{{ wgServer.interface }}</span></div>
               <div class="flex justify-between text-sm"><span style="color: #6b7280">Listen Port</span><span class="font-mono text-white">{{ wgServer.listenPort }}</span></div>
@@ -472,7 +482,7 @@
               <div v-if="wgServer.activePeers != null" class="flex justify-between text-sm"><span style="color: #6b7280">Active peers</span><span class="font-mono text-white">{{ wgServer.activePeers }} / {{ wgServer.wgPeers ?? wgPeers.length }}</span></div>
             </div>
             <div v-else class="p-4 rounded-xl text-sm text-center" style="background: #0a0a0f; border: 1px solid var(--border); color: #6b7280">
-              <i class="fas fa-info-circle mr-1"></i> WireGuard server is not running. It will start automatically when you configure the first router.
+              <i class="fas fa-info-circle mr-1"></i> The host has not confirmed a running WireGuard interface. Router configuration stays blocked until it is ready.
             </div>
             <button @click="applyServerConfig()" class="btn btn-secondary btn-sm w-full" :disabled="applyingServer">
               <i class="fas mr-1" :class="applyingServer ? 'fa-spinner fa-spin' : 'fa-rotate'"></i>
@@ -1221,9 +1231,10 @@ async function applyServerConfig() {
   applyingServer.value = true
   try {
     const r = await adminPost('/mikrotik-setup/apply-server')
+    if (!r.success) throw new Error(r.message || 'Host did not confirm WireGuard apply')
     showToast(r.message || 'Applied')
     await loadWGStatus()
-  } catch (e) { showToast('Apply failed', 'error') }
+  } catch (e) { showToast(e.response?.data?.message || e.message || 'Apply failed', 'error') }
   applyingServer.value = false
 }
 </script>

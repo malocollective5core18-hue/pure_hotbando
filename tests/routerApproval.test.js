@@ -14,6 +14,7 @@ const path = require('path');
 
 const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hotbando-approve-'));
 process.env.WG_PEERS_DIR = sharedDir;
+process.env.WG_STATUS_FILE = path.join(sharedDir, 'status.json');
 process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
 process.env.WG_PORT = '443';
 process.env.PUBLIC_BASE_URL = 'https://example.test';
@@ -82,6 +83,7 @@ beforeEach(() => {
         fs.unlinkSync(path.join(sharedDir, name));
     }
     state.row = baseRow();
+    fs.writeFileSync(process.env.WG_STATUS_FILE, JSON.stringify({ running: true, listenPort: 443, allowedIps: ['10.7.0.2'], peerHandshakes: {}, activePeers: 0 }));
     db.execute.mockImplementation(async (sql) => {
         if (/SELECT \* FROM mikrotiks WHERE router_id = \?/.test(sql)) {
             return [[{ ...state.row }], []];

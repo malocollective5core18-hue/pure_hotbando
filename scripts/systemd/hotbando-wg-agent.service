@@ -1,0 +1,32 @@
+[Unit]
+Description=HotBando authenticated WireGuard host agent
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/hotbando/wg-agent.env
+ExecStart=/usr/bin/node /opt/pure_hotbando/scripts/hotbando-wg-agent.js
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/wireguard /run /var/lib/hotbando-wg-agent
+ReadOnlyPaths=/etc/letsencrypt
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

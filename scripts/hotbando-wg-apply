@@ -33,10 +33,19 @@ APPLIED_AT="${PREFIX}/etc/wireguard/.wg-applied-at"
 LOCK="${PREFIX}/run/hotbando-wg-apply.lock"
 
 MODE=apply
+ALLOW_REMOVE_KEY=""
 case "${1:-}" in
     --preflight) MODE=preflight ;;
+    --remove-owned-peer)
+        MODE=apply
+        ALLOW_REMOVE_KEY="${2:-}"
+        if [ "$#" -ne 2 ] || ! [[ "$ALLOW_REMOVE_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+            echo "usage: $0 --remove-owned-peer <canonical-public-key>" >&2
+            exit 64
+        fi
+        ;;
     ''|apply)    MODE=apply ;;
-    *) echo "usage: $0 [--preflight]" >&2; exit 64 ;;
+    *) echo "usage: $0 [--preflight | --remove-owned-peer <canonical-public-key>]" >&2; exit 64 ;;
 esac
 
 # Temporary paths cleaned up on EVERY exit: the preflight candidate and the
@@ -263,7 +272,7 @@ if [ -f "$NEXT_CONF" ]; then
     fi
     LIVE_COUNT=$(grep -c . "$LIVE_TMP" 2>/dev/null); LIVE_COUNT=${LIVE_COUNT:-0}
 
-    PREFLIGHT_OUT=$(awk -v livepath="$LIVE_TMP" -v confpath="$NEXT_CONF" '
+    PREFLIGHT_OUT=$(awk -v livepath="$LIVE_TMP" -v confpath="$NEXT_CONF" -v remove_key="$ALLOW_REMOVE_KEY" '
         function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
         function value_after_eq(line) { sub(/^[^=]*=[ \t]*/, "", line); return trim(line) }
         function present(v, csv,   n, a, i) {
@@ -318,6 +327,7 @@ if [ -f "$NEXT_CONF" ]; then
                 pk = order[i]
                 live_ips = live[pk]
                 if (!(pk in nxt)) {
+                    if (pk == remove_key) continue
                     printf "REMOVED\t%s\t%s\n", pk, (live_ips == "" ? "(none)" : live_ips)
                     bad++
                 } else {

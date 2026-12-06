@@ -174,14 +174,16 @@ async function provisionQuickSetup({ conn, db, wireguardService, routerId, route
             `, [routerId]);
             if (!result?.affectedRows) throw new Error('Router setup state could not be changed to configuring');
         }
+        const serverPeer = await wireguardService.addPeerToServer(routerId, routerKeys.publicKey, assignedIp);
+        if (!serverPeer?.success || serverPeer.applied !== true) throw new Error(`Server WireGuard peer is not ready: ${serverPeer?.message || 'host did not confirm peer application'}`);
+        const applied = await wireguardService.applyServerConfig();
+        if (!applied?.success) throw new Error(`Server WireGuard apply failed: ${applied?.message || 'unknown error'}`);
+        // Only configure the customer router after the dedicated host confirms
+        // the server interface and this peer are in place.
         await ensureRouterWireGuard({
             conn, routerKeys, serverKeys, assignedIp, serverIp: wireguardService.serverIp,
             serverEndpoint: wireguardService.serverPublicIp, listenPort: wireguardService.listenPort
         });
-        const serverPeer = await wireguardService.addPeerToServer(routerId, routerKeys.publicKey, assignedIp);
-        if (!serverPeer?.success) throw new Error(`Server WireGuard peer publication failed: ${serverPeer?.message || 'unknown error'}`);
-        const applied = await wireguardService.applyServerConfig();
-        if (!applied?.success) throw new Error(`Server WireGuard apply failed: ${applied?.message || 'unknown error'}`);
         const serverStatus = await verifyFreshPeerHandshake({
             wireguardService, publicKey: routerKeys.publicKey,
             timeoutMs: handshakeTimeoutMs, intervalMs: handshakeIntervalMs

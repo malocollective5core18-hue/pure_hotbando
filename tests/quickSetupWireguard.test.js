@@ -84,7 +84,7 @@ function wireguardFake(overrides = {}) {
         serverIp: config.serverIp,
         serverPublicIp: config.serverEndpoint,
         listenPort: config.listenPort,
-        addPeerToServer: jest.fn(async () => ({ success: true })),
+        addPeerToServer: jest.fn(async () => ({ success: true, applied: true })),
         applyServerConfig: jest.fn(async () => ({ success: true })),
         getServerStatus: jest.fn(async () => ({ running: true, peerHandshakes: { 'ROUTER-PUBLIC': Math.floor(Date.now() / 1000) } })),
         ...overrides
@@ -154,7 +154,7 @@ describe('quick setup completion integrity', () => {
     test('does not complete if server peer publication fails', async () => {
         const db = dbFake();
         const wireguardService = wireguardFake({ addPeerToServer: jest.fn(async () => ({ success: false, message: 'disk unavailable' })) });
-        await expect(provisionQuickSetup({ conn: routerFake(), db, wireguardService, routerId: 'RT-1', ...config })).rejects.toThrow(/peer publication failed/);
+        await expect(provisionQuickSetup({ conn: routerFake(), db, wireguardService, routerId: 'RT-1', ...config })).rejects.toThrow(/peer is not ready/);
         expect(db.calls.some(call => /setup_status='configured'/.test(call.sql))).toBe(false);
         expect(db.calls.some(call => /setup_status='failed'/.test(call.sql))).toBe(true);
     });

@@ -22,7 +22,7 @@ jest.mock('../utils/wireguard', () => ({
     generatePresharedKey: jest.fn(() => 'PSK'),
     getNextAvailableIp: jest.fn(async () => '10.7.0.5'),
     saveRouterWireGuard: jest.fn(),
-    addPeerToServer: jest.fn(async () => ({ success: true })),
+    addPeerToServer: jest.fn(async () => ({ success: true, applied: true })),
     ensureServerKeys: jest.fn(() => ({ publicKey: 'SERVERPUBKEY' })),
     listenPort: 51820,
     networkCidr: '10.7.0.0/16',
