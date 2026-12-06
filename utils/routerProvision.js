@@ -301,23 +301,16 @@ function generatePreparationScript({ sessionId, preparationToken } = {}) {
   :if ([:len $hbSerial] = 0) do={ :error "Physical router serial is unavailable" }
   :local hbResponseFile "${responseFile}"
   :do { /file remove [find name=$hbResponseFile] } on-error={}
-  :local hbFetchError ""
-  :local hbFetchAttrs
-  :onerror hbFetchError,hbFetchAttrs in={
-    :local hbFetchResult [/tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/prepare" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("session_id=${sessionId}&preparation_token=${preparationToken}&serial=" . [:convert $hbSerial to=url] . "&identity=" . [:convert $hbIdentity to=url] . "&model=" . [:convert $hbModel to=url] . "&firmware=" . [:convert $hbVersion to=url] . "&routeros_version=" . [:convert $hbVersion to=url]) dst-path=$hbResponseFile output=file as-value mode=https check-certificate=yes]
-  } do={
-    :put ("HotBando preparation HTTP request failed: " . $hbFetchError)
-    :if ([:typeof $hbFetchAttrs] != "nil") do={
-      :local hbHttpCode ($hbFetchAttrs->"code")
-      :local hbHttpHeaders ($hbFetchAttrs->"http-headers")
-      :if ([:typeof $hbHttpCode] != "nil") do={ :put ("HTTP status: " . $hbHttpCode) }
-      :if ([:typeof $hbHttpHeaders] != "nil") do={ :put ("Server trace headers: " . $hbHttpHeaders) }
-    }
-    :error "Preparation request failed; use the displayed HB-ERR ID to inspect Render logs"
-  }
+  /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/prepare" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("session_id=${sessionId}&preparation_token=${preparationToken}&serial=" . [:convert $hbSerial to=url] . "&identity=" . [:convert $hbIdentity to=url] . "&model=" . [:convert $hbModel to=url] . "&firmware=" . [:convert $hbVersion to=url] . "&routeros_version=" . [:convert $hbVersion to=url]) dst-path=$hbResponseFile output=file mode=https check-certificate=yes
   :local hbResponse [/file get [/file find name=$hbResponseFile] contents as-string]
   :local hbMarkerPosition [:find $hbResponse "# HOTBANDO-PREPARATION-VERIFIED-V1"]
-  :if (([:typeof $hbMarkerPosition] = "nil") or ($hbMarkerPosition != 0)) do={ :error "Server did not verify preparation; do not continue" }
+  :if (([:typeof $hbMarkerPosition] = "nil") or ($hbMarkerPosition != 0)) do={
+    :local hbErrorMarkerPosition [:find $hbResponse "# HOTBANDO-ERROR-V1"]
+    :if ([:typeof $hbErrorMarkerPosition] != "nil") do={
+      :if ($hbErrorMarkerPosition = 0) do={ :put "HotBando rejected preparation. Trace details follow:"; :put $hbResponse }
+    }
+    :error "Server did not verify preparation; do not continue"
+  }
   :do { /file remove [find name=$hbResponseFile] } on-error={}
   :put "Preparation verified by HotBando. Return to the admin page for Step 2."
 } do={

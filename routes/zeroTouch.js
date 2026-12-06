@@ -245,7 +245,7 @@ function sendRouterError(req, res, operation, error, options = {}) {
             errorId, requestId, operation, loggingError: loggingError.message
         });
     }
-    if (status === 401) {
+    if (status === 401 && options.routerProtocol !== true) {
         // RouterOS Fetch rejects a 401 without an authentication challenge.
         // Use an explicit enrollment challenge (the credential is POST-body
         // scoped, so do not advertise Basic or Bearer auth here).
@@ -255,6 +255,12 @@ function sendRouterError(req, res, operation, error, options = {}) {
         .set('X-HotBando-Error-ID', errorId)
         .set('X-HotBando-Error-Code', errorCode);
     if (requestId) res.set('X-Request-ID', requestId);
+    if (options.routerProtocol === true) {
+        res.set('X-HotBando-Outcome', 'error');
+        return res.status(200).type('text/plain').send(
+            `# HOTBANDO-ERROR-V1\nerror_id=${errorId}\nerror_code=${errorCode}\nrequest_id=${requestId || 'unavailable'}\nmessage=${options.safeMessage || 'Preparation could not be verified'}\n`
+        );
+    }
     return res.status(status).json({
         success: false,
         message: options.safeMessage || (isRouterIdentityError(error) ? error.message : 'Router operation could not be completed'),
@@ -331,7 +337,8 @@ router.post('/prepare', enrollRateLimit, async (req, res) => {
     } catch (error) {
         return sendRouterError(req, res, 'Router preparation verification failed', error, {
             level: 'warn', status: error.code === 'HB_ROUTEROS_VERSION_UNSUPPORTED' ? 422 : 401,
-            errorCode: error.code || 'HB_ROUTER_PREPARATION_REJECTED',
+            errorCode: error.code || (error instanceof TypeError ? 'HB_ROUTER_PREPARATION_INPUT_INVALID' : 'HB_ROUTER_PREPARATION_REJECTED'),
+            routerProtocol: true,
             safeMessage: error.message === 'RouterOS 7.19 or newer is required for certificate-verified enrollment'
                 ? error.message : 'Preparation could not be verified for this enrollment session'
         });

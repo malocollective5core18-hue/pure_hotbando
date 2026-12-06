@@ -11,11 +11,12 @@ The previous `HotBando-Provisioning-v1` value was a custom SHA-512 secret-prefix
 Responses have an ASCII-only first-line protocol marker and LF newline:
 
 - Preparation: `# HOTBANDO-PREPARATION-VERIFIED-V1\n`
+- Preparation rejection: `# HOTBANDO-ERROR-V1\n` followed by `error_id`, `error_code`, `request_id`, and a safe message. The HTTP exchange completes with status 200 so RouterOS 7.19 can read the protocol body; the script advances only when the success marker is the exact first line.
 - Successful registration followed by the pending-only RouterOS script: `# HOTBANDO-REGISTRATION-VERIFIED-V1\n`
 - Approved full configuration: `# HOTBANDO-PROVISION-V1\n`
 - Not yet approved: `# HOTBANDO-PENDING-V1\n`
 
-Scripts require the expected marker at byte/string position zero before reading/importing the response. The marker is a state discriminator, not a cryptographic signature; authenticity and byte integrity come from TLS certificate validation. `text/plain; charset=utf-8` is used for generated RouterOS source and ASCII markers. Scripts do not parse or reserialize a signed payload, so there is no digest boundary or canonicalization ambiguity.
+Scripts require the expected success marker at byte/string position zero before advancing or importing a response. A preparation error marker is printed with its trace identifiers and stops the script. Its HTTP 200 status means the protocol response was delivered; it does not mean preparation succeeded. The marker is a state discriminator, not a cryptographic signature; authenticity and byte integrity come from TLS certificate validation. `text/plain; charset=utf-8` is used for generated RouterOS source and ASCII markers. Scripts do not parse or reserialize a signed payload, so there is no digest boundary or canonicalization ambiguity.
 
 ## Independent steps and transitions
 
