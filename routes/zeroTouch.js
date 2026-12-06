@@ -222,8 +222,8 @@ function sendRouterError(req, res, operation, error, options = {}) {
     const requestId = req.requestId || null;
     const status = options.status || (isRouterIdentityError(error) && httpStatusForIdentityError(error)) || 500;
     const errorCode = options.errorCode || (isRouterIdentityError(error) ? 'HB_ROUTER_IDENTITY_REJECTED' : 'HB_ROUTER_OPERATION_FAILED');
-    const log = options.level === 'warn' ? logger.warn : logger.error;
-    log(operation, {
+    const logLevel = options.level === 'warn' ? 'warn' : 'error';
+    const diagnostic = {
         errorId, requestId, operation, errorCode, status,
         message: error.message,
         databaseCode: error.code,
@@ -233,7 +233,17 @@ function sendRouterError(req, res, operation, error, options = {}) {
         column: error.column,
         constraint: error.constraint,
         stack: error.stack
-    });
+    };
+    try {
+        // Keep the logger receiver: its class methods use `this.formatMessage`.
+        logger[logLevel](operation, diagnostic);
+    } catch (loggingError) {
+        // A logging outage must not prevent the router from receiving the
+        // structured error response (and leave RouterOS waiting until timeout).
+        console.error('[zero-touch] Failed to record router error', {
+            errorId, requestId, operation, loggingError: loggingError.message
+        });
+    }
     return res.status(status).json({
         success: false,
         message: options.safeMessage || (isRouterIdentityError(error) ? error.message : 'Router operation could not be completed'),

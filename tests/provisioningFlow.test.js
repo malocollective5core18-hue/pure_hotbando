@@ -74,6 +74,31 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(mockRegisterRouter).not.toHaveBeenCalled();
     });
 
+    test('preparation errors keep the logger receiver and return a correlated response instead of hanging', async () => {
+        mockVerifyPreparation.mockRejectedValueOnce(Object.assign(
+            new Error('RouterOS 7.19 or newer is required for certificate-verified enrollment'),
+            { code: 'HB_ROUTEROS_VERSION_UNSUPPORTED' }
+        ));
+        logger.warn.mockImplementation(function () {
+            'use strict';
+            expect(this).toBe(logger);
+        });
+
+        const response = await https(request(app).post('/api/zero-touch/prepare')).send({
+            session_id: SESSION_ID, preparation_token: 'p'.repeat(43), serial: 'ABC-123',
+            identity: 'Site Router', model: 'RB5009', firmware: '7.18.2', routeros_version: '7.18.2'
+        });
+
+        expect(response.status).toBe(422);
+        expect(response.body.error_code).toBe('HB_ROUTEROS_VERSION_UNSUPPORTED');
+        expect(response.body.error_id).toMatch(/^HB-ERR-[0-9a-f-]{36}$/i);
+        expect(response.body.request_id).toBe('test-router-request-id');
+        expect(logger.warn).toHaveBeenCalledWith('Router preparation verification failed', expect.objectContaining({
+            requestId: 'test-router-request-id', errorCode: 'HB_ROUTEROS_VERSION_UNSUPPORTED'
+        }));
+        logger.warn.mockReset();
+    });
+
     test('poll status returns only a TLS-authenticated state marker and never a full config while pending', async () => {
         db.execute.mockResolvedValueOnce([[{ setup_status: 'pending' }]]);
         const pending = await https(request(app).post('/api/zero-touch/provision/status'))
