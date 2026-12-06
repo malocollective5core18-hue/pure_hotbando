@@ -4,6 +4,11 @@ jest.mock('../utils/encryption', () => ({ encrypt: value => `enc:${value}`, decr
 const db = require('../config/database');
 const sessions = require('../services/routerProvisioningSessions');
 
+beforeEach(() => {
+    db.execute.mockReset();
+    db.getConnection.mockReset();
+});
+
 function connectionFor(state) {
     return {
         beginTransaction: jest.fn(async () => {}),
@@ -54,6 +59,8 @@ describe('owner-issued provisioning session primitives', () => {
             serialNumber: 'SERIAL123', identity: 'Shop', model: 'RB5009', firmwareVersion: '7.19.1', routerOsVersion: '7.19.1'
         });
         expect(result.serialNumber).toBe('SERIAL123');
+        expect(db.execute.mock.calls[0][0]).toMatch(/^\s*WITH verified AS \(/i);
+        expect(db.execute.mock.calls[0][0]).toContain('RETURNING session_id, target_serial_normalized, preparation_verified_at');
         expect(db.execute.mock.calls[0][0]).toContain("state = 'issued'");
         expect(db.execute.mock.calls[0][0]).toContain('expires_at > NOW()');
         expect(db.execute.mock.calls[0][0]).toContain('preparation_token_hash = ?');
@@ -78,6 +85,62 @@ describe('owner-issued provisioning session primitives', () => {
             code: 'HB_PREPARATION_SERIAL_MISMATCH',
             diagnosticDetails: expect.objectContaining({ targetSerialMatches: false, tokenMatches: true })
         });
+        expect(db.execute).toHaveBeenCalledTimes(2);
+    });
+
+    test.each([
+        ['wrong token', { state: 'issued', revoked_at: null, expired: false, token_matches: false, target_serial_matches: true, prior_serial_matches: true }, 'HB_PREPARATION_TOKEN_MISMATCH'],
+        ['wrong serial', { state: 'issued', revoked_at: null, expired: false, token_matches: true, target_serial_matches: false, prior_serial_matches: true }, 'HB_PREPARATION_SERIAL_MISMATCH'],
+        ['revoked session', { state: 'issued', revoked_at: new Date(), expired: false, token_matches: true, target_serial_matches: true, prior_serial_matches: true }, 'HB_PREPARATION_SESSION_REVOKED'],
+        ['expired session', { state: 'issued', revoked_at: null, expired: true, token_matches: true, target_serial_matches: true, prior_serial_matches: true }, 'HB_PREPARATION_SESSION_EXPIRED'],
+        ['consumed session', { state: 'consumed', revoked_at: null, expired: false, token_matches: true, target_serial_matches: true, prior_serial_matches: true }, 'HB_PREPARATION_SESSION_NOT_ACTIVE'],
+        ['changed serial after prior verification', { state: 'issued', revoked_at: null, expired: false, token_matches: true, target_serial_matches: true, prior_serial_matches: false }, 'HB_PREPARATION_SERIAL_CHANGED']
+    ])('%s is rejected with a safe diagnostic classification', async (_label, diagnosticRow, code) => {
+        db.execute.mockResolvedValueOnce([[]]).mockResolvedValueOnce([[diagnosticRow]]);
+        await expect(sessions.verifyPreparation({
+            sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
+            serialNumber: 'SERIAL123', routerOsVersion: '7.19.1'
+        })).rejects.toMatchObject({ code, diagnosticDetails: expect.any(Object) });
+    });
+
+    test('missing session and malformed token are rejected without claiming verification', async () => {
+        db.execute.mockResolvedValueOnce([[]]).mockResolvedValueOnce([[]]);
+        await expect(sessions.verifyPreparation({
+            sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
+            serialNumber: 'SERIAL123', routerOsVersion: '7.19.1'
+        })).rejects.toMatchObject({ code: 'HB_PREPARATION_SESSION_NOT_FOUND' });
+        await expect(sessions.verifyPreparation({
+            sessionId: 'invalid', preparationToken: 'short', serialNumber: 'SERIAL123', routerOsVersion: '7.19.1'
+        })).rejects.toThrow(/invalid, expired, revoked, or already used/);
+    });
+
+    test('already verified session with the same serial is idempotent', async () => {
+        const verifiedAt = new Date('2026-12-06T00:00:00Z');
+        db.execute.mockResolvedValueOnce([[{
+            session_id: '123e4567-e89b-42d3-a456-426614174000',
+            target_serial_normalized: 'SERIAL123', preparation_verified_at: verifiedAt
+        }]]);
+        const result = await sessions.verifyPreparation({
+            sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
+            serialNumber: 'SERIAL123', routerOsVersion: '7.19.1'
+        });
+        expect(result.verifiedAt).toEqual(verifiedAt);
+        expect(db.execute).toHaveBeenCalledTimes(1);
+    });
+
+    test('concurrent preparation retries for the same serial both remain valid', async () => {
+        const verifiedAt = new Date('2026-12-06T00:00:00Z');
+        db.execute.mockImplementation(async () => [[{
+            session_id: '123e4567-e89b-42d3-a456-426614174000',
+            target_serial_normalized: 'SERIAL123', preparation_verified_at: verifiedAt
+        }]]);
+        const request = {
+            sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
+            serialNumber: 'SERIAL123', routerOsVersion: '7.19.1'
+        };
+        const results = await Promise.all([sessions.verifyPreparation(request), sessions.verifyPreparation(request)]);
+        expect(results).toHaveLength(2);
+        expect(results.every(result => result.serialNumber === 'SERIAL123')).toBe(true);
         expect(db.execute).toHaveBeenCalledTimes(2);
     });
 

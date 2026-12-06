@@ -7,7 +7,8 @@ jest.mock('pg', () => ({
     }
 }));
 
-const { rewriteSql, resolveSslOptions, resolveConnectionString } = require('../config/database');
+const database = require('../config/database');
+const { rewriteSql, resolveSslOptions, resolveConnectionString } = database;
 
 describe('PostgreSQL SQL compatibility adapter', () => {
     test('enables encrypted PostgreSQL connections when DB_SSLMODE=require', () => {
@@ -73,5 +74,22 @@ describe('PostgreSQL SQL compatibility adapter', () => {
         expect(q.text).toContain('target_locations @> ($1)::jsonb');
         expect(q.text).toContain("TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI')");
         expect(q.text).toContain('EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)::bigint');
+    });
+
+    test('returns actual rows for a data-modifying CTE with UPDATE RETURNING', async () => {
+        const rows = [{ session_id: 'session-1', preparation_verified_at: new Date('2026-12-06T00:00:00Z') }];
+        const fields = [{ name: 'session_id' }, { name: 'preparation_verified_at' }];
+        database.pool.query = jest.fn().mockResolvedValue({ rows, fields, rowCount: 1, command: 'SELECT' });
+
+        const result = await database.execute(
+            `WITH verified AS (
+                 UPDATE router_provisioning_sessions SET preparation_verified_at = NOW()
+                 WHERE session_id = ? RETURNING session_id, preparation_verified_at
+             ) SELECT session_id, preparation_verified_at FROM verified`,
+            ['session-1']
+        );
+
+        expect(database.pool.query).toHaveBeenCalledWith(expect.stringMatching(/^WITH verified AS/i), ['session-1']);
+        expect(result).toEqual([rows, fields]);
     });
 });

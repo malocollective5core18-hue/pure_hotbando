@@ -177,16 +177,18 @@ async function verifyPreparation({ sessionId, preparationToken, serialNumber, id
     }
     const safeValue = (value, max) => String(value || '').trim().slice(0, max) || null;
     const [updated] = await db.execute(
-        `UPDATE router_provisioning_sessions
-         SET preparation_verified_at = COALESCE(preparation_verified_at, NOW()),
-             preparation_serial_normalized = COALESCE(preparation_serial_normalized, ?),
-             preparation_identity = COALESCE(preparation_identity, ?), preparation_model = COALESCE(preparation_model, ?),
-             preparation_firmware_version = COALESCE(preparation_firmware_version, ?),
-             preparation_routeros_version = COALESCE(preparation_routeros_version, ?)
-         WHERE session_id = ? AND preparation_token_hash = ? AND target_serial_normalized = ?
-           AND state = 'issued' AND revoked_at IS NULL AND expires_at > NOW()
-           AND (preparation_verified_at IS NULL OR preparation_serial_normalized = ?)
-         RETURNING session_id, target_serial_normalized, preparation_verified_at`,
+        `WITH verified AS (
+             UPDATE router_provisioning_sessions
+             SET preparation_verified_at = COALESCE(preparation_verified_at, NOW()),
+                 preparation_serial_normalized = COALESCE(preparation_serial_normalized, ?),
+                 preparation_identity = COALESCE(preparation_identity, ?), preparation_model = COALESCE(preparation_model, ?),
+                 preparation_firmware_version = COALESCE(preparation_firmware_version, ?),
+                 preparation_routeros_version = COALESCE(preparation_routeros_version, ?)
+             WHERE session_id = ? AND preparation_token_hash = ? AND target_serial_normalized = ?
+               AND state = 'issued' AND revoked_at IS NULL AND expires_at > NOW()
+               AND (preparation_verified_at IS NULL OR preparation_serial_normalized = ?)
+             RETURNING session_id, target_serial_normalized, preparation_verified_at
+         ) SELECT session_id, target_serial_normalized, preparation_verified_at FROM verified`,
         [serial, safeValue(identity, 255), safeValue(model, 255), safeValue(firmwareVersion, 100),
             version.slice(0, 100), sessionId, hashToken(preparationToken), serial, serial]
     );
