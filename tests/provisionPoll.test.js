@@ -1,180 +1,74 @@
-/**
- * Router provisioning poll — GET /api/zero-touch/provision/:routerID
- *
- * A router that is still PENDING must receive the wait-and-poll script and
- * the DB must stay untouched; a router the owner APPROVED (setup_status =
- * 'configuring') must receive the full provisioning script but remain
- * CONFIGURING until the script-completion heartbeat and fresh server-side
- * WireGuard handshake are both verified.
- */
-
-process.env.ROUTER_REGISTRATION_SECRET = 'test-registration-secret';
-process.env.PUBLIC_BASE_URL = 'https://example.test';
-process.env.SERVER_PUBLIC_HOST = 'hotbandowifi.online';
-process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
-process.env.WG_PORT = '443';
-
 const express = require('express');
 const request = require('supertest');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 
-// provisionRouter() re-publishes the peer descriptor; keep it in a temp dir
-// instead of the container/host default path.
-const peersDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hotbando-poll-'));
-process.env.WG_PEERS_DIR = peersDir;
-
-jest.mock('../config/database', () => ({ execute: jest.fn(), query: jest.fn() }));
-jest.mock('../utils/logger', () => ({
-    info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn()
+jest.mock('../config/database', () => ({ execute: jest.fn(async () => [[], []]) }));
+jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
+const mockFindCredential = jest.fn();
+const mockGetCredentialSet = jest.fn();
+jest.mock('../services/routerCredentials', () => ({
+    findRouterCredential: (...args) => mockFindCredential(...args),
+    getRouterCredentialSet: (...args) => mockGetCredentialSet(...args)
 }));
-jest.mock('../utils/encryption', () => ({
-    encrypt: (v) => `enc:${v}`,
-    decrypt: (v) => v,
-    isEncrypted: () => false
-}));
-jest.mock('../utils/mikrotik', () => ({
-    getRouterConnection: jest.fn(),
-    fetchAndImportScript: jest.fn()
+const mockProvisionRouter = jest.fn();
+jest.mock('../utils/routerProvision', () => ({
+    provisionRouter: (...args) => mockProvisionRouter(...args),
+    registerRouter: jest.fn(),
+    generateProvisioningPackage: (payload) => `# HB-MAC ${'0'.repeat(128)}\n${payload}`
 }));
 
-const db = require('../config/database');
 const zeroTouchRouter = require('../routes/zeroTouch');
-
-const ROUTER_ID = 'HB-D5AD0DD733CD';
-const SECRET = 'test-registration-secret';
-const state = { row: null };
-
-function row(overrides = {}) {
-    return {
-        id: 1,
-        router_id: ROUTER_ID,
-        router_name: 'Gate 1',
-        host: '10.7.0.2',
-        port: 8728,
-        user: 'admin',
-        password: 'enc:admin',
-        ssid: 'HotBando-Free-WiFi',
-        status: 'offline',
-        setup_status: 'configuring',
-        wireguard_ip: '10.7.0.2',
-        wireguard_public_key: 'ROUTERPUBKEY',
-        wireguard_private_key: 'ROUTERPRIVATEKEY',
-        wireguard_preshared_key: 'ROUTERPSK',
-        wireguard_configured: 1,
-        ...overrides
-    };
-}
-
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 app.use('/api/zero-touch', zeroTouchRouter);
 
+const routerId = 'HB-ROUTER-123';
+const token = 'p'.repeat(43);
+const https = (call) => call.set('x-forwarded-proto', 'https');
+
 beforeEach(() => {
-    state.row = row();
-    db.execute.mockImplementation(async (sql) => {
-        if (/SELECT \* FROM mikrotiks WHERE router_id = \?/.test(sql)) {
-            return [[{ ...state.row }], []];
-        }
-        return [{ affectedRows: 0, insertId: 0 }, []];
-    });
+    jest.clearAllMocks();
+    mockFindCredential.mockResolvedValue({ routerId, scope: 'poll' });
+    mockGetCredentialSet.mockResolvedValue({ configMacKey: 'c'.repeat(64) });
+    mockProvisionRouter.mockResolvedValue({ router: { router_id: routerId }, script: '# approved config', pending: false });
 });
 
-function writes() {
-    return db.execute.mock.calls
-        .map(([sql]) => sql)
-        .filter(sql => /^\s*UPDATE mikrotiks/i.test(sql));
-}
-
-afterAll(() => {
-    try { fs.rmSync(peersDir, { recursive: true, force: true }); } catch (e) { /* best effort */ }
-});
-
-describe('provision poll delivery', () => {
-    test('pending router gets the wait-and-poll script and no state change', async () => {
-        state.row.setup_status = 'pending';
-
-        const res = await request(app)
-            .get(`/api/zero-touch/provision/${ROUTER_ID}?secret=${SECRET}`);
-
-        expect(res.status).toBe(200);
-        expect(res.headers['x-hotbando-status']).toBe('pending');
-        expect(res.text).toContain('hotbando-poll');
-        expect(res.text).toContain('awaiting CONNECT approval');
-        expect(res.text).not.toContain('wg-hotbando');
-        expect(writes()).toHaveLength(0);
+describe('router-scoped configuration polling', () => {
+    test('does not accept the legacy GET route with query credentials', async () => {
+        const response = await request(app).get(`/api/zero-touch/provision/${routerId}?secret=${token}`);
+        expect(response.status).toBe(405);
+        expect(response.headers.allow).toBe('POST');
     });
 
-    test('approved router gets the FULL script but remains configuring until verified heartbeat', async () => {
-        state.row.setup_status = 'configuring';
-
-        const res = await request(app)
-            .get(`/api/zero-touch/provision/${ROUTER_ID}?secret=${SECRET}`);
-
-        expect(res.status).toBe(200);
-        expect(res.headers['x-hotbando-status']).toBe('ready');
-        expect(res.text).toContain('/interface wireguard add name="wg-hotbando"');
-        expect(res.text).toContain('endpoint-port=443');
-        expect(res.text).toContain('SERVERPUBKEY4444');
-        expect(res.text).toContain('address=10.7.0.2/32');
-        // Serving a script is not proof the router imported or applied it.
-        const stateChange = writes().find(sql => /setup_status = 'configuring'/.test(sql));
-        expect(stateChange).toBeDefined();
-        expect(stateChange).toMatch(/status = 'offline'/);
-        expect(writes().some(sql => /setup_status = 'configured'/.test(sql))).toBe(false);
+    test('rejects query credentials and validates the poll-scoped body token', async () => {
+        const query = await https(request(app).post(`/api/zero-touch/provision?credential=${token}`))
+            .send({ router_id: routerId });
+        expect(query.status).toBe(400);
+        const response = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: routerId, credential: token });
+        expect(response.status).toBe(200);
+        expect(response.headers['x-hotbando-status']).toBe('configuring');
+        expect(response.text).toContain('HB-MAC');
+        expect(mockFindCredential).toHaveBeenCalledWith(routerId, 'poll', token);
     });
 
-    test('already-configured router is still served (re-pull after factory reset)', async () => {
-        state.row.setup_status = 'configured';
-
-        const res = await request(app)
-            .get(`/api/zero-touch/provision/${ROUTER_ID}?secret=${SECRET}`);
-
-        expect(res.status).toBe(200);
-        expect(res.headers['x-hotbando-status']).toBe('ready');
-        expect(res.text).toContain('/interface wireguard add name="wg-hotbando"');
+    test('returns no configuration package while owner approval is pending', async () => {
+        mockProvisionRouter.mockResolvedValueOnce({ pending: true, script: '# pending approval' });
+        const response = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: routerId, credential: token });
+        expect(response.status).toBe(200);
+        expect(response.headers['x-hotbando-status']).toBe('pending');
+        expect(response.text).not.toContain('HB-MAC');
+        expect(response.text).toContain('awaiting explicit owner approval');
     });
 
-    test('wrong secret is rejected without touching the DB', async () => {
-        const res = await request(app)
-            .get(`/api/zero-touch/provision/${ROUTER_ID}?secret=wrong`);
-
-        expect(res.status).toBe(401);
-        expect(res.text || '').not.toContain('wg-hotbando');
-        expect(db.execute).not.toHaveBeenCalled();
-    });
-
-    test('a rejected poll is logged so a stale secret is diagnosable (no secret leaked)', async () => {
-        const logger = require('../utils/logger');
-        logger.warn.mockClear();
-
-        await request(app)
-            .get(`/api/zero-touch/provision/${ROUTER_ID}?secret=stale-value`)
-            .expect(401);
-
-        expect(logger.warn).toHaveBeenCalled();
-        const logged = JSON.stringify(logger.warn.mock.calls);
-        expect(logged).toContain('invalid registration secret');
-        expect(logged).toContain(ROUTER_ID);
-        // Neither the presented nor the configured secret may ever be logged.
-        expect(logged).not.toContain('stale-value');
-        expect(logged).not.toContain(SECRET);
-    });
-
-    test('delivery of the FULL script is logged (id only, never the script)', async () => {
-        const logger = require('../utils/logger');
-        logger.info.mockClear();
-
-        const res = await request(app)
-            .get(`/api/zero-touch/provision/${ROUTER_ID}?secret=${SECRET}`);
-
-        expect(res.status).toBe(200);
-        expect(logger.info).toHaveBeenCalled();
-        const logged = JSON.stringify(logger.info.mock.calls);
-        expect(logged).toContain('Provisioning script delivered');
-        expect(logged).toContain(ROUTER_ID);
-        expect(logged).not.toContain('wg-hotbando');
-        expect(logged).not.toContain('ROUTERPRIVATEKEY');
+    test('configured routers do not receive a repeated full configuration import', async () => {
+        mockProvisionRouter.mockResolvedValueOnce({ pending: true, status: 'configured', script: '# already configured' });
+        const response = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: routerId, credential: token });
+        expect(response.status).toBe(200);
+        expect(response.headers['x-hotbando-status']).toBe('configured');
+        expect(response.text).not.toContain('approved config');
     });
 });

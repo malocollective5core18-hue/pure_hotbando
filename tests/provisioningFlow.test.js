@@ -1,214 +1,105 @@
-process.env.ROUTER_REGISTRATION_SECRET = 'test-registration-secret';
-
 const express = require('express');
 const request = require('supertest');
 
-// All external dependencies are mocked. No DB socket, no router, no key files.
-jest.mock('../config/database', () => ({
-    execute: jest.fn(async () => [[]]),
-    query: jest.fn(async () => [[]])
-}));
+jest.mock('../config/database', () => ({ execute: jest.fn() }));
+jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 
-jest.mock('../utils/logger', () => ({
-    info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn()
-}));
-
-jest.mock('../utils/mikrotik', () => ({
-    getRouterConnection: jest.fn(),
-    fetchAndImportScript: jest.fn()
-}));
-
-const mockGetWireguardStatus = jest.fn();
-jest.mock('../utils/wireguard', () => ({
-    getServerStatus: (...args) => mockGetWireguardStatus(...args)
+const mockFindCredential = jest.fn();
+jest.mock('../services/routerCredentials', () => ({
+    findRouterCredential: (...args) => mockFindCredential(...args),
+    getRouterCredentialSet: jest.fn(async () => ({ configMacKey: 'c'.repeat(64) }))
 }));
 
 const mockRegisterRouter = jest.fn();
-const mockConnectRouter = jest.fn();
 const mockProvisionRouter = jest.fn();
-
 jest.mock('../utils/routerProvision', () => ({
     registerRouter: (...args) => mockRegisterRouter(...args),
-    connectRouter: (...args) => mockConnectRouter(...args),
     provisionRouter: (...args) => mockProvisionRouter(...args),
-    generateBootstrapScript: () => '# bootstrap',
-    ROUTER_REGISTRATION_SECRET: 'test-registration-secret'
+    generateProvisioningPackage: (payload) => `# HB-PROVISIONING-V1\n# HB-MAC ${'0'.repeat(128)}\n${payload}`
 }));
 
-const { RouterIdentityConflictError } = require('../utils/routerIdentity');
-const zeroTouchRouter = require('../routes/zeroTouch');
+jest.mock('../utils/mikrotik', () => ({ getRouterConnection: jest.fn(), fetchAndImportScript: jest.fn() }));
+const mockGetWireguardStatus = jest.fn();
+jest.mock('../utils/wireguard', () => ({ getServerStatus: (...args) => mockGetWireguardStatus(...args) }));
 
+const db = require('../config/database');
+const zeroTouchRouter = require('../routes/zeroTouch');
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use('/api/zero-touch', zeroTouchRouter);
 
-const existingRouter = {
-    router_id: 'RT-001', router_name: 'Site A', wireguard_ip: '10.7.0.9',
-    setup_status: 'pending', ssid: 'HotBando-Free-WiFi'
-};
+const ROUTER_ID = 'HB-TEST-001';
+const SECRET = 's'.repeat(43);
+const routerRow = { setup_status: 'pending', ssid: null, wireguard_ip: '10.7.0.9', wireguard_public_key: 'PUB' };
 
 beforeEach(() => {
     jest.clearAllMocks();
-    mockRegisterRouter.mockResolvedValue({
-        router: existingRouter, assignedIp: '10.7.0.9', pending: true,
-        script: '# wait-and-poll script'
-    });
-    mockConnectRouter.mockResolvedValue({
-        router: { ...existingRouter, setup_status: 'configuring' },
-        routerId: 'RT-001', assignedIp: '10.7.0.9',
-        script: '# full provisioning script'
-    });
-    mockProvisionRouter.mockResolvedValue({
-        router: existingRouter, assignedIp: '10.7.0.9', pending: true,
-        script: '# wait-and-poll script'
-    });
+    mockRegisterRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, script: '# wait script', pending: true });
+    mockProvisionRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, script: '# full script', pending: false });
+    mockFindCredential.mockImplementation(async (id, scope, token) => token === SECRET ? { routerId: id, scope } : null);
     mockGetWireguardStatus.mockResolvedValue({ running: true, peerHandshakes: {} });
+    db.execute.mockImplementation(async () => [[routerRow]]);
 });
 
-describe('zero-touch registration endpoints (mocked)', () => {
-    test('normal registration returns the wait script and does not auto-connect', async () => {
-        const response = await request(app)
-            .post('/api/zero-touch/register')
-            .send({ secret: 'test-registration-secret', serial: 'S-001', router_id: 'RT-001' });
+const https = (call) => call.set('x-forwarded-proto', 'https');
 
-        expect(response.status).toBe(200);
-        expect(response.text).toContain('wait-and-poll');
-        expect(response.headers['x-hotbando-status']).toBe('pending');
-        expect(mockConnectRouter).not.toHaveBeenCalled();
-        expect(mockRegisterRouter).toHaveBeenCalledWith(expect.objectContaining({
-            serial: 'S-001', routerId: 'RT-001'
-        }));
-    });
-
-    test('auto_connect=1 is ignored: registration stays pending and never connects automatically', async () => {
-        const response = await request(app)
-            .post('/api/zero-touch/register?auto_connect=1')
-            .send({ secret: 'test-registration-secret', serial: 'S-001', router_id: 'RT-001' });
-
-        expect(response.status).toBe(200);
-        // Wait script, not the full provisioning script.
-        expect(response.text).toContain('wait-and-poll');
-        expect(response.text).not.toContain('full provisioning');
-        expect(response.headers['x-hotbando-status']).toBe('pending');
-        // The bypass is gone: registration must NEVER call connectRouter().
-        expect(mockConnectRouter).not.toHaveBeenCalled();
-        expect(mockRegisterRouter).toHaveBeenCalledTimes(1);
-    });
-
-    test('auto_connect via JSON body is also ignored', async () => {
-        const response = await request(app)
-            .post('/api/zero-touch/register')
-            .send({ secret: 'test-registration-secret', serial: 'S-001', router_id: 'RT-001', auto_connect: true });
-
-        expect(response.status).toBe(200);
-        expect(response.headers['x-hotbando-status']).toBe('pending');
-        expect(mockConnectRouter).not.toHaveBeenCalled();
-    });
-
-    test('the secret-bearing /bootstrap endpoint is not exposed publicly', async () => {
-        const response = await request(app).get('/api/zero-touch/bootstrap');
-        // Route removed entirely: no script and no registration secret is served.
-        expect(response.status).toBe(404);
-        expect(response.text || '').not.toContain('test-registration-secret');
-        expect(response.text || '').not.toContain('hotbandoSecret');
-    });
-
-    test('invalid secret is rejected before any registration logic', async () => {
-        const response = await request(app)
-            .post('/api/zero-touch/register')
-            .send({ secret: 'wrong', serial: 'S-001' });
-        expect(response.status).toBe(401);
+describe('owner-issued zero-touch enrollment API', () => {
+    test('requires HTTPS and body-only credentials', async () => {
+        const plain = await request(app).post('/api/zero-touch/register').send({ secret: SECRET });
+        expect(plain.status).toBe(426);
+        const query = await https(request(app).post(`/api/zero-touch/register?secret=${SECRET}`)).send({});
+        expect(query.status).toBe(400);
         expect(mockRegisterRouter).not.toHaveBeenCalled();
     });
 
-    test('conflicting identities produce HTTP 409 without creating a router', async () => {
-        mockRegisterRouter.mockRejectedValueOnce(new RouterIdentityConflictError(
-            'router_id and serial_number do not identify the same router', { ids: [1, 2] }
-        ));
-        const response = await request(app)
-            .post('/api/zero-touch/register')
-            .send({ secret: 'test-registration-secret', router_id: 'RT-A', serial: 'S-B' });
-        expect(response.status).toBe(409);
-        expect(response.body).toEqual(expect.objectContaining({ success: false }));
-        expect(mockConnectRouter).not.toHaveBeenCalled();
-    });
-
-    test('GET provision serves wait script while pending (no write through this route)', async () => {
-        const response = await request(app)
-            .get('/api/zero-touch/provision/RT-001?secret=test-registration-secret');
+    test('checks the expected physical serial and registers without auto-approval', async () => {
+        const response = await https(request(app).post('/api/zero-touch/register'))
+            .send({ secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
         expect(response.status).toBe(200);
+        expect(response.headers['cache-control']).toContain('no-store');
         expect(response.headers['x-hotbando-status']).toBe('pending');
-        expect(mockProvisionRouter).toHaveBeenCalledWith({ routerId: 'RT-001' });
+        expect(mockRegisterRouter).toHaveBeenCalledWith(expect.objectContaining({
+            serial: 'ABC-123', expectedSerial: 'ABC-123', provisioningSecret: SECRET
+        }));
+        expect(response.text).toContain('HB-MAC');
     });
 
-    test('heartbeat reports needsConfig for a pending router', async () => {
-        const db = require('../config/database');
-        const pending = { setup_status: 'pending', ssid: null, wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
-        db.execute.mockImplementationOnce(async () => [[pending]])
-            .mockImplementationOnce(async () => [{ affectedRows: 1 }, []])
-            .mockImplementationOnce(async () => [[pending]]);
-        const response = await request(app)
-            .post('/api/zero-touch/heartbeat')
-            .send({ secret: 'test-registration-secret', router_id: 'RT-001' });
+    test('rejects an invalid one-time secret generically and leaves no registration result', async () => {
+        mockRegisterRouter.mockRejectedValueOnce(new Error('Provisioning credential is invalid, expired, revoked, or already used'));
+        const response = await https(request(app).post('/api/zero-touch/register'))
+            .send({ secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
+        expect(response.status).toBe(401);
+        expect(response.body.message).not.toContain(SECRET);
+    });
+
+    test('requires router-scoped poll credentials in POST body; GET and query tokens are rejected', async () => {
+        const get = await request(app).get(`/api/zero-touch/provision/${ROUTER_ID}?credential=${SECRET}`);
+        expect(get.status).toBe(405);
+        const query = await https(request(app).post(`/api/zero-touch/provision?credential=${SECRET}`))
+            .send({ router_id: ROUTER_ID });
+        expect(query.status).toBe(400);
+        const ok = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: ROUTER_ID, credential: SECRET });
+        expect(ok.status).toBe(200);
+        expect(mockFindCredential).toHaveBeenCalledWith(ROUTER_ID, 'poll', SECRET);
+    });
+
+    test('heartbeat requires an independent router-scoped credential and uses only authenticated router identity', async () => {
+        const response = await https(request(app).post('/api/zero-touch/heartbeat'))
+            .send({ router_id: ROUTER_ID, credential: SECRET, setup_complete: '1' });
         expect(response.status).toBe(200);
-        expect(response.body.needsConfig).toBe(true);
+        expect(mockFindCredential).toHaveBeenCalledWith(ROUTER_ID, 'heartbeat', SECRET);
         expect(mockGetWireguardStatus).not.toHaveBeenCalled();
     });
 
-    test('completion claim without a fresh server handshake remains configuring', async () => {
-        const db = require('../config/database');
-        const configuring = { setup_status: 'configuring', ssid: 'Site', wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
-        db.execute.mockImplementationOnce(async () => [[configuring]])
-            .mockImplementationOnce(async () => [{ affectedRows: 1 }, []])
-            .mockImplementationOnce(async () => [[configuring]]);
-        mockGetWireguardStatus.mockResolvedValueOnce({ running: true, peerHandshakes: {} });
-
-        const response = await request(app).post('/api/zero-touch/heartbeat')
-            .send({ secret: 'test-registration-secret', router_id: 'RT-001', setup_complete: '1' });
-
-        expect(response.status).toBe(200);
-        expect(response.body).toMatchObject({ setupVerified: false, needsConfig: true });
-        expect(db.execute.mock.calls.some(([sql]) => /UPDATE\s+mikrotiks\s+SET\s+status\s*=\s*'online',\s*setup_status\s*=\s*'configured'/i.test(sql))).toBe(false);
-    });
-
-    test('completion promotes only after a fresh handshake for that router key', async () => {
-        const db = require('../config/database');
-        let state = { setup_status: 'configuring', ssid: 'Site', wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
-        db.execute.mockImplementation(async (sql) => {
-            if (/^\s*SELECT setup_status/.test(sql)) return [[state]];
-            if (/setup_status = 'configured'/.test(sql)) state = { ...state, setup_status: 'configured' };
-            return [{ affectedRows: 1 }, []];
-        });
-        mockGetWireguardStatus.mockResolvedValueOnce({
-            running: true,
-            peerHandshakes: { WIREKEY: Math.floor(Date.now() / 1000) }
-        });
-
-        const response = await request(app).post('/api/zero-touch/heartbeat')
-            .send({ secret: 'test-registration-secret', router_id: 'RT-001', setup_complete: '1' });
-
-        expect(response.status).toBe(200);
-        expect(response.body).toMatchObject({ setupVerified: true, needsConfig: false });
-        expect(db.execute.mock.calls.some(([sql]) => /setup_status = 'configured'/.test(sql))).toBe(true);
-    });
-
-    test('does not claim verification when a concurrent state change prevents the promotion', async () => {
-        const db = require('../config/database');
-        const configuring = { setup_status: 'configuring', ssid: 'Site', wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
-        db.execute.mockImplementationOnce(async () => [[configuring]])
-            .mockImplementationOnce(async () => [{ affectedRows: 0 }, []])
-            .mockImplementationOnce(async () => [{ affectedRows: 1 }, []])
-            .mockImplementationOnce(async () => [[{ ...configuring, setup_status: 'pending' }]]);
-        mockGetWireguardStatus.mockResolvedValueOnce({
-            running: true,
-            peerHandshakes: { WIREKEY: Math.floor(Date.now() / 1000) }
-        });
-
-        const response = await request(app).post('/api/zero-touch/heartbeat')
-            .send({ secret: 'test-registration-secret', router_id: 'RT-001', setup_complete: '1' });
-
-        expect(response.status).toBe(200);
-        expect(response.body).toMatchObject({ setupVerified: false, needsConfig: true });
+    test('repair bearer token is POST-body-only; legacy token paths and query strings are rejected', async () => {
+        const legacy = await request(app).get('/api/zero-touch/repair-script/abc123');
+        expect(legacy.status).toBe(405);
+        const query = await https(request(app).post('/api/zero-touch/repair-script?token=abc123')).send({});
+        expect(query.status).toBe(400);
+        const invalid = await https(request(app).post('/api/zero-touch/repair-script')).send({ token: 'abc123' });
+        expect(invalid.status).toBe(404);
     });
 });

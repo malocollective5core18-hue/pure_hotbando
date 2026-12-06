@@ -128,4 +128,26 @@ describe('bounded RouterOS writes', () => {
         await expect(mikrotikService._withOperationTimeout(new Promise(() => {}), 'test-operation'))
             .rejects.toMatchObject({ code: 'HB-MIKROTIK-OPERATION-TIMEOUT' });
     });
+
+    test('repair downloads send bearer tokens in HTTPS POST data with certificate checks enabled', async () => {
+        const calls = [];
+        let fileReads = 0;
+        const conn = { write: jest.fn(async (command, args) => {
+            calls.push({ command, args });
+            if (command === '/file/print') return fileReads++ === 0 ? [] : [{ size: '400' }];
+            if (command === '/tool/fetch') return [{ status: 'finished' }];
+            return [];
+        }) };
+        const connectionSpy = jest.spyOn(mikrotikService, 'getRouterConnection').mockResolvedValue(conn);
+        const token = 'repair-secret-test-012345678901234567890';
+        await expect(mikrotikService.fetchAndImportScript(
+            'HB-1', 'https://example.test/api/zero-touch/repair-script', 'repair.rsc', null, `token=${token}`
+        )).resolves.toBe(true);
+        const fetch = calls.find(call => call.command === '/tool/fetch');
+        expect(fetch.args).toContain('=http-method=post');
+        expect(fetch.args).toContain(`=http-data=token=${token}`);
+        expect(fetch.args).toContain('=check-certificate=yes');
+        expect(fetch.args.find(value => value.startsWith('=url='))).toBe('=url=https://example.test/api/zero-touch/repair-script');
+        connectionSpy.mockRestore();
+    });
 });

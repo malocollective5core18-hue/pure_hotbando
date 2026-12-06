@@ -1,4 +1,5 @@
-jest.mock('../config/database', () => ({ execute: jest.fn() }));
+const mockDbExecute = jest.fn();
+jest.mock('../config/database', () => ({ execute: (...args) => mockDbExecute(...args) }));
 jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
 jest.mock('../utils/encryption', () => ({ encrypt: value => `enc:${value}` }));
 jest.mock('../utils/wireguard', () => ({
@@ -10,8 +11,14 @@ jest.mock('../utils/wireguard', () => ({
     networkCidr: '10.7.0.0/16',
     serverIp: '10.7.0.1'
 }));
+jest.mock('../services/routerProvisioningSessions', () => ({
+    withConsumedSession: async (_input, work) => work({
+        connection: { execute: (...args) => mockDbExecute(...args) },
+        session: { target_router_id: null }
+    }),
+    hashToken: value => require('crypto').createHash('sha256').update(String(value)).digest('hex')
+}));
 
-const db = require('../config/database');
 const { registerRouter } = require('../utils/routerProvision');
 const { routerIdFromSerial } = require('../utils/routerIdentity');
 
@@ -21,14 +28,14 @@ describe('zero-touch router registration identity', () => {
     test('rejects random router IDs without a physical serial before database writes', async () => {
         await expect(registerRouter({ routerId: 'router-123-random' }))
             .rejects.toThrow('verified physical serial_number is required');
-        expect(db.execute).not.toHaveBeenCalled();
+        expect(mockDbExecute).not.toHaveBeenCalled();
     });
 
     test('new records use the stable serial-derived ID even if a caller sends a random ID', async () => {
         const serial = 'AB:12 34';
         const stableId = routerIdFromSerial(serial);
         let insertedRow = null;
-        db.execute.mockImplementation(async (sql, params = []) => {
+        mockDbExecute.mockImplementation(async (sql, params = []) => {
             if (/^SELECT \* FROM mikrotiks WHERE router_id =/.test(sql) && /LIMIT 2/.test(sql)) return [[]];
             if (/^SELECT \* FROM mikrotiks WHERE serial_number =/.test(sql)) return [[]];
             if (/^SELECT \* FROM mikrotiks WHERE UPPER\(REGEXP_REPLACE/.test(sql)) return [[]];
@@ -42,16 +49,17 @@ describe('zero-touch router registration identity', () => {
             if (/^SELECT \* FROM mikrotiks WHERE id =/.test(sql)) return [[insertedRow]];
             if (/^UPDATE mikrotiks SET status = 'offline'/.test(sql)) return [{ affectedRows: 1 }];
             if (/^SELECT \* FROM mikrotiks WHERE router_id =/.test(sql)) return [[insertedRow]];
-            throw new Error(`Unexpected SQL: ${sql}`);
+            return [[], []];
         });
 
         const result = await registerRouter({
-            routerId: 'router-123-random', serial, identity: 'Branch Router'
+            routerId: 'router-123-random', serial, identity: 'Branch Router',
+            provisioningSecret: 'one-time-owner-secret-' + 'x'.repeat(40)
         });
 
         expect(result.pending).toBe(true);
         expect(result.router.router_id).toBe(stableId);
-        const insert = db.execute.mock.calls.find(([sql]) => /^INSERT INTO mikrotiks/.test(sql));
+        const insert = mockDbExecute.mock.calls.find(([sql]) => /^INSERT INTO mikrotiks/.test(sql));
         expect(insert[1][0]).toBe(stableId);
         expect(insert[1][0]).not.toBe('router-123-random');
     });

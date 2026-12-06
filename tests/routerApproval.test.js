@@ -16,7 +16,6 @@ const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hotbando-approve-'));
 process.env.WG_PEERS_DIR = sharedDir;
 process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
 process.env.WG_PORT = '443';
-process.env.ROUTER_REGISTRATION_SECRET = 'test-registration-secret';
 process.env.PUBLIC_BASE_URL = 'https://example.test';
 process.env.SERVER_PUBLIC_HOST = 'hotbandowifi.online';
 process.env.RADIUS_SECRET = 'radius-secret-value';
@@ -38,6 +37,21 @@ const routerProvision = require('../utils/routerProvision');
 const wireguard = require('../utils/wireguard');
 
 const ROUTER_ID = 'HB-D5AD0DD733CD';
+
+function fullProvisioningScript() {
+    return routerProvision.generateProvisionScript({
+        router: state.row,
+        routerID: ROUTER_ID,
+        assignedIp: state.row.wireguard_ip,
+        credentials: { heartbeatToken: 'heartbeat-token-test-012345678901234567890123456789' },
+        wireguard: {
+            routerPublicKey: state.row.wireguard_public_key,
+            routerPrivateKey: state.row.wireguard_private_key,
+            serverPublicKey: 'SERVERPUBKEY4444',
+            presharedKey: state.row.wireguard_preshared_key
+        }
+    });
+}
 
 const state = { row: null };
 
@@ -105,6 +119,7 @@ describe('connectRouter (owner approval)', () => {
         expect(approvalUpdate).toMatch(/host = \?/);
         expect(result.status).toBe('configuring');
         expect(result.assignedIp).toBe('10.7.0.2');
+        expect(result.script).toBeUndefined();
     });
 
     test('publishes the router descriptor + .apply into the shared watcher directory', async () => {
@@ -153,7 +168,7 @@ describe('connectRouter (owner approval)', () => {
 describe('generated provisioning script (live configuration)', () => {
     test('uses the live WG port (443), server public key and router tunnel IP', async () => {
         const result = await routerProvision.connectRouter(ROUTER_ID);
-        const script = result.script;
+        const script = fullProvisioningScript();
 
         // Endpoint port must come from WG_PORT, never the 51820 default.
         expect(process.env.WG_PORT).toBe('443');
@@ -174,6 +189,7 @@ describe('generated provisioning script (live configuration)', () => {
 
     test('never writes keys or secrets to the log', async () => {
         const result = await routerProvision.connectRouter(ROUTER_ID);
+        const script = fullProvisioningScript();
 
         const logged = JSON.stringify([
             ...logger.info.mock.calls,
@@ -186,11 +202,13 @@ describe('generated provisioning script (live configuration)', () => {
         expect(logged).not.toContain('radius-secret-value');
         // The script itself must carry the router private key (it configures
         // the router) — but only the script, never a log line.
-        expect(result.script).toContain('ROUTERPRIVATEKEY');
+        expect(script).toContain('ROUTERPRIVATEKEY');
+        expect(result).not.toHaveProperty('script');
     });
 
     test('the provision script is safe to retry: managed resources are reconciled in place', async () => {
-        const { script } = await routerProvision.connectRouter(ROUTER_ID);
+        await routerProvision.connectRouter(ROUTER_ID);
+        const script = fullProvisioningScript();
 
         // Never wipe a pre-existing site hotspot / RADIUS configuration.
         expect(script).not.toMatch(/\/ip hotspot remove \[find\]/);

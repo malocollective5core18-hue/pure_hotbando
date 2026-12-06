@@ -222,21 +222,27 @@
         <div class="section-card lg:col-span-2">
           <div class="section-header"><h3 class="section-title"><i class="fas fa-satellite-dish" style="color: #FF7A30"></i> Plug in a new router</h3></div>
           <div class="section-body space-y-2">
-            <ol class="text-xs space-y-1.5 list-decimal pl-4" style="color: #9ca3af">
-              <li>Connect WAN (internet) + power. Join the router WiFi or LAN, then open <span class="font-mono text-white">http://192.168.88.1</span>.</li>
-              <li>WebFig → Terminal. Copy the script below and paste it once, then press Enter.</li>
-              <li>The router phones home and appears under <b>Waiting for Connect</b> (PENDING). Press <b>Connect</b>.</li>
-            </ol>
-            <p class="text-xs" style="color: #6b7280">Do not use Auto-Detect or 192.168.88.1 from this admin portal — the server is in the cloud and cannot reach that IP.</p>
+            <p class="text-xs" style="color: #9ca3af">Generate a short-lived credential for the physical router. Its serial number is checked by the router and server before enrollment.</p>
+            <label class="block text-xs" style="color: #9ca3af">RouterBOARD serial number
+              <input v-model.trim="enrollmentSerial" class="form-input mt-1 w-full" autocomplete="off" placeholder="Enter the serial printed on the router" :disabled="!!issuedSecret" />
+            </label>
             <div class="flex gap-2 flex-wrap">
-              <button @click="loadBootstrap()" :disabled="loadingBootstrap" class="btn btn-secondary btn-sm">
-                <i class="fas mr-1" :class="loadingBootstrap ? 'fa-spinner fa-spin' : 'fa-file-code'"></i> {{ bootstrapScript ? 'Reload script' : 'Load site script' }}
+              <button @click="createEnrollment" :disabled="creatingEnrollment || !enrollmentSerial || !!issuedSecret" class="btn btn-primary btn-sm">
+                <i class="fas mr-1" :class="creatingEnrollment ? 'fa-spinner fa-spin' : 'fa-key'"></i> Generate one-time secret
               </button>
-              <button v-if="bootstrapScript" @click="copyBootstrap()" class="btn btn-primary btn-sm"><i class="fas fa-copy mr-1"></i> Copy script</button>
-              <button v-if="bootstrapScript" @click="downloadBootstrap()" class="btn btn-secondary btn-sm"><i class="fas fa-download mr-1"></i> Download .rsc</button>
+              <button v-if="issuedSecret" @click="copyEnrollmentSecret" class="btn btn-secondary btn-sm"><i class="fas fa-copy mr-1"></i> Copy secret</button>
+              <button v-if="bootstrapScript" @click="copyBootstrap" class="btn btn-secondary btn-sm"><i class="fas fa-file-code mr-1"></i> Copy bootstrap</button>
+              <button v-if="bootstrapScript" @click="downloadBootstrap" class="btn btn-secondary btn-sm"><i class="fas fa-download mr-1"></i> Download .rsc</button>
             </div>
-            <div v-if="bootstrapScript">
-              <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background: #0a0a0f; border: 1px solid var(--border); color: #9ca3af">{{ bootstrapScript }}</pre>
+            <div v-if="issuedSecret" class="rounded-xl p-3 space-y-2" style="background: #0a0a0f; border: 1px solid var(--border)">
+              <p class="text-xs" style="color: #fbbf24">Shown once in this browser session. Copy the secret or bootstrap now; it is not saved in browser storage.</p>
+              <div class="text-xs" style="color: #9ca3af">Router {{ issuedSession?.serialNumber }} · created {{ formatDate(issuedSession?.createdAt) }} · expires {{ formatDate(issuedSession?.expiresAt) }} ({{ countdown(issuedSession?.expiresAt) }} remaining)</div>
+              <code class="block break-all select-all text-xs text-white">{{ issuedSecret }}</code>
+              <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background: #111118; border: 1px solid var(--border); color: #9ca3af">{{ bootstrapScript }}</pre>
+              <button @click="clearIssuedSecret" class="btn btn-secondary btn-sm">Clear secret from this page</button>
+            </div>
+            <div class="text-xs" style="color: #6b7280">
+              Connect WAN and power, open <span class="font-mono text-white">http://192.168.88.1</span>, then paste the copied bootstrap into WebFig → Terminal. The router stays PENDING until an admin explicitly presses Connect.
             </div>
           </div>
         </div>
@@ -265,6 +271,22 @@
             </div>
           </div>
           <p v-else class="text-sm text-center py-4" style="color: #6b7280">No pending routers. A router appears here within a minute of the site paste.</p>
+        </div>
+      </div>
+      <div class="section-card mt-4">
+        <div class="section-header">
+          <h3 class="section-title"><i class="fas fa-key" style="color: #60a5fa"></i> Enrollment sessions</h3>
+          <button @click="loadProvisioningSessions" class="btn btn-secondary btn-sm">Refresh sessions</button>
+        </div>
+        <div class="section-body space-y-2">
+          <div v-for="session in provisioningSessions" :key="session.session_id" class="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl" style="background: #0a0a0f; border: 1px solid var(--border)">
+            <div class="text-xs">
+              <div class="text-white font-mono">{{ session.target_serial_normalized }} · {{ session.state.toUpperCase() }}</div>
+              <div style="color: #9ca3af">Created {{ formatDate(session.created_at) }} · expires {{ formatDate(session.expires_at) }}</div>
+            </div>
+            <button v-if="session.state === 'issued'" @click="revokeProvisioningSession(session)" class="btn btn-secondary btn-sm">Revoke</button>
+          </div>
+          <p v-if="!provisioningSessions.length" class="text-xs" style="color: #6b7280">No provisioning sessions have been created.</p>
         </div>
       </div>
     </template>
@@ -428,7 +450,7 @@
     </template>
 
     <!-- ===================== ROUTER DETAIL MODAL ===================== -->
-    <div v-if="detailRouter" class="fixed inset-0 flex items-center justify-center z-50 p-4" style="background: rgba(0,0,0,0.7)" @click.self="detailRouter = null">
+    <div v-if="detailRouter" class="fixed inset-0 flex items-center justify-center z-50 p-4" style="background: rgba(0,0,0,0.7)" @click.self="closeDetail">
       <div class="section-card w-full max-w-3xl max-h-[90vh] overflow-y-auto">
         <div class="p-5 flex items-center justify-between" style="border-bottom: 1px solid var(--border)">
           <div class="flex items-center gap-3">
@@ -438,7 +460,7 @@
               <p class="text-xs" style="color: #6b7280">{{ detailRouter.router_id }} &middot; {{ detailRouter.host }}:{{ detailRouter.port || 8728 }}</p>
             </div>
           </div>
-          <button @click="detailRouter = null" class="p-2 rounded-lg" style="color: #6b7280"><i class="fas fa-times text-lg hover:text-white"></i></button>
+          <button @click="closeDetail" class="p-2 rounded-lg" style="color: #6b7280"><i class="fas fa-times text-lg hover:text-white"></i></button>
         </div>
         <div class="p-5 space-y-4">
           <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -466,9 +488,15 @@
               <p class="text-sm font-mono text-white">{{ item.value || '---' }}</p>
             </div>
           </div>
+          <div v-if="rotationScript" class="rounded-xl p-3 space-y-2" style="background: #0a0a0f; border: 1px solid var(--border)">
+            <p class="text-xs" style="color: #fbbf24">Credential rotation is pending until this script runs on {{ rotationRouterId }}. Expires {{ formatDate(rotationExpiresAt) }}. Copy it now; the credentials are shown only in this response.</p>
+            <button @click="copyRotationScript" class="btn btn-secondary btn-sm">Copy rotation script</button>
+            <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-56 overflow-y-auto" style="background: #111118; border: 1px solid var(--border); color: #9ca3af">{{ rotationScript }}</pre>
+          </div>
           <div class="flex gap-2 pt-2">
-            <button v-if="detailRouter.setup_status === 'pending'" @click="connectRouter(detailRouter); detailRouter = null" class="btn btn-primary btn-sm"><i class="fas fa-plug mr-1"></i> Connect Router</button>
-            <button @click="editRouter(detailRouter); detailRouter = null" class="btn btn-secondary btn-sm"><i class="fas fa-edit mr-1"></i> Edit</button>
+            <button v-if="detailRouter.setup_status === 'pending'" @click="connectRouter(detailRouter); closeDetail()" class="btn btn-primary btn-sm"><i class="fas fa-plug mr-1"></i> Connect Router</button>
+            <button v-if="['pending', 'configuring', 'configured'].includes(detailRouter.setup_status)" @click="rotateRouterCredentials(detailRouter)" :disabled="rotatingCredentials" class="btn btn-secondary btn-sm"><i class="fas fa-key mr-1"></i>{{ rotatingCredentials ? 'Generating…' : 'Rotate router credentials' }}</button>
+            <button @click="editRouter(detailRouter); closeDetail()" class="btn btn-secondary btn-sm"><i class="fas fa-edit mr-1"></i> Edit</button>
             <button @click="deleteRouter(detailRouter)" class="btn btn-secondary btn-sm" style="color: #f87171"><i class="fas fa-trash mr-1"></i> Delete</button>
           </div>
         </div>
@@ -546,6 +574,8 @@ const search = ref('')
 const statusFilter = ref('')
 const toast = ref(null)
 let liveRefreshTimer = null
+let enrollmentExpiryTimer = null
+const currentTime = ref(Date.now())
 
 // Detect
 const detectForm = ref({ ip: '', port: 8728, user: 'admin', password: '' })
@@ -631,15 +661,34 @@ function showToast(message, type = 'success') {
 
 onMounted(async () => {
   loading.value = true
-  await Promise.all([loadRouters(), loadLocations(), loadWGStatus(), loadBootstrap()])
+  await Promise.all([loadRouters(), loadLocations(), loadWGStatus(), loadProvisioningSessions()])
   loading.value = false
   liveRefreshTimer = window.setInterval(() => loadRouters(), 60000)
+  enrollmentExpiryTimer = window.setInterval(() => {
+    currentTime.value = Date.now()
+    if (issuedSecret.value && issuedSession.value && new Date(issuedSession.value.expiresAt).getTime() <= currentTime.value) {
+      clearIssuedSecret()
+      showToast('The one-time provisioning secret expired. Generate a new one to continue.', 'error')
+    }
+    if (rotationScript.value && rotationExpiresAt.value && new Date(rotationExpiresAt.value).getTime() <= currentTime.value) {
+      rotationScript.value = ''
+      rotationExpiresAt.value = null
+      rotationRouterId.value = ''
+      showToast('The router credential rotation script expired.', 'error')
+    }
+  }, 1000)
 })
-onUnmounted(() => window.clearInterval(liveRefreshTimer))
+onUnmounted(() => {
+  window.clearInterval(liveRefreshTimer)
+  window.clearInterval(enrollmentExpiryTimer)
+  issuedSecret.value = ''
+  bootstrapScript.value = ''
+  rotationScript.value = ''
+})
 
 async function refreshAll() {
   loading.value = true
-  await Promise.all([loadRouters(), loadLocations(), loadWGStatus()])
+  await Promise.all([loadRouters(), loadLocations(), loadWGStatus(), loadProvisioningSessions()])
   loading.value = false
 }
 
@@ -886,18 +935,63 @@ function startWireGuardConfig() {
 
 // ── Site setup ──
 const bootstrapScript = ref('')
-const loadingBootstrap = ref(false)
+const enrollmentSerial = ref('')
+const issuedSecret = ref('')
+const issuedSession = ref(null)
+const creatingEnrollment = ref(false)
+const provisioningSessions = ref([])
+const rotatingCredentials = ref(false)
+const rotationScript = ref('')
+const rotationRouterId = ref('')
+const rotationExpiresAt = ref(null)
 const pendingRouters = computed(() => routers.value.filter(r => r.setup_status === 'pending'))
 
-async function loadBootstrap() {
-  loadingBootstrap.value = true
+function formatDate(value) {
+  return value ? new Date(value).toLocaleString() : 'unknown'
+}
+
+function countdown(value) {
+  if (!value) return 'unknown'
+  const seconds = Math.max(0, Math.ceil((new Date(value).getTime() - currentTime.value) / 1000))
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+}
+
+async function loadProvisioningSessions() {
   try {
-    const r = await adminGet('/mikrotik-setup/bootstrap')
-    bootstrapScript.value = r.script || ''
+    const result = await adminGet('/router-provisioning/sessions')
+    provisioningSessions.value = result.sessions || []
+  } catch (e) { showToast('Unable to load provisioning sessions', 'error') }
+}
+
+async function createEnrollment() {
+  if (creatingEnrollment.value || !enrollmentSerial.value) return
+  creatingEnrollment.value = true
+  bootstrapScript.value = ''
+  issuedSecret.value = ''
+  issuedSession.value = null
+  try {
+    const result = await adminPost('/router-provisioning/sessions', { serialNumber: enrollmentSerial.value })
+    issuedSecret.value = result.secret
+    issuedSession.value = result.session
+    bootstrapScript.value = result.bootstrapScript
+    await loadProvisioningSessions()
+    showToast('One-time credential created. Copy it before closing this page.', 'success')
   } catch (e) {
-    showToast('Failed to load site script', 'error')
+    showToast(e.response?.data?.message || 'Failed to generate provisioning secret', 'error')
+  } finally {
+    creatingEnrollment.value = false
   }
-  loadingBootstrap.value = false
+}
+
+async function copyEnrollmentSecret() {
+  try { await navigator.clipboard.writeText(issuedSecret.value); showToast('One-time secret copied', 'success') }
+  catch (e) { showToast('Copy failed — select the secret manually', 'error') }
+}
+
+function clearIssuedSecret() {
+  issuedSecret.value = ''
+  issuedSession.value = null
+  bootstrapScript.value = ''
 }
 
 async function copyBootstrap() {
@@ -907,6 +1001,35 @@ async function copyBootstrap() {
   } catch (e) {
     showToast('Copy failed — select the text manually', 'error')
   }
+}
+
+async function revokeProvisioningSession(session) {
+  try {
+    await adminPost(`/router-provisioning/sessions/${encodeURIComponent(session.session_id)}/revoke`, {})
+    await loadProvisioningSessions()
+    if (issuedSession.value?.sessionId === session.session_id) clearIssuedSecret()
+    showToast('Provisioning session revoked', 'success')
+  } catch (e) { showToast('Unable to revoke provisioning session', 'error') }
+}
+
+async function rotateRouterCredentials(router) {
+  if (rotatingCredentials.value) return
+  rotationScript.value = ''
+  rotatingCredentials.value = true
+  try {
+    const result = await adminPost(`/router-provisioning/routers/${encodeURIComponent(router.router_id)}/rotate`, {})
+    rotationScript.value = result.bootstrapScript || ''
+    rotationRouterId.value = result.routerId
+    rotationExpiresAt.value = result.expiresAt
+    showToast('Rotation script generated. Run it on the intended router before expiry.', 'success')
+  } catch (e) {
+    showToast(e.response?.data?.message || 'Unable to rotate router credentials', 'error')
+  } finally { rotatingCredentials.value = false }
+}
+
+async function copyRotationScript() {
+  try { await navigator.clipboard.writeText(rotationScript.value); showToast('Rotation script copied', 'success') }
+  catch (e) { showToast('Copy failed — select the script manually', 'error') }
 }
 
 function downloadBootstrap() {
@@ -928,6 +1051,13 @@ function editRouter(r) {
 }
 
 function viewRouter(r) { detailRouter.value = r }
+
+function closeDetail() {
+  detailRouter.value = null
+  rotationScript.value = ''
+  rotationExpiresAt.value = null
+  rotationRouterId.value = ''
+}
 
 async function saveRouter() {
   saving.value = true

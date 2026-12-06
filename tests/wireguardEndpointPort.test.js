@@ -33,6 +33,7 @@ function generateScript(routerProvision) {
         router: { router_name: 'Gate 1', ssid: 'HotBando-Free-WiFi' },
         routerID: 'HB-D5AD0DD733CD',
         assignedIp: '10.7.0.2',
+        credentials: { heartbeatToken: 'heartbeat-test-token-012345678901234567890123456789' },
         wireguard: {
             routerPublicKey: 'ROUTERPUBKEY',
             routerPrivateKey: 'ROUTERPRIVATEKEY',

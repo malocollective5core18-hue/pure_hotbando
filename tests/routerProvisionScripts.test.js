@@ -3,7 +3,8 @@
 // not mocked) while mocking DB / wireguard / logger / encryption / identity so
 // no external resources are touched.
 
-process.env.ROUTER_REGISTRATION_SECRET = 'test-registration-secret';
+const crypto = require('crypto');
+
 process.env.PUBLIC_BASE_URL = 'https://example.test';
 delete process.env.MIKROTIK_API_PASSWORD;
 delete process.env.HOTSPOT_ADMIN_PASSWORD;
@@ -39,7 +40,11 @@ jest.mock('../utils/routerIdentity', () => ({
 const routerProvision = require('../utils/routerProvision');
 
 describe('generateBootstrapScript security', () => {
-    const script = routerProvision.generateBootstrapScript();
+    const enrollment = {
+        registrationSecret: 'a'.repeat(43), expectedSerial: 'ABC-123',
+        targetRouterId: '', sessionId: '123e4567-e89b-42d3-a456-426614174000'
+    };
+    const script = routerProvision.generateBootstrapScript(enrollment);
 
     test('uses HTTPS with certificate verification and never HTTP fallback', () => {
         expect(script).toContain('mode=https check-certificate=yes');
@@ -51,20 +56,33 @@ describe('generateBootstrapScript security', () => {
         expect(script).not.toContain('auto_connect=1');
     });
 
-    test('removes a stale download before fetching', () => {
-        const removeIdx = script.indexOf('/file remove [find name="universal-bootstrap.rsc"]');
-        const fetchIdx = script.indexOf('/tool fetch url=$hbRegUrl');
+    test('removes stale response files before each bounded fetch retry', () => {
+        const removeIdx = script.indexOf('/file remove [find name=$hbResponseFile]');
+        const fetchIdx = script.indexOf('/tool fetch url="https://example.test/api/zero-touch/register"');
         expect(removeIdx).toBeGreaterThan(-1);
         expect(fetchIdx).toBeGreaterThan(-1);
         expect(removeIdx).toBeLessThan(fetchIdx);
+        expect(script).toContain(':for hbAttempt from=1 to=3');
+        expect(script).toContain(':if ($hbAccepted) do={ :break }');
     });
 
-    test('validates the downloaded size before importing', () => {
-        const sizeIdx = script.indexOf(':if ($fileSize < 100)');
-        const importIdx = script.indexOf('/import file-name="universal-bootstrap.rsc"');
+    test('authenticates the response and physical serial before import', () => {
+        const sizeIdx = script.indexOf('($hbSize > 100) and ($hbSize < 12000)');
+        const verifyIdx = script.indexOf('HotBando-Provisioning-v1:');
+        const importIdx = script.indexOf('/import file-name=$hbVerifiedFile');
         expect(sizeIdx).toBeGreaterThan(-1);
+        expect(verifyIdx).toBeGreaterThan(-1);
         expect(importIdx).toBeGreaterThan(-1);
-        expect(sizeIdx).toBeLessThan(importIdx);
+        expect(verifyIdx).toBeLessThan(importIdx);
+        expect(script).toContain('[/system routerboard get serial-number]');
+        expect(script).toContain('requires RouterOS 7.19 or newer');
+    });
+
+    test('fails before sending the one-time secret if SHA-512 capability is unavailable', () => {
+        const capability = script.indexOf('SHA-512 support is required');
+        const fetch = script.indexOf('/tool fetch url="https://example.test/api/zero-touch/register"');
+        expect(capability).toBeGreaterThan(-1);
+        expect(fetch).toBeGreaterThan(capability);
     });
 
     test('uses POST bodies for registration secrets and preserves existing router configuration', () => {
@@ -73,25 +91,49 @@ describe('generateBootstrapScript security', () => {
         expect(script).not.toContain('/api/zero-touch/register?secret=');
         expect(script).not.toContain('/interface wireguard remove [find name="wg-hotbando"]');
         expect(script).not.toContain('/file remove [find name="provision.rsc"]');
-        expect(script).toContain('Router remains PENDING until the owner connects it.');
+        expect(script).toContain('Router remains pending until explicit owner approval.');
+        expect(script).not.toContain('a'.repeat(43) + '"&serial');
+        expect(script).toContain('secret=" . [:convert $hbEnrollmentSecret to=url]');
+    });
+});
+
+describe('authenticated provisioning package', () => {
+    test('server manifest key derivation matches bootstrap SHA-512 derivation and detects tampering', () => {
+        const secret = 'z'.repeat(43);
+        const routerDerivedKey = crypto.createHash('sha512').update(secret).digest('hex').slice(0, 64);
+        const payload = '# HotBando Router — REGISTERED\n/system identity set name="verified"\n';
+        const packageText = routerProvision.generateProvisioningPackage(payload, routerDerivedKey);
+        const [, macLine, ...payloadLines] = packageText.split('\n');
+        const advertisedMac = macLine.replace('# HB-MAC ', '');
+        const actualPayload = payloadLines.join('\n');
+        const digest = crypto.createHash('sha512').update(actualPayload).digest('hex');
+        const expected = crypto.createHash('sha512')
+            .update(`HotBando-Provisioning-v1:${routerDerivedKey}:${digest}`).digest('hex');
+        expect(advertisedMac).toBe(expected);
+        const changedPayload = actualPayload.replace('verified', 'tampered');
+        const changedDigest = crypto.createHash('sha512').update(changedPayload).digest('hex');
+        const changedMac = crypto.createHash('sha512')
+            .update(`HotBando-Provisioning-v1:${routerDerivedKey}:${changedDigest}`).digest('hex');
+        expect(changedMac).not.toBe(advertisedMac);
     });
 });
 
 describe('generateWaitScript security', () => {
     const script = routerProvision.generateWaitScript({
-        routerID: 'RT-1', routerName: 'Site', assignedIp: '10.7.0.5'
+        routerID: 'RT-1', routerName: 'Site', assignedIp: '10.7.0.5',
+        credentials: { pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43), configMacKey: 'c'.repeat(64) }
     });
 
     test('poll and heartbeat fetches verify TLS and never use HTTP', () => {
         expect(script).toContain('mode=https check-certificate=yes');
-        expect(script).toContain('https://example.test/api/zero-touch/provision/');
+        expect(script).toContain('https://example.test/api/zero-touch/provision"');
         expect(script).not.toMatch(/mode=http\b/);
         expect(script).not.toContain('check-certificate=no');
     });
 
     test('removes the temp file before fetching so a stale file is never imported', () => {
-        const removeIdx = script.indexOf('/file remove $tmp');
-        const fetchIdx = script.indexOf('/tool fetch url=$hbPollUrl');
+        const removeIdx = script.indexOf('/file remove [find name=$hbPackageFile]');
+        const fetchIdx = script.indexOf('/tool fetch url="https://example.test/api/zero-touch/provision"');
         expect(removeIdx).toBeGreaterThan(-1);
         expect(fetchIdx).toBeGreaterThan(-1);
         expect(removeIdx).toBeLessThan(fetchIdx);
@@ -99,9 +141,11 @@ describe('generateWaitScript security', () => {
 
     test('does not put the registration secret in poll or heartbeat URLs', () => {
         expect(script).toContain('http-method=post');
-        expect(script).toContain('hbPollUrl ("https://example.test/api/zero-touch/provision/" . $hbRouterId)');
+        expect(script).toContain('/api/zero-touch/provision" http-method=post');
         expect(script).not.toContain('?secret=');
         expect(script).toContain('/api/zero-touch/heartbeat" http-method=post');
+        expect(script).toContain('HotBando-Provisioning-v1:');
+        expect(script).toContain('check-certificate=yes');
     });
 });
 
@@ -110,6 +154,7 @@ describe('generateProvisionScript secret handling', () => {
         router: { router_name: 'Site A', ssid: 'HotBando-Free-WiFi' },
         routerID: 'RT-1',
         assignedIp: '10.7.0.5',
+        credentials: { heartbeatToken: 'h'.repeat(43) },
         wireguard: {
             routerPublicKey: 'PUB',
             routerPrivateKey: 'PRIV',
@@ -201,12 +246,14 @@ describe('generateProvisionScript secret handling', () => {
         const safeScript = routerProvision.generateProvisionScript({
             router: { router_name: 'Site $variable', ssid: 'WiFi "quoted"' },
             routerID: 'RT-2', assignedIp: '10.7.0.6',
+            credentials: { heartbeatToken: 'h'.repeat(43) },
             wireguard: { routerPrivateKey: 'PRIV2', routerPublicKey: 'PUB2', serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK2' }
         });
         expect(safeScript).toContain('name="Site \\$variable"');
         expect(safeScript).toContain('ssid="WiFi \\\"quoted\\\""');
         expect(() => routerProvision.generateProvisionScript({
             router: { router_name: 'bad\nname', ssid: 'wifi' }, routerID: 'RT-3', assignedIp: '10.7.0.7',
+            credentials: { heartbeatToken: 'h'.repeat(43) },
             wireguard: { routerPrivateKey: 'PRIV3', routerPublicKey: 'PUB3', serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK3' }
         })).toThrow(/control characters/);
     });
