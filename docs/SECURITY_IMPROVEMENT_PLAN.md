@@ -46,3 +46,6 @@ no environment variable was changed, and no production file was edited.
 ## Explicitly not done in this phase
 
 No credentials rotated; no `.env`/`.env.production` edit; no production config change; no secret value copied into any report, log or test fixture.
+# Historical security review snapshot
+
+The findings below were recorded before the current router-enrollment repair and are not a current implementation status. Use [ROUTER_PROVISIONING_REPAIR_20261206.md](./ROUTER_PROVISIONING_REPAIR_20261206.md) for present router flow and verification results.

@@ -135,3 +135,6 @@ See `docs/PHYSICAL_ROUTER_TEST_PLAN.md`. Order: backup/export → read-only inve
 3. Merge to a staging branch only, deploy to a staging container with an isolated DB; verify registration, auto-connect, hotspot and dashboard with test fixtures.
 4. Owner approves secret/protocol changes and any schema/migration proposals separately.
 5. Only then schedule a production deployment window with DB backup and rollback; no migration runs automatically.
+# Historical review snapshot
+
+This document describes the earlier shared-secret / GET-poll implementation and is retained as historical review context. It is superseded for current router enrollment and deployment instructions by [ROUTER_ONBOARDING.md](./ROUTER_ONBOARDING.md) and [ROUTER_PROVISIONING_REPAIR_20261206.md](./ROUTER_PROVISIONING_REPAIR_20261206.md). Do not execute its old zero-touch URL examples.
