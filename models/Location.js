@@ -24,16 +24,24 @@ class Location extends BaseModel {
                     u.phone_number as franchise_owner_phone,
                     u.email as franchise_owner_email,
                     u.commission_rate as franchise_commission_rate,
-                    COUNT(DISTINCT m.id) as router_count,
-                    COUNT(DISTINCT usr.id) as total_users,
-                    SUM(CASE WHEN m.status = 'online' THEN m.active_users ELSE 0 END) as active_users
+                    COALESCE(router_stats.router_count, 0) as router_count,
+                    COALESCE(user_stats.total_users, 0) as total_users,
+                    COALESCE(router_stats.active_users, 0) as active_users
                 FROM locations l
                 LEFT JOIN users u ON l.franchise_owner_id = u.id
                 LEFT JOIN branches b ON b.id = l.branch_id
-                LEFT JOIN mikrotiks m ON l.id = m.location_id
-                LEFT JOIN users usr ON l.id = usr.location_id
+                LEFT JOIN (
+                    SELECT location_id, COUNT(*) as router_count,
+                           SUM(CASE WHEN status = 'online' THEN COALESCE(active_users, 0) ELSE 0 END) as active_users
+                    FROM mikrotiks
+                    GROUP BY location_id
+                ) router_stats ON router_stats.location_id = l.id
+                LEFT JOIN (
+                    SELECT location_id, COUNT(*) as total_users
+                    FROM users
+                    GROUP BY location_id
+                ) user_stats ON user_stats.location_id = l.id
                 WHERE l.id = ?
-                GROUP BY l.id
             `;
 
             const [rows] = await this.db.query(query, [locationId]);
@@ -54,17 +62,26 @@ class Location extends BaseModel {
                     l.*,
                     u.name as franchise_owner_name,
                     b.name as branch_name,
-                    COUNT(DISTINCT m.id) as router_count,
-                    COUNT(DISTINCT usr.id) as total_users,
-                    SUM(CASE WHEN m.status = 'online' THEN 1 ELSE 0 END) as online_routers,
-                    SUM(CASE WHEN m.status = 'online' THEN m.active_users ELSE 0 END) as active_users
+                    COALESCE(router_stats.router_count, 0) as router_count,
+                    COALESCE(user_stats.total_users, 0) as total_users,
+                    COALESCE(router_stats.online_routers, 0) as online_routers,
+                    COALESCE(router_stats.active_users, 0) as active_users
                 FROM locations l
                 LEFT JOIN users u ON l.franchise_owner_id = u.id
                 LEFT JOIN branches b ON b.id = l.branch_id
-                LEFT JOIN mikrotiks m ON l.id = m.location_id
-                LEFT JOIN users usr ON l.id = usr.location_id
+                LEFT JOIN (
+                    SELECT location_id, COUNT(*) as router_count,
+                           SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END) as online_routers,
+                           SUM(CASE WHEN status = 'online' THEN COALESCE(active_users, 0) ELSE 0 END) as active_users
+                    FROM mikrotiks
+                    GROUP BY location_id
+                ) router_stats ON router_stats.location_id = l.id
+                LEFT JOIN (
+                    SELECT location_id, COUNT(*) as total_users
+                    FROM users
+                    GROUP BY location_id
+                ) user_stats ON user_stats.location_id = l.id
                 WHERE l.is_active = 1
-                GROUP BY l.id
                 ORDER BY l.created_at DESC
             `;
 
@@ -85,15 +102,23 @@ class Location extends BaseModel {
                 SELECT
                     l.*,
                     b.name as branch_name,
-                    COUNT(DISTINCT m.id) as router_count,
-                    COUNT(DISTINCT usr.id) as total_users,
-                    SUM(CASE WHEN m.status = 'online' THEN m.active_users ELSE 0 END) as active_users
+                    COALESCE(router_stats.router_count, 0) as router_count,
+                    COALESCE(user_stats.total_users, 0) as total_users,
+                    COALESCE(router_stats.active_users, 0) as active_users
                 FROM locations l
-                LEFT JOIN mikrotiks m ON l.id = m.location_id
                 LEFT JOIN branches b ON b.id = l.branch_id
-                LEFT JOIN users usr ON l.id = usr.location_id
+                LEFT JOIN (
+                    SELECT location_id, COUNT(*) as router_count,
+                           SUM(CASE WHEN status = 'online' THEN COALESCE(active_users, 0) ELSE 0 END) as active_users
+                    FROM mikrotiks
+                    GROUP BY location_id
+                ) router_stats ON router_stats.location_id = l.id
+                LEFT JOIN (
+                    SELECT location_id, COUNT(*) as total_users
+                    FROM users
+                    GROUP BY location_id
+                ) user_stats ON user_stats.location_id = l.id
                 WHERE l.franchise_owner_id = ?
-                GROUP BY l.id
                 ORDER BY l.created_at DESC
             `;
 

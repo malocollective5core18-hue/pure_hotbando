@@ -236,6 +236,7 @@
             </div>
             <div v-if="issuedSecret" class="rounded-xl p-3 space-y-2" style="background: #0a0a0f; border: 1px solid var(--border)">
               <p class="text-xs" style="color: #fbbf24">Shown once in this browser session. Copy the secret or bootstrap now; it is not saved in browser storage.</p>
+              <p class="text-xs" style="color: #93c5fd">Run on RouterOS 7.19 or newer. Paste the entire copied script in one operation so its variables stay in scope, or download the .rsc file and import it. Do not execute the script one line at a time.</p>
               <div class="text-xs" style="color: #9ca3af">Router {{ issuedSession?.serialNumber }} · created {{ formatDate(issuedSession?.createdAt) }} · expires {{ formatDate(issuedSession?.expiresAt) }} ({{ countdown(issuedSession?.expiresAt) }} remaining)</div>
               <code class="block break-all select-all text-xs text-white">{{ issuedSecret }}</code>
               <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background: #111118; border: 1px solid var(--border); color: #9ca3af">{{ bootstrapScript }}</pre>
@@ -997,7 +998,7 @@ function clearIssuedSecret() {
 async function copyBootstrap() {
   try {
     await navigator.clipboard.writeText(bootstrapScript.value)
-    showToast('Site script copied — paste it in WebFig Terminal', 'success')
+    showToast('Script copied — paste the entire block at once in WebFig Terminal', 'success')
   } catch (e) {
     showToast('Copy failed — select the text manually', 'error')
   }

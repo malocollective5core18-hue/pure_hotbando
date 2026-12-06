@@ -95,6 +95,14 @@ describe('generateBootstrapScript security', () => {
         expect(script).not.toContain('a'.repeat(43) + '"&serial');
         expect(script).toContain('secret=" . [:convert $hbEnrollmentSecret to=url]');
     });
+
+    test('runs as one error-captured paste block and clears temporary secrets with valid syntax', () => {
+        expect(script).toMatch(/^# HotBando one-time router enrollment[\s\S]*:onerror hbEnrollmentError in=\{/);
+        expect(script).toContain(':set hbShaProbe ""');
+        expect(script).toContain(':set hbEnrollmentSecret ""');
+        expect(script).toContain(':set hbPostData ""');
+        expect(script).toContain('} do={ :put ("Enrollment stopped safely: " . $hbEnrollmentError');
+    });
 });
 
 describe('authenticated provisioning package', () => {

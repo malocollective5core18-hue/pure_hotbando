@@ -304,7 +304,7 @@ function generateBootstrapScript({ registrationSecret, expectedSerial, targetRou
 :if (($hbMajor < 7) or ($hbMajor = 7 and $hbMinor < 19)) do={ :error "HotBando secure enrollment requires RouterOS 7.19 or newer; no changes were made" }
 :local hbShaProbe ""
 :set hbShaProbe [:convert "HotBando SHA-512 capability probe" transform=sha512]
-:if ([:len $hbShaProbe] != 128) do={ :error "RouterOS SHA-512 output is invalid; enrollment stopped" }
+:if ([:len $hbShaProbe] != 128) do={ :error "RouterOS SHA-512 support is required; enrollment stopped before sending the credential" }
 :set hbShaProbe ""
 :local hbResolvedAddress [:resolve "${PUBLIC_HOSTNAME}"]
 
