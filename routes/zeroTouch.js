@@ -6,13 +6,13 @@
  *   POST /api/zero-touch/register   — router phones home; server registers it
  *                                     as PENDING (reserves WG IP + keys) and
  *                                     returns a light "wait & poll" script.
- *   GET  /api/zero-touch/provision/:routerID — serves the FULL provisioning
- *                                     script ONLY once an admin pressed CONNECT;
- *                                     pending routers get the wait script.
+ *   POST /api/zero-touch/provision — serves approved configuration using a
+ *                                     router-scoped polling credential.
  *   POST /api/zero-touch/heartbeat  — hourly check-in; server records liveness
  *                                     and can trigger config refresh.
  *
- * Secured by ROUTER_REGISTRATION_SECRET (falls back to RADIUS_SECRET).
+ * Enrollment uses owner-issued single-use secrets. Enrolled routers use
+ * separate per-router heartbeat and polling credentials in POST bodies.
  */
 
 const express = require('express');
@@ -20,9 +20,10 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { registerRouter, provisionRouter, ROUTER_REGISTRATION_SECRET } = require('../utils/routerProvision');
-const { httpStatusForIdentityError, isRouterIdentityError } = require('../utils/routerIdentity');
-const { safeSecretEqual } = require('../utils/secretComparison');
+const { registerRouter, provisionRouter, generateProvisioningPackage } = require('../utils/routerProvision');
+const { httpStatusForIdentityError, isRouterIdentityError, normalizeSerial } = require('../utils/routerIdentity');
+const { findRouterCredential, getRouterCredentialSet } = require('../services/routerCredentials');
+const { rateLimit } = require('../middleware/security');
 const { getPublicBaseUrl } = require('../utils/publicBaseUrl');
 const db = require('../config/database');
 const logger = require('../utils/logger');
@@ -81,45 +82,39 @@ function restorePendingRepair(safeId, reason) {
     }
 }
 
-// One-time, short-lived tokens so a router can download its repair script.
-// The router fetches the URL itself (/tool fetch), exactly like it does for
-// the heartbeat and provision scripts. Tokens are stored on DISK (not in
-// memory) so any process in the PM2 cluster can serve them.
-const repairScriptTokens = new Map();
+// One-time, short-lived repair bearer tokens. Only their hashes are stored on
+// disk so any process sharing this directory can verify and atomically claim.
 
 function issueRepairToken(safeId) {
     const token = crypto.randomBytes(24).toString('hex');
-    try {
-        fs.writeFileSync(
-            repairFilePath(safeId, 'token'),
-            JSON.stringify({ token, expires: Date.now() + 15 * 60 * 1000 })
-        );
-    } catch (e) { /* the in-memory lookup below still works for this process */ }
-    repairScriptTokens.set(token, { safeId, expires: Date.now() + 15 * 60 * 1000 });
+    const tokenHash = crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+    fs.writeFileSync(
+        repairFilePath(safeId, 'token'),
+        JSON.stringify({ tokenHash, expires: Date.now() + 15 * 60 * 1000 }),
+        { mode: 0o600 }
+    );
     return token;
 }
 
 function findRepairToken(token) {
-    const entry = repairScriptTokens.get(token);
-    if (entry && entry.expires >= Date.now()) return entry.safeId;
+    const tokenHash = crypto.createHash('sha256').update(token, 'utf8').digest('hex');
     try {
         for (const name of fs.readdirSync(REPAIR_DIR)) {
             if (!name.endsWith('.token')) continue;
             const safeId = name.slice(0, -'.token'.length);
             let data = null;
             try { data = JSON.parse(fs.readFileSync(repairFilePath(safeId, 'token'), 'utf8')); } catch (e) { continue; }
-            if (data && data.token === token) {
+            if (data && data.tokenHash === tokenHash) {
                 if (data.expires < Date.now()) return null;
+                // Claim before reading the script; unlink is atomic, so only
+                // one process can accept this token under concurrent replay.
+                try { fs.unlinkSync(repairFilePath(safeId, 'token')); }
+                catch (e) { return null; }
                 return safeId;
             }
         }
     } catch (e) { /* directory unreadable */ }
     return null;
-}
-
-function consumeRepairToken(token, safeId) {
-    repairScriptTokens.delete(token);
-    try { fs.unlinkSync(repairFilePath(safeId, 'token')); } catch (e) { /* ignore */ }
 }
 
 // Fetch+import can legitimately take a while; never let it hang the state.
@@ -166,9 +161,10 @@ function maybeApplyRouterRepair(routerID) {
             // The router downloads the script itself and imports it — avoids
             // the RouterOS API word-size limit on large =source= payloads.
             const token = issueRepairToken(safeId);
-            const scriptUrl = `${REPAIR_SCRIPT_BASE_URL}/api/zero-touch/repair-script/${token}`;
+            const scriptUrl = `${REPAIR_SCRIPT_BASE_URL}/api/zero-touch/repair-script`;
             const outcome = await withRepairTimeout(
-                mikrotikService.fetchAndImportScript(routerID, scriptUrl, 'hotbando-repair.rsc', (m) => repairLog(safeId, m))
+                mikrotikService.fetchAndImportScript(routerID, scriptUrl, 'hotbando-repair.rsc',
+                    (m) => repairLog(safeId, m), `token=${token}`)
             );
             repairLog(safeId, `outcome=${outcome === true ? 'applied' : outcome === 'timeout' ? 'timeout' : 'failed'}`);
             if (outcome === true) {
@@ -228,70 +224,79 @@ function sendRouterError(res, context, error) {
     return res.status(status).json({ success: false, message: error.message });
 }
 
-function authRegister(req, res, next) {
-    const secret = (req.body && req.body.secret) || req.query.secret;
-    const expected = ROUTER_REGISTRATION_SECRET;
-    if (!expected) {
-        logger.error('zero-touch endpoint misconfigured: ROUTER_REGISTRATION_SECRET is empty', {
-            path: req.path
-        });
-        return res.status(500).json({ success: false, message: 'Server registration secret not configured' });
-    }
-    if (!secret || !safeSecretEqual(String(secret), String(expected))) {
-        // A router polling with a stale secret (e.g. the env was rotated after
-        // registration) is otherwise completely invisible: the router just sees
-        // a tiny body under its size gate and gives up. Log WHO was rejected —
-        // never the presented or configured secret value.
-        logger.warn('zero-touch rejected: invalid registration secret', {
-            routerId: (req.query && req.query.router_id) || req.params.routerID || null,
-            path: req.path,
-            ip: req.ip
-        });
-        return res.status(401).json({ success: false, message: 'Invalid registration secret' });
-    }
-    next();
-}
+const enrollRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 60 });
+const routerApiRateLimit = rateLimit({ windowMs: 60 * 1000, max: 60 });
 
-function extractRouterPayload(req) {
-    const q = req.query || {};
-    const b = req.body || {};
-    return {
-        serial: b.serial || b.serial_number || q.serial || q.serial_number,
-        identity: b.identity || q.identity,
-        model: b.model || q.model,
-        firmware: b.firmware || q.firmware,
-        publicIp: b.public_ip || b.publicIp || q.public_ip || q.publicIp,
-        routerId: b.router_id || b.device_id || q.router_id || q.device_id,
-        locationId: b.location_id || q.location_id || null,
-        ssid: b.ssid || q.ssid || null
+function authRouterScope(scope) {
+    return async (req, res, next) => {
+        if (!req.secure) return res.status(426).json({ success: false, message: 'HTTPS is required' });
+        if (req.query?.credential || req.query?.secret) {
+            return res.status(400).json({ success: false, message: 'Credentials are accepted only in POST bodies' });
+        }
+        const routerID = req.body?.router_id || req.params.routerID;
+        const token = req.body?.credential;
+        if (!routerID || !token) return res.status(401).json({ success: false, message: 'Router authentication failed' });
+        try {
+            const credential = await findRouterCredential(routerID, scope, String(token));
+            if (!credential) return res.status(401).json({ success: false, message: 'Router authentication failed' });
+            req.routerAuth = credential;
+            req.routerID = routerID;
+            next();
+        } catch (error) {
+            logger.error('Router credential validation failed', { routerID, scope, message: error.message });
+            res.status(503).json({ success: false, message: 'Router authentication temporarily unavailable' });
+        }
     };
 }
 
-// ── POST /register — phase 1: register as PENDING, get wait-and-poll script ──
-// ── GET  /register — same via query params (robust for RouterOS /tool fetch,
-//                     which struggles with JSON http-data quoting). The secret
-//                     is still required (?secret=...).
+function extractRouterPayload(req) {
+    const b = req.body || {};
+    return {
+        serial: b.serial || b.serial_number,
+        expectedSerial: b.expected_serial,
+        provisioningSecret: b.secret,
+        identity: b.identity,
+        model: b.model,
+        firmware: b.firmware,
+        publicIp: b.public_ip || b.publicIp,
+        routerId: b.router_id || b.device_id,
+        locationId: b.location_id || null,
+        ssid: b.ssid || null
+    };
+}
+
+// ── POST /register — atomically consume the owner's one-time session ──
 async function handleRegister(req, res) {
     try {
+        if (!req.secure) return res.status(426).json({ success: false, message: 'HTTPS is required' });
+        if (req.query?.secret || req.query?.credential) {
+            return res.status(400).json({ success: false, message: 'Credentials are accepted only in POST bodies' });
+        }
         const payload = extractRouterPayload(req);
-
-        // Registration ALWAYS stays pending. A router can never be connected or
-        // fully provisioned here, regardless of any client-supplied flag: only
-        // an authenticated owner action (POST /api/routers/:id/connect) may do
-        // that. The old auto_connect bypass has been removed.
+        if (!payload.expectedSerial || !payload.serial ||
+            normalizeSerial(payload.expectedSerial) !== normalizeSerial(payload.serial)) {
+            return res.status(401).json({ success: false, message: 'Provisioning credential is invalid or does not match this router' });
+        }
         const result = await registerRouter(payload);
 
+        res.set('Cache-Control', 'no-store, private');
+        res.set('Pragma', 'no-cache');
         res.set('Content-Type', 'text/plain; charset=utf-8');
         res.set('X-HotBando-Router-ID', result.router.router_id);
-        res.set('X-HotBando-WG-IP', result.assignedIp);
         res.set('X-HotBando-Status', 'pending');
-        res.send(result.script);
+        // Matches RouterOS: first 256 bits (64 hex chars) of SHA-512(secret).
+        const enrollmentMacKey = crypto.createHash('sha512').update(payload.provisioningSecret, 'utf8').digest('hex').slice(0, 64);
+        res.send(generateProvisioningPackage(result.script, enrollmentMacKey));
     } catch (error) {
+        if (/one-time owner-issued|invalid, expired, revoked, or already used/i.test(error.message)) {
+            logger.warn('zero-touch enrollment rejected', { path: req.path, ip: req.ip });
+            return res.status(401).json({ success: false, message: 'Provisioning credential is invalid, expired, revoked, or already used' });
+        }
         return sendRouterError(res, 'zero-touch register error:', error);
     }
 }
-router.post('/register', authRegister, handleRegister);
-router.get('/register', authRegister, handleRegister);
+router.post('/register', enrollRateLimit, handleRegister);
+router.get('/register', (_req, res) => res.status(405).set('Allow', 'POST').json({ success: false, message: 'POST with an owner-issued one-time credential is required' }));
 
 // NOTE: there is intentionally NO public /bootstrap endpoint here. The
 // bootstrap script embeds the registration secret, so it is served ONLY to
@@ -299,61 +304,40 @@ router.get('/register', authRegister, handleRegister);
 // (routes/mikrotikSetup.js, protected by adminAuth). The former public route
 // leaked the secret to anyone who could reach the server.
 
-// ── POST /register-json — same but returns structured payload (for debugging) ──
-router.post('/register-json', authRegister, async (req, res) => {
-    try {
-        const result = await registerRouter(extractRouterPayload(req));
-
-        res.json({
-            success: true,
-            status: result.pending ? 'pending' : 'ready',
-            router: {
-                id: result.router.router_id,
-                name: result.router.router_name,
-                assignedIp: result.assignedIp,
-                wireguardIp: result.assignedIp
-            },
-            server: {
-                publicIp: result.serverPublicIp,
-                port: result.wgPort,
-                network: result.wgNetwork
-            }
-        });
-    } catch (error) {
-        return sendRouterError(res, 'zero-touch register-json error:', error);
-    }
-});
-
-// ── GET/POST /provision/:routerID — serve wait script while pending, full when approved ──
+// ── POST /provision — per-router poll credential, body only ──
 async function serveScript(req, res) {
     try {
-        const routerID = req.params.routerID;
+        const routerID = req.routerID;
+        const credentials = await getRouterCredentialSet(routerID);
+        if (!credentials) return res.status(401).json({ success: false, message: 'Router credentials are revoked' });
         const result = await provisionRouter({
             routerId: routerID
         });
 
+        res.set('Cache-Control', 'no-store, private');
+        res.set('Pragma', 'no-cache');
         res.set('Content-Type', 'text/plain; charset=utf-8');
         res.set('X-HotBando-Router-ID', routerID);
-        if (result.assignedIp) res.set('X-HotBando-WG-IP', result.assignedIp);
-        res.set('X-HotBando-Status', result.pending ? 'pending' : 'ready');
-        // Delivering the FULL script is the moment the router gets its tunnel;
-        // make it observable (id only — the script itself is never logged).
+        res.set('X-HotBando-Status', result.status || (result.pending ? 'pending' : 'configuring'));
         if (!result.pending) {
             logger.info('Provisioning script delivered to router', { routerID });
+            res.send(generateProvisioningPackage(result.script, credentials.configMacKey));
+            return;
         }
-        res.send(result.script);
+        res.send('# HotBando PENDING: awaiting explicit owner approval\n');
     } catch (error) {
         return sendRouterError(res, 'provision error:', error);
     }
 }
-router.get('/provision/:routerID', authRegister, serveScript);
-router.post('/provision/:routerID', authRegister, serveScript);
+router.post('/provision', routerApiRateLimit, authRouterScope('poll'), serveScript);
+router.get('/provision/:routerID', (_req, res) => res.status(405).set('Allow', 'POST').json({ success: false, message: 'POST with a router-scoped credential is required' }));
 
-// ── GET /repair-script/:token — one-time repair script download ──
-// Served only to a router holding a freshly issued token; the token dies on
-// first use and after 15 minutes. File-backed so any cluster process serves it.
-router.get('/repair-script/:token', (req, res) => {
-    const token = String(req.params.token || '');
+// ── POST /repair-script — one-time repair script download ──
+// The short-lived bearer token is in the HTTPS POST body, never the URL.
+router.post('/repair-script', routerApiRateLimit, (req, res) => {
+    if (!req.secure) return res.status(426).json({ success: false, message: 'HTTPS is required' });
+    if (req.query?.token || req.query?.secret) return res.status(400).json({ success: false, message: 'Credentials are accepted only in POST bodies' });
+    const token = String(req.body?.token || '');
     const safeId = findRepairToken(token);
     if (!safeId) return res.status(404).send('not found');
     let source = null;
@@ -361,12 +345,12 @@ router.get('/repair-script/:token', (req, res) => {
         try { source = fs.readFileSync(repairFilePath(safeId, suffix), 'utf8'); break; } catch (e) { /* try next */ }
     }
     if (!source) return res.status(404).send('not found');
-    consumeRepairToken(token, safeId);
     repairLog(safeId, 'script downloaded by router');
     res.set('Content-Type', 'text/plain; charset=utf-8');
     res.set('Cache-Control', 'no-store');
     res.send(source);
 });
+router.get('/repair-script/:token', (_req, res) => res.status(405).set('Allow', 'POST').send('POST is required'));
 
 // ── GET /repair-status/:routerID — delivery state of a pushed repair ──
 // (state only; no script contents, no credentials)
@@ -378,9 +362,8 @@ router.get('/repair-status/:routerID', (req, res) => {
 async function handleHeartbeat(req, res) {
     try {
         const body = req.body || {};
-        const query = req.query || {};
-        const routerID = body.router_id || body.routerId || query.router_id || query.routerId;
-        if (!routerID) return res.status(400).json({ success: false, message: 'router_id required' });
+        const routerID = req.routerID;
+        if (!routerID) return res.status(401).json({ success: false, message: 'Router authentication failed' });
 
         const [rows] = await db.execute(
             'SELECT setup_status, ssid, wireguard_ip, wireguard_public_key, updated_at FROM mikrotiks WHERE router_id = ?',
@@ -437,7 +420,7 @@ async function handleHeartbeat(req, res) {
         res.status(500).json({ success: false, message: error.message });
     }
 }
-router.post('/heartbeat', authRegister, handleHeartbeat);
-router.get('/heartbeat', authRegister, handleHeartbeat);
+router.post('/heartbeat', routerApiRateLimit, authRouterScope('heartbeat'), handleHeartbeat);
+router.get('/heartbeat', (_req, res) => res.status(405).set('Allow', 'POST').json({ success: false, message: 'POST with a router-scoped credential is required' }));
 
 module.exports = router;

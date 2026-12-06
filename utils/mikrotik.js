@@ -579,7 +579,7 @@ class MikrotikService {
      * 6.x) that breaks large =source= payloads, and mirrors the proven
      * zero-touch poll pattern (/tool fetch + /import).
      */
-    async fetchAndImportScript(routerID, scriptUrl, fileName = 'hotbando-repair.rsc', onProgress = null) {
+    async fetchAndImportScript(routerID, scriptUrl, fileName = 'hotbando-repair.rsc', onProgress = null, postData = '') {
         const step = (m) => { if (onProgress) { try { onProgress(m); } catch (e) { /* ignore */ } } };
         if (!routerID || !scriptUrl) return false;
         try {
@@ -597,8 +597,12 @@ class MikrotikService {
             // a generous budget, unlike ordinary commands.
             const fetchReply = await conn.write('/tool/fetch', [
                 `=url=${scriptUrl}`,
+                '=http-method=post',
+                '=http-header-field=Content-Type:application/x-www-form-urlencoded',
+                `=http-data=${postData}`,
                 `=dst-path=${fileName}`,
-                '=check-certificate=no'
+                '=mode=https',
+                '=check-certificate=yes'
             ], 75000);
             // RouterOS streams progress rows (status=connecting, downloading,
             // finished...) — only the FILE itself is a reliable success check

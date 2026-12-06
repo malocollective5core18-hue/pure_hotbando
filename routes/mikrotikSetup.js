@@ -277,20 +277,13 @@ router.post('/configure', async (req, res) => {
     })();
 });
 
-// ── GET /bootstrap — one-touch site script with server values baked in ──
-// Admin copies it (or sends via WhatsApp); site person pastes once into
-// WebFig Terminal. Everything after that is automatic.
-router.get('/bootstrap', async (req, res) => {
-    try {
-        const routerProvision = require('../utils/routerProvision');
-        res.json({
-            success: true,
-            script: routerProvision.generateBootstrapScript()
-        });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-});
+// Static bootstrap generation is intentionally disabled: a bootstrap script
+// carries a one-time secret and can only be created with an owner-issued
+// session at POST /api/admin/router-provisioning/sessions.
+router.get('/bootstrap', (_req, res) => res.status(410).json({
+    success: false,
+    message: 'Generate a one-time provisioning session for the intended router first.'
+}));
 
 // ── GET /server-status ──
 router.get('/server-status', async (req, res) => {    try {

@@ -252,6 +252,7 @@ app.use('/api/routers', routerRoutes);
 app.use('/api/setup-wizard', setupWizardRoutes);
 app.use('/api/auto-detect', autoDetectRoutes);
 app.use('/api/admin/mikrotik-setup', mikrotikSetupRoutes);
+app.use('/api/admin/router-provisioning', require('./routes/routerProvisioningAdmin'));
 app.use('/api/router-fleet', routerFleetRoutes);
 app.use('/api/admin/router-fleet', routerFleetRoutes);
 

@@ -5,14 +5,14 @@
  * when it goes live:
  *
  *   PHASE 1 — REGISTER (router phones home):
- *     Router boots, runs ONE bootstrap script. Server creates the router as
- *     PENDING (no WG peer yet, no real config) and returns a small "wait &
- *     poll" RouterOS script. The router now polls /provision/<id> periodically.
+ *     Router boots, runs an owner-issued one-time bootstrap script. Server
+ *     creates the router as PENDING (no WG peer yet, no full config) and
+ *     returns a small wait script. The router polls POST /provision.
  *
  *   PHASE 2 — CONNECT (owner clicks a button from anywhere):
- *     Owner opens the admin panel in Dodoma, sees the PENDING router, clicks
- *     "Connect". Server adds the WG peer, marks the router CONFIGURING, and the
- *     next poll from the router downloads the FULL provisioning script and
+ *     Owner opens the admin panel, sees the PENDING router, clicks "Connect".
+ *     Server adds the WG peer, marks the router CONFIGURING, and a later
+ *     authenticated poll may download the FULL provisioning script and
  *     imports it → WG tunnel up → heartbeat → router shows ONLINE.
  *
  * After WG is up the server manages the router over the tunnel
@@ -20,14 +20,15 @@
  * not just from the LAN it sits on.
  */
 
+const crypto = require('crypto');
 const db = require('../config/database');
 const wireguardService = require('./wireguard');
 const logger = require('./logger');
 const { encrypt } = require('./encryption');
 const { resolveRouterIdentity, normalizeRouterId, routerIdFromSerial } = require('./routerIdentity');
 const { getPublicBaseUrl } = require('./publicBaseUrl');
-
-const ROUTER_REGISTRATION_SECRET = process.env.ROUTER_REGISTRATION_SECRET || '';
+const { withConsumedSession, hashToken } = require('../services/routerProvisioningSessions');
+const { createCredentialSet, insertCredentialSet } = require('../services/routerCredentials');
 // Public UDP endpoint for WireGuard/RADIUS, not the customer-facing app URL.
 // Render's HTTP hostname belongs in PUBLIC_BASE_URL and cannot receive UDP.
 const SERVER_PUBLIC_HOST = process.env.SERVER_PUBLIC_HOST || process.env.SERVER_PUBLIC_IP || 'hotbandowifi.online';
@@ -38,6 +39,7 @@ function resolvePublicBaseUrl() {
 }
 
 const PUBLIC_BASE_URL = resolvePublicBaseUrl();
+const PUBLIC_HOSTNAME = new URL(PUBLIC_BASE_URL).hostname;
 const RADIUS_SECRET = process.env.RADIUS_SECRET || '';
 // No hardcoded fallbacks. When these are unset the generated script simply does
 // not create the corresponding credentials (fail closed — never a weak default).
@@ -77,10 +79,10 @@ function normalizeCidr(value, fallback = '10.5.50.0/24') {
  * Resolve (and create if needed) the router record by serial number.
  * Returns { router, created }
  */
-async function resolveRouter({ serial, identity, model, firmware, publicIp, routerId, locationId }) {
+async function resolveRouter({ serial, identity, model, firmware, publicIp, routerId, locationId }, executor = db) {
     if (!serial || !String(serial).trim()) {
         if (!routerId) throw new Error('A verified router serial number is required for registration');
-        const existing = await resolveRouterIdentity({ routerId }, db);
+        const existing = await resolveRouterIdentity({ routerId }, executor);
         if (!existing.router) {
             throw new Error('A verified router serial number is required to create a router record');
         }
@@ -89,7 +91,7 @@ async function resolveRouter({ serial, identity, model, firmware, publicIp, rout
     // Check BOTH identifiers independently before any write. If they point at
     // different router records, resolveRouterIdentity throws a conflict and no
     // INSERT/UPDATE is attempted. Existing records are reused unchanged.
-    const resolved = await resolveRouterIdentity({ routerId, serial }, db);
+    const resolved = await resolveRouterIdentity({ routerId, serial }, executor);
     let router = resolved.router;
     let created = false;
 
@@ -100,14 +102,14 @@ async function resolveRouter({ serial, identity, model, firmware, publicIp, rout
         normalizeRouterId(routerId);
         const id = routerIdFromSerial(serial);
         const name = identity || `HotBando ${id}`;
-        const [result] = await db.execute(
+        const [result] = await executor.execute(
             `INSERT INTO mikrotiks
                 (router_id, router_name, host, port, \`user\`, password, ssid, status, setup_status, setup_step,
                  serial_number, model, firmware_version, location_id)
              VALUES (?, ?, '', 8728, 'admin', ?, ?, 'offline', 'pending', 1, ?, ?, ?, ?)`,
             [id, name, encrypt('admin'), DEFAULT_SSID, serial || null, model || null, firmware || null, locationId || null]
         );
-        const [rows] = await db.execute('SELECT * FROM mikrotiks WHERE id = ?', [result.insertId]);
+        const [rows] = await executor.execute('SELECT * FROM mikrotiks WHERE id = ?', [result.insertId]);
         router = rows[0] || null;
         created = true;
     }
@@ -126,54 +128,82 @@ async function registerRouter(payload = {}) {
     if (!serial || !String(serial).trim()) {
         throw new Error('A verified physical serial_number is required');
     }
+    if (!payload.provisioningSecret) throw new Error('A one-time owner-issued provisioning credential is required');
 
-    const { router, created } = await resolveRouter({ serial, identity, model, firmware, publicIp, routerId, locationId });
-    const routerID = router.router_id;
-
-    // Ensure WireGuard keys + IP assigned (idempotent)
-    if (!router.wireguard_public_key || !router.wireguard_private_key) {
-        const keypair = wireguardService.generateKeyPair();
-        const presharedKey = wireguardService.generatePresharedKey();
-
-        if (!router.wireguard_ip) {
-            const assignedIp = await wireguardService.getNextAvailableIp();
-            await wireguardService.saveRouterWireGuard(routerID, assignedIp, keypair.publicKey, keypair.privateKey, presharedKey);
-        } else {
-            await db.execute(
-                `UPDATE mikrotiks SET wireguard_public_key = ?, wireguard_private_key = ?, wireguard_preshared_key = ?, wireguard_configured = 1 WHERE router_id = ?`,
-                [keypair.publicKey, keypair.privateKey, presharedKey, routerID]
-            );
+    return withConsumedSession({
+        secret: payload.provisioningSecret,
+        serialNumber: serial,
+        routerId: payload.routerId || null
+    }, async ({ connection, session }) => {
+        const intendedRouterId = session.target_router_id || routerId || null;
+        const { router, created } = await resolveRouter({
+            serial, identity, model, firmware, publicIp, routerId: intendedRouterId, locationId
+        }, connection);
+        if (!router) throw new Error('Router identity could not be resolved');
+        if (router.setup_status && !['pending', 'failed'].includes(router.setup_status)) {
+            throw new Error('This router is already enrolled; use credential rotation instead');
         }
-    }
 
-    const [rows] = await db.execute('SELECT * FROM mikrotiks WHERE router_id = ?', [routerID]);
-    const current = rows[0];
+        const existingCredentials = await connection.execute(
+            'SELECT router_id, revoked_at FROM router_credentials WHERE router_id = ?', [router.router_id]
+        );
+        if (existingCredentials[0]?.[0] && !existingCredentials[0][0].revoked_at) {
+            throw new Error('This router already has active credentials; use credential rotation instead');
+        }
 
-    // Keep PENDING — not part of the live tunnel yet
-    await db.execute(
-        `UPDATE mikrotiks SET status = 'offline', setup_status = 'pending', setup_step = 1,
-            ssid = COALESCE(?, ssid), last_seen = NOW()
-         WHERE router_id = ?`,
-        [ssid || null, routerID]
-    );
-
-    const waitScript = generateWaitScript({
-        routerID,
-        routerName: current.router_name || routerID,
-        assignedIp: current.wireguard_ip
+        const keypair = router.wireguard_public_key && router.wireguard_private_key
+            ? { publicKey: router.wireguard_public_key, privateKey: router.wireguard_private_key }
+            : wireguardService.generateKeyPair();
+        const presharedKey = router.wireguard_preshared_key || wireguardService.generatePresharedKey();
+        const assignedIp = router.wireguard_ip || await wireguardService.getNextAvailableIp();
+        const credentials = createCredentialSet();
+        await connection.execute(
+            `UPDATE mikrotiks SET wireguard_ip = ?, wireguard_public_key = ?, wireguard_private_key = ?,
+                wireguard_preshared_key = ?, wireguard_configured = 0, host = '', status = 'offline',
+                setup_status = 'pending', setup_step = 1, setup_completed_at = NULL,
+                ssid = COALESCE(?, ssid), serial_number = ?, model = COALESCE(?, model),
+                firmware_version = COALESCE(?, firmware_version), last_seen = NOW()
+             WHERE router_id = ?`,
+            [assignedIp, keypair.publicKey, keypair.privateKey, presharedKey, ssid || null, serial,
+                model || null, firmware || null, router.router_id]
+        );
+        if (existingCredentials[0]?.[0]) {
+            await connection.execute(
+                `UPDATE router_credentials SET heartbeat_token_hash = ?, poll_token_hash = ?, management_token_hash = ?,
+                    heartbeat_token_encrypted = ?, poll_token_encrypted = ?, management_token_encrypted = ?,
+                    config_mac_key_encrypted = ?, pending_heartbeat_token_hash = NULL, pending_heartbeat_token_encrypted = NULL,
+                    pending_poll_token_hash = NULL, pending_poll_token_encrypted = NULL,
+                    pending_management_token_hash = NULL, pending_management_token_encrypted = NULL,
+                    pending_config_mac_key_encrypted = NULL,
+                    pending_expires_at = NULL, revoked_at = NULL, generation = generation + 1, rotated_at = NOW()
+                 WHERE router_id = ?`,
+                [hashToken(credentials.heartbeatToken), hashToken(credentials.pollToken), hashToken(credentials.managementToken),
+                    encrypt(credentials.heartbeatToken), encrypt(credentials.pollToken), encrypt(credentials.managementToken),
+                    encrypt(credentials.configMacKey), router.router_id]
+            );
+        } else {
+            await insertCredentialSet(connection, router.router_id, credentials);
+        }
+        const [rows] = await connection.execute('SELECT * FROM mikrotiks WHERE router_id = ?', [router.router_id]);
+        const current = rows[0];
+        const waitScript = generateWaitScript({
+            routerID: current.router_id,
+            routerName: current.router_name || current.router_id,
+            assignedIp: current.wireguard_ip,
+            credentials
+        });
+        return {
+            router: current,
+            assignedIp: current.wireguard_ip,
+            serverPublicIp: SERVER_PUBLIC_HOST,
+            wgPort: wireguardService.listenPort,
+            wgNetwork: wireguardService.networkCidr,
+            ssid: ssid || current.ssid || DEFAULT_SSID,
+            script: waitScript,
+            pending: true,
+            created
+        };
     });
-
-    return {
-        router: current,
-        assignedIp: current.wireguard_ip,
-        serverPublicIp: SERVER_PUBLIC_HOST,
-        wgPort: wireguardService.listenPort,
-        wgNetwork: wireguardService.networkCidr,
-        ssid: ssid || current.ssid || DEFAULT_SSID,
-        script: waitScript,
-        pending: true,
-        created
-    };
 }
 
 /**
@@ -238,18 +268,7 @@ async function connectRouter(routerID, payload = {}) {
         serverPublicIp: SERVER_PUBLIC_HOST,
         wgPort: wireguardService.listenPort,
         wgNetwork: wireguardService.networkCidr,
-        status: 'configuring',
-        script: generateProvisionScript({
-            router: result,
-            routerID,
-            assignedIp,
-            wireguard: {
-                routerPublicKey: current.wireguard_public_key,
-                routerPrivateKey: current.wireguard_private_key,
-                serverPublicKey: wireguardService.ensureServerKeys().publicKey,
-                presharedKey: current.wireguard_preshared_key
-            }
-        })
+        status: 'configuring'
     };
 }
 
@@ -260,232 +279,171 @@ async function connectRouter(routerID, payload = {}) {
  * the site person pastes once into WebFig Terminal on the fresh router.
  * Everything after that is automatic (register → Connect → provision).
  */
-function generateBootstrapScript() {
-    if (!ROUTER_REGISTRATION_SECRET) throw new Error('ROUTER_REGISTRATION_SECRET must be set before generating a router bootstrap script');
-    return `# ============================================================================
-# HotBando Zero-Touch Bootstrap — paste ONCE into WebFig Terminal
-# (http://192.168.88.1 on a fresh router with internet on its WAN)
+function generateBootstrapScript({ registrationSecret, expectedSerial, targetRouterId = '', sessionId = '' } = {}) {
+    if (typeof registrationSecret !== 'string' || registrationSecret.length < 40) {
+        throw new Error('A generated one-time provisioning secret is required');
+    }
+    if (!expectedSerial || !String(expectedSerial).trim()) throw new Error('The intended router serial number is required');
+    if (!/^[0-9a-f-]{36}$/i.test(sessionId)) throw new Error('A provisioning session ID is required');
+    const fileStem = `hb-enroll-${sessionId}`;
+    return `# HotBando one-time router enrollment
 # Server: ${PUBLIC_BASE_URL}
-# After this import everything is automatic: register → owner Connect → full config.
-# ============================================================================
+# Intended serial: ${sanitize(expectedSerial)}
+# Session: ${sessionId}
+# Run only on the router whose serial the owner approved.
 
-# ============================================================================
-# CHECK COMPATIBILITY AND CLEAN ONLY TEMPORARY HOTBANDO FILES
-# ============================================================================
-:local hbRouterOsVersion [/system resource get version]
-:if ([:pick $hbRouterOsVersion 0 1] != "7") do={ :error "HotBando provisioning requires RouterOS 7 or newer; no configuration was changed" }
-:put "=== Checking RouterOS and cleaning temporary HotBando files ==="
-:do { /file remove [find name="hotbando-provision.rsc"] } on-error={}
-:do { /file remove [find name="hb-provision.rsc"] } on-error={}
-:local hbOldPoll [/system scheduler find where name="hotbando-poll"]
-:if ([:len $hbOldPoll] > 1) do={ :error "Multiple hotbando-poll schedulers exist; no configuration was changed" }
-:if ([:len $hbOldPoll] = 1 and [/system scheduler get $hbOldPoll comment] != "HotBando poll for approval") do={ :error "hotbando-poll exists without verified HotBando ownership" }
-:local hbOldHeartbeat [/system scheduler find where name="hotbando-heartbeat"]
-:if ([:len $hbOldHeartbeat] > 1) do={ :error "Multiple hotbando-heartbeat schedulers exist; no configuration was changed" }
-:if ([:len $hbOldHeartbeat] = 1 and [/system scheduler get $hbOldHeartbeat comment] != "HotBando heartbeat") do={ :error "hotbando-heartbeat exists without verified HotBando ownership" }
-:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll for approval"] } on-error={}
-:do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat"] } on-error={}
-:put "=== Temporary files cleaned; existing router configuration preserved ==="
+:local hbVersion [/system resource get version]
+:local hbDot [:find $hbVersion "."]
+:if ([:typeof $hbDot] = "nil") do={ :error "Cannot parse RouterOS version; no changes were made" }
+:local hbMajor [:tonum [:pick $hbVersion 0 $hbDot]]
+:local hbMinorEnd [:find $hbVersion "." ($hbDot + 1)]
+:if ([:typeof $hbMinorEnd] = "nil") do={ :set hbMinorEnd [:len $hbVersion] }
+:local hbMinor [:tonum [:pick $hbVersion ($hbDot + 1) $hbMinorEnd]]
+:if (($hbMajor < 7) or ($hbMajor = 7 and $hbMinor < 19)) do={ :error "HotBando secure enrollment requires RouterOS 7.19 or newer; no changes were made" }
+:local hbShaProbe ""
+:do { :set hbShaProbe [:convert "HotBando SHA-512 capability probe" transform=sha512] } on-error={ :error "RouterOS SHA-512 support is required; enrollment stopped before sending the credential" }
+:if ([:len $hbShaProbe] != 128) do={ :error "RouterOS SHA-512 output is invalid; enrollment stopped" }
+:set hbShaProbe
+:do { :resolve "${PUBLIC_HOSTNAME}" } on-error={ :error "DNS lookup failed; enrollment stopped" }
 
-# --- Step 1: Gather router info (with fallbacks for CHR/emulators) ---
-:global hotbandoBaseUrl "${PUBLIC_BASE_URL}"
-:global hotbandoSecret "${sanitize(ROUTER_REGISTRATION_SECRET)}"
-
-# Serial number: try routerboard first, fall back to identity + clock
-:global hbSerial ""
-:do {
-    :set hbSerial [/system routerboard get serial-number]
-} on-error={
-    :put "WARN: could not read serial-number, using fallback"
-}
-:if ([:len $hbSerial] = 0) do={
-    :set hbSerial ("CHR-" . [/system clock get date] . "-" . [/system clock get time])
-}
-
-# Identity
-:global hbIdentity ""
-:do {
-    :set hbIdentity [/system identity get name]
-} on-error={
-    :set hbIdentity "MikroTik"
-}
-
-# Model
-:global hbModel ""
-:do {
-    :set hbModel [/system resource get board-name]
-} on-error={
-    :set hbModel "unknown"
-}
-
-# Firmware
-:global hbFirmware ""
-:do {
-    :set hbFirmware [/system resource get version]
-} on-error={
-    :set hbFirmware "unknown"
-}
-
-# Normalize serial for URL (remove spaces/special chars)
-:global hbSerialClean $hbSerial
-:do {
-    :set hbSerialClean [:tostr $hbSerial]
-} on-error={}
-
-:put "============================================="
-:put "HotBando Zero-Touch Setup"
-:put ("Serial: " . $hbSerial)
-:put ("Identity: " . $hbIdentity)
-:put ("Model: " . $hbModel)
-:put ("Firmware: " . $hbFirmware)
-:put "============================================="
-
-# --- Step 2: Download provisioning script (HTTPS only, certificate verified) ---
-# auto_connect is intentionally NOT sent: registration always stays PENDING and
-# only an authenticated owner action can approve/connect the router.
-:global hbSecretEncoded [:convert $hotbandoSecret to=url]
-:global hbSerialEncoded [:convert $hbSerialClean to=url]
-:global hbIdentityEncoded [:convert $hbIdentity to=url]
-:global hbModelEncoded [:convert $hbModel to=url]
-:global hbFirmwareEncoded [:convert $hbFirmware to=url]
-:global hbRegUrl "${PUBLIC_BASE_URL}/api/zero-touch/register"
-:global hbRegData ("secret=" . $hbSecretEncoded . "&serial=" . $hbSerialEncoded . "&identity=" . $hbIdentityEncoded . "&model=" . $hbModelEncoded . "&firmware=" . $hbFirmwareEncoded)
-
-# Use :global for variables modified across blocks (avoids scoping issues)
-:global dlOk false
-
-# Remove any stale copy first so a failed/old download can never be imported.
-:do { /file remove [find name="universal-bootstrap.rsc"] } on-error={}
-
-:for i from=1 to=3 do={
-    # Clear the destination before every attempt (no partial file survives)
-    :do { /file remove [find name="universal-bootstrap.rsc"] } on-error={}
-    :put ("Attempt " . $i . " of 3 (HTTPS, certificate verified)...")
+:local hbSerial ""
+:do { :set hbSerial [/system routerboard get serial-number] } on-error={ :error "Could not read RouterBOARD serial; enrollment stopped" }
+:if ([:len $hbSerial] = 0) do={ :error "RouterBOARD serial is empty; enrollment stopped" }
+:local hbIdentity [/system identity get name]
+:local hbModel [/system resource get board-name]
+:local hbFirmware [/system resource get version]
+:local hbEnrollmentSecret "${sanitize(registrationSecret)}"
+:local hbExpectedSerial "${sanitize(expectedSerial)}"
+:local hbRouterId "${sanitize(targetRouterId)}"
+:local hbPostData ("secret=" . [:convert $hbEnrollmentSecret to=url] . "&serial=" . [:convert $hbSerial to=url] . "&expected_serial=" . [:convert $hbExpectedSerial to=url] . "&identity=" . [:convert $hbIdentity to=url] . "&model=" . [:convert $hbModel to=url] . "&firmware=" . [:convert $hbFirmware to=url] . "&router_id=" . [:convert $hbRouterId to=url])
+:local hbResponseFile "${fileStem}-response.rsc"
+:local hbVerifiedFile "${fileStem}-verified.rsc"
+:local hbAccepted false
+:for hbAttempt from=1 to=3 do={
+  :do { /file remove [find name=$hbResponseFile] } on-error={}
+  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+  :local hbFetchFailed false
+  :do {
+    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/register" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=$hbPostData dst-path=$hbResponseFile mode=https check-certificate=yes
+  } on-error={ :set hbFetchFailed true }
+  :if (!$hbFetchFailed) do={
     :do {
-        /tool fetch url=$hbRegUrl http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=$hbRegData dst-path="universal-bootstrap.rsc" mode=https check-certificate=yes
-    } on-error={
-        :put "  fetch failed, retrying..."
+    :local hbSize 0
+    :do { :set hbSize [/file get [/file find name=$hbResponseFile] size] } on-error={ :set hbSize 0 }
+    :if (($hbSize > 100) and ($hbSize < 12000)) do={
+      :local hbEnvelope [/file get [/file find name=$hbResponseFile] contents as-string]
+      :local hbTag "# HB-MAC "
+      :local hbMacStart [:find $hbEnvelope $hbTag]
+      :if ([:typeof $hbMacStart] != "nil") do={
+        :local hbMacValueStart ($hbMacStart + [:len $hbTag])
+        :local hbMacLineEnd [:find $hbEnvelope "\\n" $hbMacValueStart]
+        :if ([:typeof $hbMacLineEnd] != "nil") do={
+          :local hbExpectedMac [:pick $hbEnvelope $hbMacValueStart $hbMacLineEnd]
+          :local hbPayloadStart ($hbMacLineEnd + 1)
+          :local hbPayload [:pick $hbEnvelope $hbPayloadStart [:len $hbEnvelope]]
+          :local hbPayloadHash [:convert $hbPayload transform=sha512]
+          :local hbMacKey [:pick [:convert $hbEnrollmentSecret transform=sha512] 0 64]
+          :local hbActualMac [:convert ("HotBando-Provisioning-v1:" . $hbMacKey . ":" . $hbPayloadHash) transform=sha512]
+          :if (($hbActualMac = $hbExpectedMac) and ([:find $hbPayload "# HotBando Router — REGISTERED"] >= 0)) do={
+            /file add name=$hbVerifiedFile contents=$hbPayload
+            :set hbAccepted true
+          }
+        }
+      }
     }
-    :delay 3
-    :local gotSize 0
-    :do { :set gotSize [/file get [/file find name="universal-bootstrap.rsc"] size] } on-error={}
-    :if ($gotSize > 100) do={
-        :set dlOk true
-        :put "Download successful!"
-    }
+    } on-error={ :set hbAccepted false }
+  }
+  :do { /file remove [find name=$hbResponseFile] } on-error={}
+  :if ($hbAccepted) do={ :break }
+  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+  :if ($hbAttempt < 3) do={ :delay 3s }
+}
+:set hbEnrollmentSecret
+:set hbPostData
+:if (!$hbAccepted) do={
+  :do { /file remove [find name=$hbResponseFile] } on-error={}
+  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+  :error "Enrollment failed. Confirm the one-time credential is current and the target serial is correct."
 }
 
-:if (!$dlOk) do={
-    :do { /file remove [find name="universal-bootstrap.rsc"] } on-error={}
-    :put "============================================="
-    :put "ERROR: could not download provisioning script over HTTPS!"
-    :put "Check internet on the router (ping 8.8.8.8)."
-    :put "Check the server certificate, host and secret."
-    :put "============================================="
-    :error "HotBando phone-home failed"
+# The response is imported only after its one-time-secret authenticated manifest verifies.
+:do { /import file-name=$hbVerifiedFile } on-error={
+  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+  :error "Enrollment response import failed; setup is not complete"
 }
-
-# --- Step 3: Verify downloaded file ---
-:global fileSize 0
-:do {
-    :set fileSize [/file get [/file find name="universal-bootstrap.rsc"] size]
-} on-error={
-    :put "WARN: could not read file size"
-}
-:put ("Downloaded file size: " . $fileSize . " bytes")
-
-:if ($fileSize < 100) do={
-    :put "ERROR: downloaded file is too small (corrupt?)"
-    :error "HotBando phone-home failed"
-}
-
-# --- Step 4: Apply configuration ---
-    :put "Applying HotBando registration and polling script..."
-:do {
-    /import file-name="universal-bootstrap.rsc"
-    :put "Registration and polling script imported; full setup awaits owner approval."
-} on-error={
-    :put "ERROR: failed to import provisioning script!"
-    :put "Check /file print and /log print for details."
-    :error "HotBando import failed"
-}
-
-# --- Step 5: Verification (auto-check everything) ---
-:put "--- Auto-Verifying configuration ---"
-:put "/interface wireguard:"
-/interface wireguard print detail where name="wg-hotbando"
-:put "/ip address on tunnel:"
-/ip address print where interface="wg-hotbando"
-:put "/heartbeat scheduler:"
-/system scheduler print where name="hotbando-heartbeat"
-:put "/poll scheduler:"
-/system scheduler print where name="hotbando-poll"
-:put "/ping server:"
-/ping ${SERVER_PUBLIC_HOST} count=3
-
-# --- Step 6: Cleanup ---
-:do { /file remove "universal-bootstrap.rsc" } on-error={}
-
-:put "============================================="
-:put "Router registration script installed. Router remains PENDING until the owner connects it."
-:put "Online status requires full configuration, a fresh WireGuard handshake, and server heartbeat."
-:put "============================================="
+:do { /file remove [find name=$hbVerifiedFile] } on-error={}
+:put "Enrollment accepted. Router remains pending until explicit owner approval."
 `;
 }
-function generateWaitScript({ routerID, routerName, assignedIp }) {
-    return `
-# ============================================================================
-# HotBando Router — REGISTERED, awaiting CONNECT approval
-# Router: ${routerID}  — ${sanitize(routerName)}
-# Reserved WireGuard IP: ${assignedIp}
-# The owner must click CONNECT in the HotBando panel. This router will poll
-# every 2 minutes and pull + apply the full config automatically.
-# ============================================================================
-
-:global hbRouterId "${sanitize(routerID)}"
-:global hbEncodedSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
-:global hbPollUrl ("${PUBLIC_BASE_URL}/api/zero-touch/provision/" . $hbRouterId)
-:global hbPollData ("secret=" . $hbEncodedSecret)
-
-:put ("HotBando registered: " . $hbRouterId . " — waiting for CONNECT approval")
-
-:local hbWaitPoll [/system scheduler find where name="hotbando-poll"]
-:if ([:len $hbWaitPoll] > 1) do={ :error "Multiple hotbando-poll schedulers exist" }
-:if ([:len $hbWaitPoll] = 1 and [/system scheduler get $hbWaitPoll comment] != "HotBando poll for approval") do={ :error "hotbando-poll exists without verified HotBando ownership" }
-:local hbWaitHeartbeat [/system scheduler find where name="hotbando-heartbeat"]
-:if ([:len $hbWaitHeartbeat] > 1) do={ :error "Multiple hotbando-heartbeat schedulers exist" }
-:if ([:len $hbWaitHeartbeat] = 1 and [/system scheduler get $hbWaitHeartbeat comment] != "HotBando heartbeat") do={ :error "hotbando-heartbeat exists without verified HotBando ownership" }
-:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll for approval"] } on-error={}
-/system scheduler add name="hotbando-poll" interval=2m start-time=startup on-event={
-  :local tmp "hb-latest.rsc"
-  :do { /file remove $tmp } on-error={}
-  :do { /tool fetch url=$hbPollUrl http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=$hbPollData dst-path=$tmp mode=https check-certificate=yes } on-error={
-    :do { /file remove [find name=$tmp] } on-error={}
-    :log warning "HotBando poll fetch failed"
-  }
-  :delay 3
-  :local size 0
-  :do { :set size [/file get [/file find name=$tmp] size] } on-error={}
-  :if ($size > 300) do={
-    :put "HotBando: pulling approved configuration (${routerID})"
-    :log info ("HotBando pulling approved configuration for " . $hbRouterId)
-    :do { /import file-name=$tmp } on-error={
-      :log warning "HotBando import failed"
+function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
+    if (!credentials?.heartbeatToken || !credentials?.pollToken || !credentials?.configMacKey) {
+        throw new Error('Per-router credentials are required to generate the wait script');
     }
-    :delay 2
-    :do { /file remove $tmp } on-error={}
+    return `# HotBando Router — REGISTERED, awaiting owner approval
+# Router: ${sanitize(routerID)} — ${sanitize(routerName)}
+# Reserved WireGuard IP: ${sanitize(assignedIp)}
+# This script contains router-scoped credentials; keep it private.
+
+:local hbPollSchedulers [/system scheduler find where name="hotbando-poll"]
+:if ([:len $hbPollSchedulers] > 1) do={ :error "Duplicate HotBando poll schedulers; left unchanged" }
+:if ([:len $hbPollSchedulers] = 1 and [/system scheduler get $hbPollSchedulers comment] != "HotBando poll v2") do={ :error "hotbando-poll is not owned by HotBando; left unchanged" }
+:local hbHeartbeatSchedulers [/system scheduler find where name="hotbando-heartbeat"]
+:if ([:len $hbHeartbeatSchedulers] > 1) do={ :error "Duplicate HotBando heartbeat schedulers; left unchanged" }
+:if ([:len $hbHeartbeatSchedulers] = 1 and [/system scheduler get $hbHeartbeatSchedulers comment] != "HotBando heartbeat v2") do={ :error "hotbando-heartbeat is not owned by HotBando; left unchanged" }
+:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v2"] } on-error={}
+:do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v2"] } on-error={}
+
+/system scheduler add name="hotbando-poll" interval=2m start-time=startup on-event={
+  :local hbRouterId "${sanitize(routerID)}"
+  :local hbPollToken "${sanitize(credentials.pollToken)}"
+  :local hbConfigKey "${sanitize(credentials.configMacKey)}"
+  :local hbPackageFile "hb-provision-package.rsc"
+  :local hbVerifiedFile "hb-provision-verified.rsc"
+  :do { /file remove [find name=$hbPackageFile] } on-error={}
+  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+  :local hbFetchFailed false
+  :do {
+    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbPackageFile mode=https check-certificate=yes
+  } on-error={ :set hbFetchFailed true }
+  :if (!$hbFetchFailed) do={
+    :do {
+    :local hbSize 0
+    :do { :set hbSize [/file get [/file find name=$hbPackageFile] size] } on-error={ :set hbSize 0 }
+    :if (($hbSize > 300) and ($hbSize < 120000)) do={
+      :local hbPackage [/file get [/file find name=$hbPackageFile] contents as-string]
+      :local hbMacTag "# HB-MAC "
+      :local hbMacStart [:find $hbPackage $hbMacTag]
+      :if ([:typeof $hbMacStart] = "nil") do={ :error "Provisioning package has no authenticated manifest" }
+      :local hbMacValueStart ($hbMacStart + [:len $hbMacTag])
+      :local hbMacLineEnd [:find $hbPackage "\\n" $hbMacValueStart]
+      :if ([:typeof $hbMacLineEnd] = "nil") do={ :error "Provisioning manifest is malformed" }
+      :local hbExpectedMac [:pick $hbPackage $hbMacValueStart $hbMacLineEnd]
+      :local hbPayloadStart ($hbMacLineEnd + 1)
+      :local hbPayload [:pick $hbPackage $hbPayloadStart [:len $hbPackage]]
+      :local hbPayloadDigest [:convert $hbPayload transform=sha512]
+      :local hbActualMac [:convert ("HotBando-Provisioning-v1:" . $hbConfigKey . ":" . $hbPayloadDigest) transform=sha512]
+      :if ($hbActualMac != $hbExpectedMac) do={ :error "Provisioning package authentication failed; no configuration was imported" }
+      /file add name=$hbVerifiedFile contents=$hbPayload
+      :do { /import file-name=$hbVerifiedFile } on-error={
+        :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+        :error "Approved provisioning configuration import failed"
+      }
+    }
+    } on-error={
+      :do { /file remove [find name=$hbPackageFile] } on-error={}
+      :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+    }
   }
-} comment="HotBando poll for approval"
+  :do { /file remove [find name=$hbPackageFile] } on-error={}
+  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
+} comment="HotBando poll v2"
 
-# Also keep a heartbeat-style ping so the panel can see the router attempted
-:do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat"] } on-error={}
 /system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
-  :local hbHeartbeatSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
-  :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
-  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("secret=" . $hbHeartbeatSecret . "&router_id=" . $hbHeartbeatRouter) mode=https keep-result=no check-certificate=yes } on-error={}
-} comment="HotBando heartbeat"
-
-:put "Polling for approval every 2 minutes..."
+  :local hbRouterId "${sanitize(routerID)}"
+  :local hbHeartbeatToken "${sanitize(credentials.heartbeatToken)}"
+  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbHeartbeatToken to=url]) mode=https keep-result=no check-certificate=yes } on-error={}
+} comment="HotBando heartbeat v2"
+:put "Router is pending owner approval. No HotBando network configuration has been applied."
 `;
 }
 
@@ -507,12 +465,13 @@ async function provisionRouter(payload = {}) {
 
     // PENDING routers only get the wait script; approved routers get full config
     if (router.setup_status === 'pending') {
-        const waitScript = generateWaitScript({
-            routerID,
-            routerName: router.router_name || routerID,
-            assignedIp: router.wireguard_ip
-        });
-        return { router, assignedIp: router.wireguard_ip, script: waitScript, pending: true };
+        return { router, assignedIp: router.wireguard_ip, script: '# HotBando PENDING: awaiting explicit owner approval\n', pending: true };
+    }
+    if (router.setup_status === 'configured') {
+        return { router, assignedIp: router.wireguard_ip, script: '# HotBando CONFIGURED: no repeated import\n', pending: true, status: 'configured' };
+    }
+    if (router.setup_status !== 'configuring') {
+        throw new Error(`Router is not approved for configuration (setup_status=${router.setup_status || 'unknown'})`);
     }
 
     const [rows] = await db.execute('SELECT * FROM mikrotiks WHERE router_id = ?', [routerID]);
@@ -526,17 +485,13 @@ async function provisionRouter(payload = {}) {
     // Ensure the WG peer is present on the server (re-applying configs can re-trigger)
     await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
 
-    await db.execute(
-        `UPDATE mikrotiks SET host = ?, status = 'offline', setup_status = 'configuring', setup_step = 3,
-            setup_completed_at = NULL, wireguard_configured = 1, ssid = COALESCE(?, ssid)
-         WHERE router_id = ?`,
-        [assignedIp, ssid || null, routerID]
-    );
-
+    const credentials = await require('../services/routerCredentials').getRouterCredentialSet(routerID);
+    if (!credentials) throw new Error('Router credentials are missing or revoked');
     const script = generateProvisionScript({
         router: current,
         routerID,
         assignedIp,
+        credentials,
         wireguard: {
             routerPublicKey: current.wireguard_public_key,
             routerPrivateKey: current.wireguard_private_key,
@@ -591,7 +546,8 @@ function serverWalledGardenRules() {
 /**
  * Build the full RouterOS provisioning script from the bootstrap template.
  */
-function generateProvisionScript({ router, routerID, assignedIp, wireguard }) {
+function generateProvisionScript({ router, routerID, assignedIp, wireguard, credentials }) {
+    if (!credentials?.heartbeatToken) throw new Error('Per-router heartbeat credential is required to generate the provisioning script');
     const serverKeys = wireguardService.ensureServerKeys();
     const ssid = router.ssid || DEFAULT_SSID;
     const hotspotCidr = normalizeCidr(HOTSPOT_NET);
@@ -998,15 +954,15 @@ ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name
 
 # Install the completion heartbeat only after all required setup commands and
 # the captive portal file have been applied. The server still verifies WG.
-/system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat"]
+/system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v2"]
 /system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
-  :local hbHeartbeatSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
+  :local hbHeartbeatCredential "${sanitize(credentials.heartbeatToken)}"
   :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
-  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("secret=" . $hbHeartbeatSecret . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={}
-} comment="HotBando heartbeat"
-:local hbHeartbeatSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
+  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("credential=" . [:convert $hbHeartbeatCredential to=url] . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={}
+} comment="HotBando heartbeat v2"
 :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
-:do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("secret=" . $hbHeartbeatSecret . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={ :put "Configuration commands completed; server will mark online after a fresh WireGuard handshake." }
+:local hbHeartbeatCredential "${sanitize(credentials.heartbeatToken)}"
+:do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("credential=" . [:convert $hbHeartbeatCredential to=url] . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={ :put "Configuration commands completed; server will mark online after a fresh WireGuard handshake." }
 
 :put "============================================="
 :put "HotBando configuration script reached its final step. Online status awaits server handshake verification."
@@ -1016,6 +972,18 @@ ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name
 `;
 }
 
+function generateProvisioningPackage(payload, configMacKey) {
+    if (typeof payload !== 'string' || typeof configMacKey !== 'string' || !/^[0-9a-f]{64}$/i.test(configMacKey)) {
+        throw new Error('A valid per-router configuration integrity key and payload are required');
+    }
+    const payloadDigest = crypto.createHash('sha512').update(payload, 'utf8').digest('hex');
+    // Fixed-length inner digest avoids raw secret-prefix SHA-512 length-extension.
+    // RouterOS 7.19 can compute SHA-512 in its scripting language.
+    const mac = crypto.createHash('sha512')
+        .update(`HotBando-Provisioning-v1:${configMacKey}:${payloadDigest}`, 'utf8').digest('hex');
+    return `# HB-PROVISIONING-V1\n# HB-MAC ${mac}\n${payload}`;
+}
+
 module.exports = {
     registerRouter,
     connectRouter,
@@ -1023,5 +991,5 @@ module.exports = {
     generateProvisionScript,
     generateBootstrapScript,
     generateWaitScript,
-    ROUTER_REGISTRATION_SECRET
+    generateProvisioningPackage
 };
