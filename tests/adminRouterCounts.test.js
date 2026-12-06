@@ -59,6 +59,18 @@ describe('hotspotSessionsSupport (schema detection)', () => {
         // Still counts customers from users data.
         expect(absent.customerCount).toContain('users');
         expect(absent.customerCount).toContain('last_router_id');
+        expect(absent.customerCount).toContain('u.last_router_id::text = m.id::text');
+        expect(absent.activeBundleUsers).toContain('u.last_router_id::text = m.id::text');
+        expect(absent.activeUsersCount).toContain('u.last_router_id::text = m.id::text');
+    });
+
+    test('casts legacy router identities to text in both optional-session query shapes', () => {
+        for (const sql of [support.routerCustomerCountSql(true), support.routerCustomerCountSql(false)]) {
+            for (const fragment of Object.values(sql)) {
+                expect(fragment).not.toMatch(/(?:last_router_id|hs\.router_id)\s*=\s*m\.id\b/);
+                expect(fragment).toContain('m.id::text');
+            }
+        }
     });
 });
 

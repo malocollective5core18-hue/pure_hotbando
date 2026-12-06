@@ -49,37 +49,37 @@ function routerCustomerCountSql(hasSessions) {
     if (hasSessions) {
         return {
             customerCount: `(SELECT COUNT(DISTINCT u.id) FROM users u 
-                   LEFT JOIN hotspot_sessions hs ON hs.user_id = u.id AND (hs.router_id = m.router_id OR hs.router_id = m.id)
+                   LEFT JOIN hotspot_sessions hs ON hs.user_id = u.id AND (hs.router_id::text = m.router_id::text OR hs.router_id::text = m.id::text)
                    WHERE u.role = 'customer' AND (
-                     u.last_router_id = m.router_id OR 
-                     u.last_router_id = m.id OR 
-                     hs.router_id = m.router_id OR 
-                     hs.router_id = m.id
+                     u.last_router_id::text = m.router_id::text OR
+                     u.last_router_id::text = m.id::text OR
+                     hs.router_id::text = m.router_id::text OR
+                     hs.router_id::text = m.id::text
                    ))`,
             activeBundleUsers: `(SELECT COUNT(DISTINCT u.id) FROM users u 
-                   LEFT JOIN hotspot_sessions hs ON hs.user_id = u.id AND (hs.router_id = m.router_id OR hs.router_id = m.id)
+                   LEFT JOIN hotspot_sessions hs ON hs.user_id = u.id AND (hs.router_id::text = m.router_id::text OR hs.router_id::text = m.id::text)
                    WHERE u.role = 'customer' AND (
-                     u.last_router_id = m.router_id OR 
-                     u.last_router_id = m.id OR 
-                     hs.router_id = m.router_id OR 
-                     hs.router_id = m.id
+                     u.last_router_id::text = m.router_id::text OR
+                     u.last_router_id::text = m.id::text OR
+                     hs.router_id::text = m.router_id::text OR
+                     hs.router_id::text = m.id::text
                    ) AND u.usage_until IS NOT NULL AND u.usage_until > NOW())`,
-            activeUsersCount: `(SELECT COUNT(DISTINCT u.id) FROM users u LEFT JOIN hotspot_sessions hs ON hs.user_id = u.id AND (hs.router_id = m.router_id OR hs.router_id = m.id) WHERE u.role = 'customer' AND (u.last_router_id = m.router_id OR u.last_router_id = m.id OR hs.router_id = m.router_id OR hs.router_id = m.id) AND u.usage_until IS NOT NULL AND u.usage_until > NOW())`
+            activeUsersCount: `(SELECT COUNT(DISTINCT u.id) FROM users u LEFT JOIN hotspot_sessions hs ON hs.user_id = u.id AND (hs.router_id::text = m.router_id::text OR hs.router_id::text = m.id::text) WHERE u.role = 'customer' AND (u.last_router_id::text = m.router_id::text OR u.last_router_id::text = m.id::text OR hs.router_id::text = m.router_id::text OR hs.router_id::text = m.id::text) AND u.usage_until IS NOT NULL AND u.usage_until > NOW())`
         };
     }
 
     return {
         customerCount: `(SELECT COUNT(DISTINCT u.id) FROM users u
                    WHERE u.role = 'customer' AND (
-                     u.last_router_id = m.router_id OR
-                     u.last_router_id = m.id
+                     u.last_router_id::text = m.router_id::text OR
+                     u.last_router_id::text = m.id::text
                    ))`,
         activeBundleUsers: `(SELECT COUNT(DISTINCT u.id) FROM users u
                    WHERE u.role = 'customer' AND (
-                     u.last_router_id = m.router_id OR
-                     u.last_router_id = m.id
+                     u.last_router_id::text = m.router_id::text OR
+                     u.last_router_id::text = m.id::text
                    ) AND u.usage_until IS NOT NULL AND u.usage_until > NOW())`,
-        activeUsersCount: `(SELECT COUNT(DISTINCT u.id) FROM users u WHERE u.role = 'customer' AND (u.last_router_id = m.router_id OR u.last_router_id = m.id) AND u.usage_until IS NOT NULL AND u.usage_until > NOW())`
+        activeUsersCount: `(SELECT COUNT(DISTINCT u.id) FROM users u WHERE u.role = 'customer' AND (u.last_router_id::text = m.router_id::text OR u.last_router_id::text = m.id::text) AND u.usage_until IS NOT NULL AND u.usage_until > NOW())`
     };
 }
 
