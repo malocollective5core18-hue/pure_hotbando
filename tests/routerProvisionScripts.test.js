@@ -101,6 +101,8 @@ describe('generateBootstrapScript security', () => {
         expect(script).toContain(':set hbShaProbe ""');
         expect(script).toContain(':set hbEnrollmentSecret ""');
         expect(script).toContain(':set hbPostData ""');
+        expect(script).toContain(':onerror hbFetchError in={');
+        expect(script).toContain('Registration request failed: ');
         expect(script).toContain('} do={ :put ("Enrollment stopped safely: " . $hbEnrollmentError');
     });
 });

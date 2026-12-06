@@ -324,9 +324,12 @@ function generateBootstrapScript({ registrationSecret, expectedSerial, targetRou
   :do { /file remove [find name=$hbResponseFile] } on-error={}
   :do { /file remove [find name=$hbVerifiedFile] } on-error={}
   :local hbFetchFailed false
-  :do {
+  :onerror hbFetchError in={
     /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/register" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=$hbPostData dst-path=$hbResponseFile mode=https check-certificate=yes
-  } on-error={ :set hbFetchFailed true }
+  } do={
+    :set hbFetchFailed true
+    :put ("Registration request failed: " . $hbFetchError)
+  }
   :if (!$hbFetchFailed) do={
     :do {
     :local hbSize 0

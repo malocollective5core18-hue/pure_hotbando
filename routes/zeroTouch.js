@@ -216,12 +216,30 @@ function routerRepairState(routerID) {
 }
 
 
-// Preserve the existing JSON error shape; only the HTTP status changes for
-// the newly detected identity-conflict/validation cases.
-function sendRouterError(res, context, error) {
-    logger.error(context, error.message);
-    const status = (isRouterIdentityError(error) && httpStatusForIdentityError(error)) || 500;
-    return res.status(status).json({ success: false, message: error.message });
+function sendRouterError(req, res, operation, error, options = {}) {
+    const errorId = `HB-ERR-${crypto.randomUUID()}`;
+    const requestId = req.requestId || null;
+    const status = options.status || (isRouterIdentityError(error) && httpStatusForIdentityError(error)) || 500;
+    const errorCode = options.errorCode || (isRouterIdentityError(error) ? 'HB_ROUTER_IDENTITY_REJECTED' : 'HB_ROUTER_OPERATION_FAILED');
+    const log = options.level === 'warn' ? logger.warn : logger.error;
+    log(operation, {
+        errorId, requestId, operation, errorCode, status,
+        message: error.message,
+        databaseCode: error.code,
+        detail: error.detail,
+        hint: error.hint,
+        table: error.table,
+        column: error.column,
+        constraint: error.constraint,
+        stack: error.stack
+    });
+    return res.status(status).json({
+        success: false,
+        message: options.safeMessage || (isRouterIdentityError(error) ? error.message : 'Router operation could not be completed'),
+        error_id: errorId,
+        error_code: errorCode,
+        request_id: requestId
+    });
 }
 
 const enrollRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 60 });
@@ -275,7 +293,13 @@ async function handleRegister(req, res) {
         const payload = extractRouterPayload(req);
         if (!payload.expectedSerial || !payload.serial ||
             normalizeSerial(payload.expectedSerial) !== normalizeSerial(payload.serial)) {
-            return res.status(401).json({ success: false, message: 'Provisioning credential is invalid or does not match this router' });
+            return sendRouterError(req, res, 'Router enrollment serial validation failed',
+                new Error('Provisioning serial is missing or does not match the owner-approved router'), {
+                    status: 401,
+                    level: 'warn',
+                    errorCode: 'HB_ROUTER_ENROLLMENT_SERIAL_MISMATCH',
+                    safeMessage: 'Provisioning credential is invalid or does not match this router'
+                });
         }
         const result = await registerRouter(payload);
 
@@ -289,10 +313,16 @@ async function handleRegister(req, res) {
         res.send(generateProvisioningPackage(result.script, enrollmentMacKey));
     } catch (error) {
         if (/one-time owner-issued|invalid, expired, revoked, or already used/i.test(error.message)) {
-            logger.warn('zero-touch enrollment rejected', { path: req.path, ip: req.ip });
-            return res.status(401).json({ success: false, message: 'Provisioning credential is invalid, expired, revoked, or already used' });
+            return sendRouterError(req, res, 'Router enrollment credential rejected', error, {
+                status: 401,
+                level: 'warn',
+                errorCode: 'HB_ROUTER_ENROLLMENT_CREDENTIAL_INVALID',
+                safeMessage: 'Provisioning credential is invalid, expired, revoked, or already used'
+            });
         }
-        return sendRouterError(res, 'zero-touch register error:', error);
+        return sendRouterError(req, res, 'Zero-touch router registration failed', error, {
+            safeMessage: 'Router enrollment could not be completed'
+        });
     }
 }
 router.post('/register', enrollRateLimit, handleRegister);
@@ -326,7 +356,9 @@ async function serveScript(req, res) {
         }
         res.send('# HotBando PENDING: awaiting explicit owner approval\n');
     } catch (error) {
-        return sendRouterError(res, 'provision error:', error);
+        return sendRouterError(req, res, 'Router configuration delivery failed', error, {
+            safeMessage: 'Router configuration could not be delivered'
+        });
     }
 }
 router.post('/provision', routerApiRateLimit, authRouterScope('poll'), serveScript);

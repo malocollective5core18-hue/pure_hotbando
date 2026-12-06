@@ -23,9 +23,11 @@ const mockGetWireguardStatus = jest.fn();
 jest.mock('../utils/wireguard', () => ({ getServerStatus: (...args) => mockGetWireguardStatus(...args) }));
 
 const db = require('../config/database');
+const logger = require('../utils/logger');
 const zeroTouchRouter = require('../routes/zeroTouch');
 const app = express();
 app.set('trust proxy', 1);
+app.use((req, _res, next) => { req.requestId = 'test-router-request-id'; next(); });
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use('/api/zero-touch', zeroTouchRouter);
@@ -72,6 +74,34 @@ describe('owner-issued zero-touch enrollment API', () => {
             .send({ secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
         expect(response.status).toBe(401);
         expect(response.body.message).not.toContain(SECRET);
+        expect(response.body.error_id).toMatch(/^HB-ERR-[0-9a-f-]{36}$/i);
+        expect(response.body.error_code).toBe('HB_ROUTER_ENROLLMENT_CREDENTIAL_INVALID');
+        expect(response.body.request_id).toBe('test-router-request-id');
+    });
+
+    test('returns a safe correlated diagnostic for registration database failures', async () => {
+        mockRegisterRouter.mockRejectedValueOnce(Object.assign(new Error('column "router_id" does not exist'), {
+            code: '42703', detail: 'database detail must remain server-side'
+        }));
+        const response = await https(request(app).post('/api/zero-touch/register'))
+            .send({ secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
+
+        expect(response.status).toBe(500);
+        expect(response.body).toMatchObject({
+            success: false,
+            message: 'Router enrollment could not be completed',
+            error_code: 'HB_ROUTER_OPERATION_FAILED',
+            request_id: 'test-router-request-id'
+        });
+        expect(response.body.error_id).toMatch(/^HB-ERR-[0-9a-f-]{36}$/i);
+        expect(JSON.stringify(response.body)).not.toContain('router_id');
+        expect(JSON.stringify(response.body)).not.toContain('database detail');
+        expect(logger.error).toHaveBeenCalledWith('Zero-touch router registration failed', expect.objectContaining({
+            requestId: 'test-router-request-id', databaseCode: '42703',
+            message: 'column "router_id" does not exist',
+            detail: 'database detail must remain server-side',
+            stack: expect.stringContaining('column "router_id" does not exist')
+        }));
     });
 
     test('requires router-scoped poll credentials in POST body; GET and query tokens are rejected', async () => {
