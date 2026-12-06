@@ -18,6 +18,11 @@ jest.mock('../utils/mikrotik', () => ({
     fetchAndImportScript: jest.fn()
 }));
 
+const mockGetWireguardStatus = jest.fn();
+jest.mock('../utils/wireguard', () => ({
+    getServerStatus: (...args) => mockGetWireguardStatus(...args)
+}));
+
 const mockRegisterRouter = jest.fn();
 const mockConnectRouter = jest.fn();
 const mockProvisionRouter = jest.fn();
@@ -35,6 +40,7 @@ const zeroTouchRouter = require('../routes/zeroTouch');
 
 const app = express();
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 app.use('/api/zero-touch', zeroTouchRouter);
 
 const existingRouter = {
@@ -57,6 +63,7 @@ beforeEach(() => {
         router: existingRouter, assignedIp: '10.7.0.9', pending: true,
         script: '# wait-and-poll script'
     });
+    mockGetWireguardStatus.mockResolvedValue({ running: true, peerHandshakes: {} });
 });
 
 describe('zero-touch registration endpoints (mocked)', () => {
@@ -137,12 +144,71 @@ describe('zero-touch registration endpoints (mocked)', () => {
 
     test('heartbeat reports needsConfig for a pending router', async () => {
         const db = require('../config/database');
-        db.execute.mockImplementationOnce(async () => [[]]) // UPDATE
-            .mockImplementationOnce(async () => [[{ setup_status: 'pending', ssid: null, wireguard_ip: '10.7.0.9' }]]);
+        const pending = { setup_status: 'pending', ssid: null, wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
+        db.execute.mockImplementationOnce(async () => [[pending]])
+            .mockImplementationOnce(async () => [{ affectedRows: 1 }, []])
+            .mockImplementationOnce(async () => [[pending]]);
         const response = await request(app)
             .post('/api/zero-touch/heartbeat')
             .send({ secret: 'test-registration-secret', router_id: 'RT-001' });
         expect(response.status).toBe(200);
         expect(response.body.needsConfig).toBe(true);
+        expect(mockGetWireguardStatus).not.toHaveBeenCalled();
+    });
+
+    test('completion claim without a fresh server handshake remains configuring', async () => {
+        const db = require('../config/database');
+        const configuring = { setup_status: 'configuring', ssid: 'Site', wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
+        db.execute.mockImplementationOnce(async () => [[configuring]])
+            .mockImplementationOnce(async () => [{ affectedRows: 1 }, []])
+            .mockImplementationOnce(async () => [[configuring]]);
+        mockGetWireguardStatus.mockResolvedValueOnce({ running: true, peerHandshakes: {} });
+
+        const response = await request(app).post('/api/zero-touch/heartbeat')
+            .send({ secret: 'test-registration-secret', router_id: 'RT-001', setup_complete: '1' });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({ setupVerified: false, needsConfig: true });
+        expect(db.execute.mock.calls.some(([sql]) => /UPDATE\s+mikrotiks\s+SET\s+status\s*=\s*'online',\s*setup_status\s*=\s*'configured'/i.test(sql))).toBe(false);
+    });
+
+    test('completion promotes only after a fresh handshake for that router key', async () => {
+        const db = require('../config/database');
+        let state = { setup_status: 'configuring', ssid: 'Site', wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
+        db.execute.mockImplementation(async (sql) => {
+            if (/^\s*SELECT setup_status/.test(sql)) return [[state]];
+            if (/setup_status = 'configured'/.test(sql)) state = { ...state, setup_status: 'configured' };
+            return [{ affectedRows: 1 }, []];
+        });
+        mockGetWireguardStatus.mockResolvedValueOnce({
+            running: true,
+            peerHandshakes: { WIREKEY: Math.floor(Date.now() / 1000) }
+        });
+
+        const response = await request(app).post('/api/zero-touch/heartbeat')
+            .send({ secret: 'test-registration-secret', router_id: 'RT-001', setup_complete: '1' });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({ setupVerified: true, needsConfig: false });
+        expect(db.execute.mock.calls.some(([sql]) => /setup_status = 'configured'/.test(sql))).toBe(true);
+    });
+
+    test('does not claim verification when a concurrent state change prevents the promotion', async () => {
+        const db = require('../config/database');
+        const configuring = { setup_status: 'configuring', ssid: 'Site', wireguard_ip: '10.7.0.9', wireguard_public_key: 'WIREKEY' };
+        db.execute.mockImplementationOnce(async () => [[configuring]])
+            .mockImplementationOnce(async () => [{ affectedRows: 0 }, []])
+            .mockImplementationOnce(async () => [{ affectedRows: 1 }, []])
+            .mockImplementationOnce(async () => [[{ ...configuring, setup_status: 'pending' }]]);
+        mockGetWireguardStatus.mockResolvedValueOnce({
+            running: true,
+            peerHandshakes: { WIREKEY: Math.floor(Date.now() / 1000) }
+        });
+
+        const response = await request(app).post('/api/zero-touch/heartbeat')
+            .send({ secret: 'test-registration-secret', router_id: 'RT-001', setup_complete: '1' });
+
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({ setupVerified: false, needsConfig: true });
     });
 });

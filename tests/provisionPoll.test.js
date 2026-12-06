@@ -3,9 +3,9 @@
  *
  * A router that is still PENDING must receive the wait-and-poll script and
  * the DB must stay untouched; a router the owner APPROVED (setup_status =
- * 'configuring') must receive the full provisioning script and be promoted
- * to 'configured'. This is the endpoint that decides whether the physical
- * router ever gets its WireGuard interface.
+ * 'configuring') must receive the full provisioning script but remain
+ * CONFIGURING until the script-completion heartbeat and fresh server-side
+ * WireGuard handshake are both verified.
  */
 
 process.env.ROUTER_REGISTRATION_SECRET = 'test-registration-secret';
@@ -106,7 +106,7 @@ describe('provision poll delivery', () => {
         expect(writes()).toHaveLength(0);
     });
 
-    test('approved (configuring) router gets the FULL script and is promoted', async () => {
+    test('approved router gets the FULL script but remains configuring until verified heartbeat', async () => {
         state.row.setup_status = 'configuring';
 
         const res = await request(app)
@@ -118,10 +118,11 @@ describe('provision poll delivery', () => {
         expect(res.text).toContain('endpoint-port=443');
         expect(res.text).toContain('SERVERPUBKEY4444');
         expect(res.text).toContain('address=10.7.0.2/32');
-        // Provisioning delivery must record that the router is configured.
-        const promotion = writes().find(sql => /setup_status = 'configured'/.test(sql));
-        expect(promotion).toBeDefined();
-        expect(promotion).toMatch(/wireguard_configured = 1/);
+        // Serving a script is not proof the router imported or applied it.
+        const stateChange = writes().find(sql => /setup_status = 'configuring'/.test(sql));
+        expect(stateChange).toBeDefined();
+        expect(stateChange).toMatch(/status = 'offline'/);
+        expect(writes().some(sql => /setup_status = 'configured'/.test(sql))).toBe(false);
     });
 
     test('already-configured router is still served (re-pull after factory reset)', async () => {

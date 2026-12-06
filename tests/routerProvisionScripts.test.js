@@ -66,6 +66,15 @@ describe('generateBootstrapScript security', () => {
         expect(importIdx).toBeGreaterThan(-1);
         expect(sizeIdx).toBeLessThan(importIdx);
     });
+
+    test('uses POST bodies for registration secrets and preserves existing router configuration', () => {
+        expect(script).toContain('http-method=post');
+        expect(script).toContain('Content-Type:application/x-www-form-urlencoded');
+        expect(script).not.toContain('/api/zero-touch/register?secret=');
+        expect(script).not.toContain('/interface wireguard remove [find name="wg-hotbando"]');
+        expect(script).not.toContain('/file remove [find name="provision.rsc"]');
+        expect(script).toContain('Router remains PENDING until the owner connects it.');
+    });
 });
 
 describe('generateWaitScript security', () => {
@@ -86,6 +95,13 @@ describe('generateWaitScript security', () => {
         expect(removeIdx).toBeGreaterThan(-1);
         expect(fetchIdx).toBeGreaterThan(-1);
         expect(removeIdx).toBeLessThan(fetchIdx);
+    });
+
+    test('does not put the registration secret in poll or heartbeat URLs', () => {
+        expect(script).toContain('http-method=post');
+        expect(script).toContain('hbPollUrl ("https://example.test/api/zero-touch/provision/" . $hbRouterId)');
+        expect(script).not.toContain('?secret=');
+        expect(script).toContain('/api/zero-touch/heartbeat" http-method=post');
     });
 });
 
@@ -126,5 +142,72 @@ describe('generateProvisionScript secret handling', () => {
         expect(systemChanges).toBeGreaterThan(-1);
         expect(guard).toBeLessThan(systemChanges);
         expect(script).toContain('/ip route find where dst-address="0.0.0.0/0" and disabled=no and active=yes');
+    });
+
+    test('requires RouterOS 7 before configuration because the workflow depends on WireGuard', () => {
+        const guard = script.indexOf('requires RouterOS 7 or newer');
+        const firstMutation = script.indexOf('/system identity set');
+        expect(guard).toBeGreaterThan(-1);
+        expect(guard).toBeLessThan(firstMutation);
+    });
+
+    test('preflights conflicting router resources before the first mutation', () => {
+        const preflight = script.indexOf('Preflight conflicts before the first configuration change');
+        const firstMutation = script.indexOf('/system identity set');
+        expect(preflight).toBeGreaterThan(-1);
+        expect(firstMutation).toBeGreaterThan(preflight);
+        expect(script).toContain('wireless interface is attached to an operator bridge');
+        expect(script).toContain('bridge-hotbando has an address not owned by HotBando');
+        expect(script).toContain('hotbando-pool exists without verified HotBando ownership');
+    });
+
+    test('does not detach customer bridge ports or broadly remove router resources', () => {
+        expect(script).not.toContain('/interface bridge port remove [find interface=$w]');
+        expect(script).not.toContain('/ip address remove [find interface=$hotspotIface]');
+        expect(script).not.toContain('/ip dhcp-server remove [find interface=$hotspotIface');
+        expect(script).toContain('comment="HotBando wireless port"');
+        expect(script).toContain('comment="HotBando hotspot gateway"');
+        expect(script).toContain('hotbando-profile is shared with another hotspot server');
+        expect(script).toContain('hotbando-pool is shared with another DHCP server');
+    });
+
+    test('reconciles only the HotBando WireGuard peer and does not replace the interface', () => {
+        expect(script).not.toContain('/interface wireguard remove [find name="wg-hotbando"]');
+        expect(script).not.toContain('/interface wireguard peers remove [find interface="wg-hotbando"]');
+        expect(script).toContain('find where interface="wg-hotbando" and public-key="SERVERPUBKEY"');
+        expect(script).toContain('comment="HotBando WG peer"');
+    });
+
+    test('preserves existing API and DNS allow-lists instead of replacing them', () => {
+        expect(script).not.toContain('address=10.7.0.0/16');
+        expect(script).toContain('address=($hbApiAddresses . ",10.7.0.0/16")');
+        expect(script).toContain('servers=($hbDnsServers . ",8.8.8.8")');
+        expect(script).not.toContain('/ip service set winbox');
+    });
+
+    test('scopes radius operations to the HotBando-owned entry', () => {
+        expect(script).toContain('find where comment="HotBando FreeRADIUS"');
+        expect(script).not.toContain('/radius remove [find comment~"HotBando"]');
+        expect(script).not.toContain('/radius set [find service=hotspot]');
+    });
+
+    test('only reports the config script complete after required commands and requests handshake verification', () => {
+        expect(script).toContain('&setup_complete=1');
+        expect(script).toContain('server will mark online after a fresh WireGuard handshake');
+        expect(script).not.toContain('HotBando router provisioned successfully!');
+    });
+
+    test('escapes RouterOS variable interpolation and rejects control characters', () => {
+        const safeScript = routerProvision.generateProvisionScript({
+            router: { router_name: 'Site $variable', ssid: 'WiFi "quoted"' },
+            routerID: 'RT-2', assignedIp: '10.7.0.6',
+            wireguard: { routerPrivateKey: 'PRIV2', routerPublicKey: 'PUB2', serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK2' }
+        });
+        expect(safeScript).toContain('name="Site \\$variable"');
+        expect(safeScript).toContain('ssid="WiFi \\\"quoted\\\""');
+        expect(() => routerProvision.generateProvisionScript({
+            router: { router_name: 'bad\nname', ssid: 'wifi' }, routerID: 'RT-3', assignedIp: '10.7.0.7',
+            wireguard: { routerPrivateKey: 'PRIV3', routerPublicKey: 'PUB3', serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK3' }
+        })).toThrow(/control characters/);
     });
 });

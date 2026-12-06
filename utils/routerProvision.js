@@ -53,7 +53,14 @@ const HOTSPOT_NET = process.env.HOTSPOT_SUBNET || '10.5.50.0/24';
 const HOTSPOT_DNS = process.env.HOTSPOT_DNS || '8.8.8.8';
 
 function sanitize(value) {
-    return String(value || '').replace(/([\\"])/g, '\\$1');
+    const raw = String(value ?? '');
+    if (/[\u0000-\u001f\u007f]/.test(raw)) {
+        throw new Error('RouterOS string values must not contain control characters');
+    }
+    return raw
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\$/g, '\\$');
 }
 
 /**
@@ -254,6 +261,7 @@ async function connectRouter(routerID, payload = {}) {
  * Everything after that is automatic (register → Connect → provision).
  */
 function generateBootstrapScript() {
+    if (!ROUTER_REGISTRATION_SECRET) throw new Error('ROUTER_REGISTRATION_SECRET must be set before generating a router bootstrap script');
     return `# ============================================================================
 # HotBando Zero-Touch Bootstrap — paste ONCE into WebFig Terminal
 # (http://192.168.88.1 on a fresh router with internet on its WAN)
@@ -262,20 +270,26 @@ function generateBootstrapScript() {
 # ============================================================================
 
 # ============================================================================
-# CLEAN START (delete old files/config before fresh install)
+# CHECK COMPATIBILITY AND CLEAN ONLY TEMPORARY HOTBANDO FILES
 # ============================================================================
-:put "=== Cleaning old HotBando files / configs ==="
+:local hbRouterOsVersion [/system resource get version]
+:if ([:pick $hbRouterOsVersion 0 1] != "7") do={ :error "HotBando provisioning requires RouterOS 7 or newer; no configuration was changed" }
+:put "=== Checking RouterOS and cleaning temporary HotBando files ==="
 :do { /file remove [find name="hotbando-provision.rsc"] } on-error={}
 :do { /file remove [find name="hb-provision.rsc"] } on-error={}
-:do { /file remove [find name="provision.rsc"] } on-error={}
-:do { /interface wireguard remove [find name="wg-hotbando"] } on-error={}
-:do { /system scheduler remove [find name="hotbando-poll"] } on-error={}
-:do { /system scheduler remove [find name="hotbando-heartbeat"] } on-error={}
-:put "=== Old config removed — starting fresh ==="
+:local hbOldPoll [/system scheduler find where name="hotbando-poll"]
+:if ([:len $hbOldPoll] > 1) do={ :error "Multiple hotbando-poll schedulers exist; no configuration was changed" }
+:if ([:len $hbOldPoll] = 1 and [/system scheduler get $hbOldPoll comment] != "HotBando poll for approval") do={ :error "hotbando-poll exists without verified HotBando ownership" }
+:local hbOldHeartbeat [/system scheduler find where name="hotbando-heartbeat"]
+:if ([:len $hbOldHeartbeat] > 1) do={ :error "Multiple hotbando-heartbeat schedulers exist; no configuration was changed" }
+:if ([:len $hbOldHeartbeat] = 1 and [/system scheduler get $hbOldHeartbeat comment] != "HotBando heartbeat") do={ :error "hotbando-heartbeat exists without verified HotBando ownership" }
+:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll for approval"] } on-error={}
+:do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat"] } on-error={}
+:put "=== Temporary files cleaned; existing router configuration preserved ==="
 
 # --- Step 1: Gather router info (with fallbacks for CHR/emulators) ---
 :global hotbandoBaseUrl "${PUBLIC_BASE_URL}"
-:global hotbandoSecret "${ROUTER_REGISTRATION_SECRET}"
+:global hotbandoSecret "${sanitize(ROUTER_REGISTRATION_SECRET)}"
 
 # Serial number: try routerboard first, fall back to identity + clock
 :global hbSerial ""
@@ -329,7 +343,13 @@ function generateBootstrapScript() {
 # --- Step 2: Download provisioning script (HTTPS only, certificate verified) ---
 # auto_connect is intentionally NOT sent: registration always stays PENDING and
 # only an authenticated owner action can approve/connect the router.
-:global hbRegUrl ("${PUBLIC_BASE_URL}/api/zero-touch/register?secret=" . $hotbandoSecret . "&serial=" . $hbSerialClean)
+:global hbSecretEncoded [:convert $hotbandoSecret to=url]
+:global hbSerialEncoded [:convert $hbSerialClean to=url]
+:global hbIdentityEncoded [:convert $hbIdentity to=url]
+:global hbModelEncoded [:convert $hbModel to=url]
+:global hbFirmwareEncoded [:convert $hbFirmware to=url]
+:global hbRegUrl "${PUBLIC_BASE_URL}/api/zero-touch/register"
+:global hbRegData ("secret=" . $hbSecretEncoded . "&serial=" . $hbSerialEncoded . "&identity=" . $hbIdentityEncoded . "&model=" . $hbModelEncoded . "&firmware=" . $hbFirmwareEncoded)
 
 # Use :global for variables modified across blocks (avoids scoping issues)
 :global dlOk false
@@ -342,7 +362,7 @@ function generateBootstrapScript() {
     :do { /file remove [find name="universal-bootstrap.rsc"] } on-error={}
     :put ("Attempt " . $i . " of 3 (HTTPS, certificate verified)...")
     :do {
-        /tool fetch url=$hbRegUrl dst-path="universal-bootstrap.rsc" mode=https check-certificate=yes
+        /tool fetch url=$hbRegUrl http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=$hbRegData dst-path="universal-bootstrap.rsc" mode=https check-certificate=yes
     } on-error={
         :put "  fetch failed, retrying..."
     }
@@ -380,10 +400,10 @@ function generateBootstrapScript() {
 }
 
 # --- Step 4: Apply configuration ---
-:put "Applying HotBando configuration..."
+    :put "Applying HotBando registration and polling script..."
 :do {
     /import file-name="universal-bootstrap.rsc"
-    :put "Configuration applied successfully!"
+    :put "Registration and polling script imported; full setup awaits owner approval."
 } on-error={
     :put "ERROR: failed to import provisioning script!"
     :put "Check /file print and /log print for details."
@@ -407,8 +427,8 @@ function generateBootstrapScript() {
 :do { /file remove "universal-bootstrap.rsc" } on-error={}
 
 :put "============================================="
-:put "HotBando setup complete! Router is provisioned and ONLINE."
-:put "WireGuard tunnel is active and Hotspot is ready to serve clients."
+:put "Router registration script installed. Router remains PENDING until the owner connects it."
+:put "Online status requires full configuration, a fresh WireGuard handshake, and server heartbeat."
 :put "============================================="
 `;
 }
@@ -423,15 +443,23 @@ function generateWaitScript({ routerID, routerName, assignedIp }) {
 # ============================================================================
 
 :global hbRouterId "${sanitize(routerID)}"
-:global hbPollUrl ("${PUBLIC_BASE_URL}/api/zero-touch/provision/" . $hbRouterId . "?secret=${ROUTER_REGISTRATION_SECRET}")
+:global hbEncodedSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
+:global hbPollUrl ("${PUBLIC_BASE_URL}/api/zero-touch/provision/" . $hbRouterId)
+:global hbPollData ("secret=" . $hbEncodedSecret)
 
 :put ("HotBando registered: " . $hbRouterId . " — waiting for CONNECT approval")
 
-/system scheduler remove [find name="hotbando-poll"]
+:local hbWaitPoll [/system scheduler find where name="hotbando-poll"]
+:if ([:len $hbWaitPoll] > 1) do={ :error "Multiple hotbando-poll schedulers exist" }
+:if ([:len $hbWaitPoll] = 1 and [/system scheduler get $hbWaitPoll comment] != "HotBando poll for approval") do={ :error "hotbando-poll exists without verified HotBando ownership" }
+:local hbWaitHeartbeat [/system scheduler find where name="hotbando-heartbeat"]
+:if ([:len $hbWaitHeartbeat] > 1) do={ :error "Multiple hotbando-heartbeat schedulers exist" }
+:if ([:len $hbWaitHeartbeat] = 1 and [/system scheduler get $hbWaitHeartbeat comment] != "HotBando heartbeat") do={ :error "hotbando-heartbeat exists without verified HotBando ownership" }
+:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll for approval"] } on-error={}
 /system scheduler add name="hotbando-poll" interval=2m start-time=startup on-event={
   :local tmp "hb-latest.rsc"
   :do { /file remove $tmp } on-error={}
-  :do { /tool fetch url=$hbPollUrl dst-path=$tmp mode=https check-certificate=yes } on-error={
+  :do { /tool fetch url=$hbPollUrl http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=$hbPollData dst-path=$tmp mode=https check-certificate=yes } on-error={
     :do { /file remove [find name=$tmp] } on-error={}
     :log warning "HotBando poll fetch failed"
   }
@@ -450,9 +478,11 @@ function generateWaitScript({ routerID, routerName, assignedIp }) {
 } comment="HotBando poll for approval"
 
 # Also keep a heartbeat-style ping so the panel can see the router attempted
-/system scheduler remove [find name="hotbando-heartbeat"]
+:do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat"] } on-error={}
 /system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
-  :do { /tool fetch url=("${PUBLIC_BASE_URL}/api/zero-touch/heartbeat?router_id=${routerID}&secret=${ROUTER_REGISTRATION_SECRET}") mode=https keep-result=no check-certificate=yes } on-error={}
+  :local hbHeartbeatSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
+  :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
+  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("secret=" . $hbHeartbeatSecret . "&router_id=" . $hbHeartbeatRouter) mode=https keep-result=no check-certificate=yes } on-error={}
 } comment="HotBando heartbeat"
 
 :put "Polling for approval every 2 minutes..."
@@ -497,8 +527,8 @@ async function provisionRouter(payload = {}) {
     await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
 
     await db.execute(
-        `UPDATE mikrotiks SET host = ?, status = 'online', last_seen = NOW(), setup_status = 'configured', setup_step = 3,
-            wireguard_configured = 1, ssid = COALESCE(?, ssid)
+        `UPDATE mikrotiks SET host = ?, status = 'offline', setup_status = 'configuring', setup_step = 3,
+            setup_completed_at = NULL, wireguard_configured = 1, ssid = COALESCE(?, ssid)
          WHERE router_id = ?`,
         [assignedIp, ssid || null, routerID]
     );
@@ -577,6 +607,10 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard }) {
 # Do NOT edit manually. Generated at: ${new Date().toISOString()}
 # ============================================================================
 
+# The full HotBando tunnel depends on RouterOS WireGuard, available in v7+.
+:local hbRouterOsVersion [/system resource get version]
+:if ([:pick $hbRouterOsVersion 0 1] != "7") do={ :error "HotBando provisioning requires RouterOS 7 or newer; no configuration was changed" }
+
 # HotBando does not guess or overwrite operator WAN addressing. Stop before
 # changing the router unless an IPv4 default route exists and is active.
 # Configure WAN addressing/routing first; HotBando never guesses WAN values.
@@ -585,6 +619,95 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard }) {
 :local hbActiveDefaultRoutes [/ip route find where dst-address="0.0.0.0/0" and disabled=no and active=yes]
 :if ([:len $hbActiveDefaultRoutes] = 0) do={ :error "HotBando setup requires an active WAN/default route" }
 
+# Preflight conflicts before the first configuration change. Existing
+# operator-owned bridge members, addresses, or same-name RouterOS resources
+# are left intact and require an explicit owner decision.
+:local hbExistingBridge [/interface bridge find where name="bridge-hotbando"]
+:if ([:len $hbExistingBridge] > 1) do={ :error "Multiple bridge-hotbando resources exist" }
+:if ([:len $hbExistingBridge] > 0) do={
+  :if ([/interface bridge get $hbExistingBridge comment] != "HotBando hotspot bridge") do={ :error "bridge-hotbando exists without verified HotBando ownership" }
+}
+:local hbOperatorRadioBridgeConflict false
+:do { :foreach w in=[/interface wireless find] do={
+  :foreach p in=[/interface bridge port find where interface=$w] do={
+    :if ([/interface bridge port get $p bridge] != "bridge-hotbando") do={ :set hbOperatorRadioBridgeConflict true }
+  }
+} } on-error={}
+:do { :foreach w in=[/interface wifi find] do={
+  :foreach p in=[/interface bridge port find where interface=$w] do={
+    :if ([/interface bridge port get $p bridge] != "bridge-hotbando") do={ :set hbOperatorRadioBridgeConflict true }
+  }
+} } on-error={}
+:if ($hbOperatorRadioBridgeConflict = true) do={ :error "A wireless interface is attached to an operator bridge; HotBando left it unchanged" }
+:local hbForeignHotspotAddresses [/ip address find where interface="bridge-hotbando" and comment!="HotBando hotspot gateway"]
+:if ([:len $hbForeignHotspotAddresses] > 0) do={ :error "bridge-hotbando has an address not owned by HotBando; refusing to remove it" }
+:local hbExistingWireGuard [/interface wireguard find where name="wg-hotbando"]
+:if ([:len $hbExistingWireGuard] > 1) do={ :error "Multiple wg-hotbando interfaces exist" }
+:if ([:len $hbExistingWireGuard] > 0) do={
+  :if ([/interface wireguard get $hbExistingWireGuard comment] != "HotBando WG interface" and [/interface wireguard get $hbExistingWireGuard public-key] != "${wireguard.routerPublicKey}") do={ :error "wg-hotbando exists without verified HotBando ownership" }
+}
+:local hbExistingPool [/ip pool find where name="hotbando-pool"]
+:if ([:len $hbExistingPool] > 1) do={ :error "Multiple hotbando-pool resources exist" }
+:local hbForeignPool [/ip pool find where name="hotbando-pool" and comment!="HotBando client pool"]
+:if ([:len $hbForeignPool] > 0) do={ :error "hotbando-pool exists without verified HotBando ownership" }
+:local hbExistingDhcp [/ip dhcp-server find where name="hotbando-dhcp"]
+:if ([:len $hbExistingDhcp] > 1) do={ :error "Multiple hotbando-dhcp resources exist" }
+:local hbForeignDhcp [/ip dhcp-server find where name="hotbando-dhcp" and comment!="HotBando DHCP"]
+:if ([:len $hbForeignDhcp] > 0) do={ :error "hotbando-dhcp exists without verified HotBando ownership" }
+:local hbExistingProfile [/ip hotspot profile find where name="hotbando-profile"]
+:if ([:len $hbExistingProfile] > 1) do={ :error "Multiple hotbando-profile resources exist" }
+:local hbForeignProfile [/ip hotspot profile find where name="hotbando-profile" and comment!="HotBando hotspot profile"]
+:if ([:len $hbForeignProfile] > 0) do={ :error "hotbando-profile exists without verified HotBando ownership" }
+:local hbExistingHotspot [/ip hotspot find where name="hotbando-server"]
+:if ([:len $hbExistingHotspot] > 1) do={ :error "Multiple hotbando-server resources exist" }
+:local hbForeignHotspot [/ip hotspot find where name="hotbando-server" and comment!="HotBando hotspot server"]
+:if ([:len $hbForeignHotspot] > 0) do={ :error "hotbando-server exists without verified HotBando ownership" }
+:if ([:len $hbExistingProfile] = 1) do={ :foreach hbServer in=[/ip hotspot find where profile="hotbando-profile"] do={
+  :if ($hbServer != $hbExistingHotspot) do={ :error "hotbando-profile is shared with another hotspot server; left unchanged" }
+} }
+:if ([:len $hbExistingPool] = 1) do={ :foreach hbServer in=[/ip dhcp-server find where address-pool="hotbando-pool"] do={
+  :if ($hbServer != $hbExistingDhcp) do={ :error "hotbando-pool is shared with another DHCP server; left unchanged" }
+} }
+:local hbExistingDhcpNetwork [/ip dhcp-server network find where address=${hotspotCidr}]
+:if ([:len $hbExistingDhcpNetwork] > 1) do={ :error "Multiple DHCP networks match the HotBando subnet" }
+:local hbForeignDhcpGateway [/ip dhcp-server network find where address=${hotspotCidr} and gateway!="${HOTSPOT_IP}"]
+:local hbForeignDhcpDns [/ip dhcp-server network find where address=${hotspotCidr} and dns-server!="${HOTSPOT_IP}"]
+:if ([:len $hbForeignDhcpGateway] > 0 or [:len $hbForeignDhcpDns] > 0) do={ :error "The existing DHCP network for this subnet conflicts with HotBando; it was left unchanged" }
+:local hbForeignFreeProfile [/ip hotspot user profile find where name="hotbando-free" and comment!="HotBando free"]
+:local hbForeignPaidProfile [/ip hotspot user profile find where name="hotbando-paid" and comment!="HotBando paid"]
+:local hbForeignVipProfile [/ip hotspot user profile find where name="hotbando-vip" and comment!="HotBando VIP"]
+:if ([:len $hbForeignFreeProfile] > 0 or [:len $hbForeignPaidProfile] > 0 or [:len $hbForeignVipProfile] > 0) do={ :error "A HotBando hotspot profile name is already used by an unowned profile; left unchanged" }
+:local hbExistingFreeProfile [/ip hotspot user profile find where name="hotbando-free"]
+:local hbExistingPaidProfile [/ip hotspot user profile find where name="hotbando-paid"]
+:local hbExistingVipProfile [/ip hotspot user profile find where name="hotbando-vip"]
+:if ([:len $hbExistingFreeProfile] > 1 or [:len $hbExistingPaidProfile] > 1 or [:len $hbExistingVipProfile] > 1) do={ :error "Duplicate HotBando hotspot user profiles exist" }
+:local hbExistingHotspotAddress [/ip address find where comment="HotBando hotspot gateway"]
+:if ([:len $hbExistingHotspotAddress] > 1) do={ :error "Multiple HotBando hotspot gateway addresses exist" }
+:local hbExistingWgAddress [/ip address find where comment="HotBando WG address"]
+:if ([:len $hbExistingWgAddress] > 1) do={ :error "Multiple HotBando WireGuard addresses exist" }
+:local hbExistingServerPeer [/interface wireguard peers find where interface="wg-hotbando" and public-key="${wireguard.serverPublicKey}"]
+:if ([:len $hbExistingServerPeer] > 1) do={ :error "Multiple HotBando server peers exist" }
+:local hbExistingRadius [/radius find where comment="HotBando FreeRADIUS"]
+:if ([:len $hbExistingRadius] > 1) do={ :error "Multiple HotBando RADIUS entries exist" }
+:local hbForeignWatchdog [/system scheduler find where name="hotbando-watchdog" and comment!="HotBando watchdog"]
+:if ([:len $hbForeignWatchdog] > 0) do={ :error "hotbando-watchdog exists without verified HotBando ownership" }
+:local hbForeignHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment!="HotBando heartbeat"]
+:if ([:len $hbForeignHeartbeat] > 0) do={ :error "hotbando-heartbeat exists without verified HotBando ownership" }
+:local hbForeignPoll [/system scheduler find where name="hotbando-poll" and comment!="HotBando poll for approval"]
+:if ([:len $hbForeignPoll] > 0) do={ :error "hotbando-poll exists without verified HotBando ownership" }
+:local hbExistingPoll [/system scheduler find where name="hotbando-poll"]
+:if ([:len $hbExistingPoll] > 1) do={ :error "Multiple hotbando-poll schedulers exist" }
+:if ([/radius incoming get port] != 1700) do={ :error "RADIUS incoming is configured on a non-HotBando port; reconcile it with the owner before setup" }
+${MIKROTIK_API_PASSWORD ? `:local hbApiGroupCheck [/user group find where name="hotbando-api"]
+:if ([:len $hbApiGroupCheck] > 1) do={ :error "Multiple hotbando-api groups exist" }
+:if ([:len $hbApiGroupCheck] = 1 and [/user group get $hbApiGroupCheck policy] != "read,api,rest-api") do={ :error "hotbando-api group has unexpected permissions; left unchanged" }
+:local hbApiUserCheck [/user find where name="hotbando-api"]
+:if ([:len $hbApiUserCheck] > 1) do={ :error "Multiple hotbando-api users exist" }
+:if ([:len $hbApiUserCheck] = 1 and [/user get $hbApiUserCheck comment] != "HotBando API (least privilege)") do={ :error "hotbando-api user exists without verified HotBando ownership" }` : ``}
+${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUserCheck [/ip hotspot user find where name="admin"]
+:if ([:len $hbAdminUserCheck] > 1) do={ :error "Multiple hotspot admin users exist" }
+:if ([:len $hbAdminUserCheck] = 1 and [/ip hotspot user get $hbAdminUserCheck comment] != "HotBando admin") do={ :error "Hotspot admin user exists without verified HotBando ownership" }` : ``}
+
 # ----------------------------------------------------------------------------
 # 0. SYSTEM IDENTITY
 # ----------------------------------------------------------------------------
@@ -592,10 +715,12 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard }) {
 
 # Create dedicated HotBando API user (least privilege).
 # Only emitted when MIKROTIK_API_PASSWORD is configured — never a weak default.
-${MIKROTIK_API_PASSWORD ? `:do { /user remove [find name="hotbando-api"] } on-error={}
-:do { /user group remove [find name="hotbando-api"] } on-error={}
-:do { /user group add name="hotbando-api" policy=read,api,rest-api skin=default } on-error={}
-:do { /user add name="hotbando-api" group="hotbando-api" password="${sanitize(MIKROTIK_API_PASSWORD)}" comment="HotBando API (least privilege)" } on-error={}` : `# HotBando API user not created: MIKROTIK_API_PASSWORD is not configured`}
+${MIKROTIK_API_PASSWORD ? `:local hbApiGroup [/user group find where name="hotbando-api"]
+:if ([:len $hbApiGroup] = 0) do={ /user group add name="hotbando-api" policy=read,api,rest-api skin=default }
+:local hbApiUser [/user find where name="hotbando-api"]
+:if ([:len $hbApiUser] = 0) do={
+  /user add name="hotbando-api" group="hotbando-api" password="${sanitize(MIKROTIK_API_PASSWORD)}" comment="HotBando API (least privilege)"
+} else={ /user set $hbApiUser group="hotbando-api" password="${sanitize(MIKROTIK_API_PASSWORD)}" comment="HotBando API (least privilege)" }` : `# HotBando API user not created: MIKROTIK_API_PASSWORD is not configured`}
 
 # ----------------------------------------------------------------------------
 # 1. INTERFACE DETECTION
@@ -608,16 +733,17 @@ ${MIKROTIK_API_PASSWORD ? `:do { /user remove [find name="hotbando-api"] } on-er
 
 # Create the hotspot bridge (never delete it here — removing it detaches radios
 # while DHCP/hotspot still reference it, which silently kills the portal).
-:do { /interface bridge add name=bridge-hotbando disabled=no comment="HotBando hotspot bridge" } on-error={}
+:if ([:len $hbExistingBridge] = 0) do={ /interface bridge add name=bridge-hotbando disabled=no comment="HotBando hotspot bridge" }
 
 :global wirelessCount 0
 
-# RouterOS 6 / legacy wireless package (wlan1, wlan2, ...)
+# Legacy wireless package (wlan1, wlan2, ...) on RouterOS 7 devices
+# that still use it. RouterOS 6 is rejected above because it lacks WireGuard.
+:global hbRadioConfigurationErrors 0
 :do {
   :foreach w in=[/interface wireless find] do={
-    :do { /interface bridge port remove [find interface=$w] } on-error={}
-    :do { /interface bridge port add bridge=bridge-hotbando interface=$w } on-error={}
-    :do { /interface wireless set $w ssid="${sanitize(ssid)}" mode=ap-bridge disabled=no } on-error={}
+    :if ([:len [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]] = 0) do={ :do { /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)} }
+    :do { /interface wireless set $w ssid="${sanitize(ssid)}" mode=ap-bridge disabled=no } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)}
     :set wirelessCount ($wirelessCount + 1)
   }
 } on-error={}
@@ -625,10 +751,9 @@ ${MIKROTIK_API_PASSWORD ? `:do { /user remove [find name="hotbando-api"] } on-er
 # RouterOS 7 / wifi package (wifi1, wifi2, ... — hAP ax, cAP ax, etc.)
 :do {
   :foreach w in=[/interface wifi find] do={
-    :do { /interface bridge port remove [find interface=$w] } on-error={}
-    :do { /interface bridge port add bridge=bridge-hotbando interface=$w } on-error={}
+    :if ([:len [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]] = 0) do={ :do { /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)} }
     :do { /interface wifi set $w disabled=no ssid="${sanitize(ssid)}" } on-error={
-      :do { /interface wifi set $w disabled=no configuration.ssid="${sanitize(ssid)}" } on-error={}
+      :do { /interface wifi set $w disabled=no configuration.ssid="${sanitize(ssid)}" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)}
     }
     :set wirelessCount ($wirelessCount + 1)
   }
@@ -637,6 +762,7 @@ ${MIKROTIK_API_PASSWORD ? `:do { /user remove [find name="hotbando-api"] } on-er
 :if ($wirelessCount = 0) do={
   :put "WARNING: no wireless radio found. Connect an AP to bridge-hotbando."
 }
+:if ($hbRadioConfigurationErrors > 0) do={ :error "One or more wireless radio settings failed; provisioning stopped before success" }
 
 :put ("WAN interface: " . $wanIface)
 :put ("Hotspot interface: " . $hotspotIface)
@@ -645,34 +771,56 @@ ${MIKROTIK_API_PASSWORD ? `:do { /user remove [find name="hotbando-api"] } on-er
 # ----------------------------------------------------------------------------
 # 2. WIREGUARD TUNNEL TO HOTBANDO SERVER
 # ----------------------------------------------------------------------------
-/interface wireguard remove [find name="wg-hotbando"]
-/interface wireguard add name="wg-hotbando" listen-port=13231 private-key="${wireguard.routerPrivateKey}"
+:local hbWgIface [/interface wireguard find name="wg-hotbando"]
+:if ([:len $hbWgIface] = 0) do={
+  /interface wireguard add name="wg-hotbando" listen-port=13231 private-key="${wireguard.routerPrivateKey}" comment="HotBando WG interface"
+} else={
+  /interface wireguard set $hbWgIface listen-port=13231 private-key="${wireguard.routerPrivateKey}" comment="HotBando WG interface"
+}
 
-/interface wireguard peers remove [find interface="wg-hotbando"]
-/interface wireguard peers add \\
-  interface="wg-hotbando" \\
-  public-key="${wireguard.serverPublicKey}" \\
-  endpoint-address=${SERVER_PUBLIC_HOST} \\
-  endpoint-port=${wireguardService.listenPort || 51820} \\
-  allowed-address=${wireguardService.serverIp}/32 \\
-  persistent-keepalive=25s
+:local hbServerPeer [/interface wireguard peers find where interface="wg-hotbando" and public-key="${wireguard.serverPublicKey}"]
+:if ([:len $hbServerPeer] > 1) do={ :error "Multiple HotBando server peers exist" }
+:if ([:len $hbServerPeer] = 0) do={
+  /interface wireguard peers add interface="wg-hotbando" public-key="${wireguard.serverPublicKey}" endpoint-address=${SERVER_PUBLIC_HOST} endpoint-port=${wireguardService.listenPort || 51820} allowed-address=${wireguardService.serverIp}/32 persistent-keepalive=25s comment="HotBando WG peer"
+} else={
+  /interface wireguard peers set $hbServerPeer interface="wg-hotbando" endpoint-address=${SERVER_PUBLIC_HOST} endpoint-port=${wireguardService.listenPort || 51820} allowed-address=${wireguardService.serverIp}/32 persistent-keepalive=25s comment="HotBando WG peer"
+}
 
-/ip address add address=${assignedIp}/32 interface="wg-hotbando"
+:local hbWgAddress [/ip address find where comment="HotBando WG address"]
+:if ([:len $hbWgAddress] = 0) do={
+  /ip address add address=${assignedIp}/32 interface="wg-hotbando" comment="HotBando WG address"
+} else={
+  :if ([:len $hbWgAddress] > 1) do={ :error "Multiple HotBando WireGuard addresses exist" }
+  /ip address set $hbWgAddress address=${assignedIp}/32 interface="wg-hotbando"
+}
 # Drop the route we own before re-adding: RouterOS allows parallel routes to
 # the same dst, so re-provisioning would otherwise accumulate dead entries.
 :do { /ip route remove [find dst-address=${wireguardService.serverIp}/32 gateway="wg-hotbando"] } on-error={}
 /ip route add dst-address=${wireguardService.serverIp}/32 gateway="wg-hotbando" comment="HotBando WG route"
 
 # Firewall: allow WG tunnel traffic, router input & restrict API to tunnel
-/ip firewall filter remove [find comment="HotBando WG"]
-/ip firewall filter remove [find comment="HotBando WG input"]
-/ip firewall filter add chain=input protocol=udp dst-port=13231 action=accept place-before=0 comment="HotBando WG"
-/ip firewall filter add chain=input in-interface="wg-hotbando" action=accept place-before=0 comment="HotBando WG input"
-/ip firewall filter add chain=forward in-interface="wg-hotbando" action=accept comment="HotBando WG"
-/ip firewall filter add chain=forward out-interface="wg-hotbando" action=accept comment="HotBando WG"
+/ip firewall filter remove [find comment="HotBando WG input udp"]
+/ip firewall filter remove [find comment="HotBando WG input tunnel"]
+/ip firewall filter remove [find comment="HotBando WG forward in"]
+/ip firewall filter remove [find comment="HotBando WG forward out"]
+/ip firewall filter add chain=input protocol=udp dst-port=13231 action=accept place-before=0 comment="HotBando WG input udp"
+/ip firewall filter add chain=input in-interface="wg-hotbando" action=accept place-before=0 comment="HotBando WG input tunnel"
+/ip firewall filter add chain=forward in-interface="wg-hotbando" action=accept comment="HotBando WG forward in"
+/ip firewall filter add chain=forward out-interface="wg-hotbando" action=accept comment="HotBando WG forward out"
 :do { /interface list member add list=LAN interface="wg-hotbando" comment="HotBando WG LAN" } on-error={}
-/ip service set api disabled=no address=${wireguardService.networkCidr}
-/ip service set winbox disabled=no address=${wireguardService.networkCidr}
+:local hbApiService [/ip service find where name="api"]
+:local hbApiAddresses [/ip service get $hbApiService address]
+:if ([:len $hbApiAddresses] = 0 or $hbApiAddresses = "0.0.0.0/0") do={
+  /ip service set $hbApiService disabled=no
+} else={
+  :local hbApiNetworkAllowed false
+  :foreach hbApiAddress in=[:toarray $hbApiAddresses] do={
+    :if ($hbApiAddress = "${wireguardService.networkCidr}") do={ :set hbApiNetworkAllowed true }
+  }
+  :if ($hbApiNetworkAllowed = false) do={
+    /ip service set $hbApiService disabled=no address=($hbApiAddresses . ",${wireguardService.networkCidr}")
+  } else={ /ip service set $hbApiService disabled=no }
+}
 
 # ----------------------------------------------------------------------------
 # 3. HOTSPOT + DHCP + DNS + NAT + RADIUS  (same as full bootstrap)
@@ -680,19 +828,46 @@ ${MIKROTIK_API_PASSWORD ? `:do { /user remove [find name="hotbando-api"] } on-er
 # Hotspot bridge already created in section 1 with wlan1 attached
 # Just ensure it has the right IP and DHCP
 
-/ip dhcp-server remove [find interface=$hotspotIface comment~"HotBando"]
-/ip address remove [find interface=$hotspotIface]
-/ip address add address=${HOTSPOT_IP}/${hotspotPrefixLen} interface=$hotspotIface network=${hotspotNetBase} comment="HotBando hotspot gateway"
+:local hbHotspotAddress [/ip address find where comment="HotBando hotspot gateway"]
+:if ([:len $hbHotspotAddress] = 0) do={
+  /ip address add address=${HOTSPOT_IP}/${hotspotPrefixLen} interface=$hotspotIface network=${hotspotNetBase} comment="HotBando hotspot gateway"
+} else={
+  :if ([:len $hbHotspotAddress] > 1) do={ :error "Multiple HotBando hotspot gateway addresses exist" }
+  /ip address set $hbHotspotAddress address=${HOTSPOT_IP}/${hotspotPrefixLen} interface=$hotspotIface network=${hotspotNetBase}
+}
 
-/ip pool remove [find name="hotbando-pool"]
-/ip pool add name="hotbando-pool" ranges=${hotspotNetPrefix}.100-${hotspotNetPrefix}.200 comment="HotBando client pool"
-/ip dhcp-server remove [find name="hotbando-dhcp"]
-/ip dhcp-server add name="hotbando-dhcp" interface=$hotspotIface address-pool=hotbando-pool lease-time=1h disabled=no comment="HotBando DHCP"
-/ip dhcp-server network remove [find address=${hotspotCidr}]
-/ip dhcp-server network add address=${hotspotCidr} gateway=${HOTSPOT_IP} dns-server=${HOTSPOT_IP}
+:local hbPool [/ip pool find where name="hotbando-pool"]
+:if ([:len $hbPool] = 0) do={
+  /ip pool add name="hotbando-pool" ranges=${hotspotNetPrefix}.100-${hotspotNetPrefix}.200 comment="HotBando client pool"
+} else={ /ip pool set $hbPool ranges=${hotspotNetPrefix}.100-${hotspotNetPrefix}.200 comment="HotBando client pool" }
+:local hbDhcp [/ip dhcp-server find where name="hotbando-dhcp"]
+:if ([:len $hbDhcp] = 0) do={
+  /ip dhcp-server add name="hotbando-dhcp" interface=$hotspotIface address-pool=hotbando-pool lease-time=1h disabled=no comment="HotBando DHCP"
+} else={ /ip dhcp-server set $hbDhcp interface=$hotspotIface address-pool=hotbando-pool lease-time=1h disabled=no comment="HotBando DHCP" }
+:local hbDhcpNetwork [/ip dhcp-server network find where address=${hotspotCidr}]
+:if ([:len $hbDhcpNetwork] = 0) do={
+  /ip dhcp-server network add address=${hotspotCidr} gateway=${HOTSPOT_IP} dns-server=${HOTSPOT_IP} comment="HotBando DHCP network"
+} else={
+  :if ([:len $hbDhcpNetwork] > 1) do={ :error "Multiple DHCP networks match the HotBando subnet" }
+  :if ([/ip dhcp-server network get $hbDhcpNetwork gateway] != "${HOTSPOT_IP}") do={ :error "Existing DHCP network gateway conflicts with HotBando; left unchanged" }
+  :if ([/ip dhcp-server network get $hbDhcpNetwork dns-server] != "${HOTSPOT_IP}") do={ :error "Existing DHCP network DNS conflicts with HotBando; left unchanged" }
+}
 # ^ hand out the router itself as DNS so the captive-portal names below resolve
 
-/ip dns set allow-remote-requests=yes servers=${HOTSPOT_DNS}
+:local hbDnsServers [/ip dns get servers]
+:if ([:len $hbDnsServers] = 0) do={
+  /ip dns set allow-remote-requests=yes servers=${HOTSPOT_DNS}
+} else={
+  :local hbHotspotDnsAlreadyPresent false
+  :foreach hbDnsServer in=[:toarray $hbDnsServers] do={
+    :if ($hbDnsServer = "${HOTSPOT_DNS}") do={ :set hbHotspotDnsAlreadyPresent true }
+  }
+  :if ($hbHotspotDnsAlreadyPresent) do={
+    /ip dns set allow-remote-requests=yes
+  } else={
+    /ip dns set allow-remote-requests=yes servers=($hbDnsServers . ",${HOTSPOT_DNS}")
+  }
+}
 /ip dns static remove [find comment="HotBando captive"]
 /ip dns static add name="connectivitycheck.gstatic.com" address=${HOTSPOT_IP} ttl=1m comment="HotBando captive"
 /ip dns static add name="connectivitycheck.android.com" address=${HOTSPOT_IP} ttl=1m comment="HotBando captive"
@@ -718,25 +893,34 @@ ${MIKROTIK_API_PASSWORD ? `:do { /user remove [find name="hotbando-api"] } on-er
 /ip firewall filter add chain=input protocol=udp dst-port=53 in-interface=$hotspotIface action=accept place-before=0 comment="HotBando DNS"
 /ip firewall filter add chain=input protocol=tcp dst-port=53 in-interface=$hotspotIface action=accept place-before=0 comment="HotBando DNS"
 
-# Only OUR hotspot server is removed — never a pre-existing site hotspot.
-/ip hotspot remove [find name="hotbando-server"]
-/ip hotspot profile remove [find name="hotbando-profile"]
-/ip hotspot profile add name="hotbando-profile" \\
-  login-by=http-pap,http-chap,mac \\
-  html-directory=hotspot \\
-  use-radius=yes radius-accounting=yes radius-interim-update=30s \\
-  radius-mac-format=XX:XX:XX:XX:XX:XX \\
-  hotspot-address=${HOTSPOT_IP} dns-name="hotspot.hotbando.local" \\
-  comment="HotBando hotspot profile"
+# Update the identified HotBando profile/server in place to avoid disconnecting
+# clients during a retry. Same-name unowned resources were rejected in preflight.
+:local hbProfile [/ip hotspot profile find where name="hotbando-profile"]
+:if ([:len $hbProfile] = 0) do={
+  /ip hotspot profile add name="hotbando-profile" login-by=http-pap,http-chap,mac html-directory=hotspot use-radius=yes radius-accounting=yes radius-interim-update=30s radius-mac-format=XX:XX:XX:XX:XX:XX hotspot-address=${HOTSPOT_IP} dns-name="hotspot.hotbando.local" comment="HotBando hotspot profile"
+} else={
+  /ip hotspot profile set $hbProfile login-by=http-pap,http-chap,mac html-directory=hotspot use-radius=yes radius-accounting=yes radius-interim-update=30s radius-mac-format=XX:XX:XX:XX:XX:XX hotspot-address=${HOTSPOT_IP} dns-name="hotspot.hotbando.local" comment="HotBando hotspot profile"
+}
 # mac-auth-mode is unavailable on very old RouterOS builds; set it separately
 # so the profile is still created (and the portal still works) if unsupported.
 :do { /ip hotspot profile set [find name="hotbando-profile"] mac-auth-mode=mac-as-username-and-password } on-error={}
-/ip hotspot add name="hotbando-server" interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no comment="HotBando hotspot server"
+:local hbHotspotServer [/ip hotspot find where name="hotbando-server"]
+:if ([:len $hbHotspotServer] = 0) do={
+  /ip hotspot add name="hotbando-server" interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no comment="HotBando hotspot server"
+} else={ /ip hotspot set $hbHotspotServer interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no comment="HotBando hotspot server" }
 
-/ip hotspot walled-garden remove [find comment~"HotBando"]
+/ip hotspot walled-garden remove [find comment="HotBando server"]
+/ip hotspot walled-garden remove [find comment="HotBando server (www)"]
+/ip hotspot walled-garden remove [find comment="HotBando portal"]
+/ip hotspot walled-garden remove [find comment="HotBando portal (www)"]
+/ip hotspot walled-garden remove [find comment="HotBando portal CSS"]
+/ip hotspot walled-garden remove [find comment="HotBando portal fonts"]
+/ip hotspot walled-garden remove [find comment="HotBando portal icons"]
+/ip hotspot walled-garden remove [find comment="HotBando portal libs"]
 # IP-level rules live in the "ip" submenu, where the action is accept (not
 # allow). Clear our old entries first so re-provisioning is idempotent.
-/ip hotspot walled-garden ip remove [find comment~"HotBando"]
+/ip hotspot walled-garden ip remove [find comment="HotBando server IP"]
+/ip hotspot walled-garden ip remove [find comment="HotBando DNS"]
 ${serverWalledGardenRules()}
 /ip hotspot walled-garden ip add action=accept protocol=udp dst-port=53 comment="HotBando DNS"
 /ip hotspot walled-garden ip add action=accept protocol=tcp dst-port=53 comment="HotBando DNS"
@@ -754,33 +938,33 @@ ${serverWalledGardenRules()}
 /ip hotspot walled-garden add action=allow dst-host="unpkg.com" comment="HotBando portal libs"
 /ip hotspot walled-garden add action=allow dst-host="cdn.jsdelivr.net" comment="HotBando portal libs"
 
-/radius remove [find comment~"HotBando"]
-# Never touch a non-HotBando /radius entry (service=hotspot alone would wipe a
-# site's own RADIUS configuration).
-/radius remove [find service=hotspot comment~"HotBando"]
-/radius add address=${wireguardService.serverIp} secret=${RADIUS_SECRET} service=hotspot \\
-  authentication-port=1812 accounting-port=1813 timeout=3000ms src-address=${assignedIp} \\
-  comment="HotBando FreeRADIUS"
-/radius incoming set accept=yes port=1700
+:local hbRadius [/radius find where comment="HotBando FreeRADIUS"]
+:if ([:len $hbRadius] > 1) do={ :error "Multiple HotBando RADIUS entries exist" }
+:if ([:len $hbRadius] = 0) do={
+  /radius add address=${wireguardService.serverIp} secret="${sanitize(RADIUS_SECRET)}" service=hotspot authentication-port=1812 accounting-port=1813 timeout=3000ms src-address=${assignedIp} comment="HotBando FreeRADIUS"
+} else={
+  /radius set $hbRadius address=${wireguardService.serverIp} secret="${sanitize(RADIUS_SECRET)}" service=hotspot authentication-port=1812 accounting-port=1813 timeout=3000ms src-address=${assignedIp}
+}
+/radius incoming set accept=yes
 
-/ip hotspot user profile remove [find comment~"HotBando"]
-/ip hotspot user profile add name="hotbando-free" rate-limit="3M/3M 512K/512K 2000/2000" idle-timeout=30m session-timeout=2h comment="HotBando free"
-/ip hotspot user profile add name="hotbando-paid" rate-limit="12M/12M 1M/1M 5000/5000" idle-timeout=1h session-timeout=24h comment="HotBando paid"
-/ip hotspot user profile add name="hotbando-vip" rate-limit="50M/50M 5M/5M 10000/10000" idle-timeout=2h session-timeout=168h comment="HotBando VIP"
+:local hbFreeProfile [/ip hotspot user profile find where name="hotbando-free"]
+:if ([:len $hbFreeProfile] = 0) do={ /ip hotspot user profile add name="hotbando-free" rate-limit="3M/3M 512K/512K 2000/2000" idle-timeout=30m session-timeout=2h comment="HotBando free" } else={ /ip hotspot user profile set $hbFreeProfile rate-limit="3M/3M 512K/512K 2000/2000" idle-timeout=30m session-timeout=2h comment="HotBando free" }
+:local hbPaidProfile [/ip hotspot user profile find where name="hotbando-paid"]
+:if ([:len $hbPaidProfile] = 0) do={ /ip hotspot user profile add name="hotbando-paid" rate-limit="12M/12M 1M/1M 5000/5000" idle-timeout=1h session-timeout=24h comment="HotBando paid" } else={ /ip hotspot user profile set $hbPaidProfile rate-limit="12M/12M 1M/1M 5000/5000" idle-timeout=1h session-timeout=24h comment="HotBando paid" }
+:local hbVipProfile [/ip hotspot user profile find where name="hotbando-vip"]
+:if ([:len $hbVipProfile] = 0) do={ /ip hotspot user profile add name="hotbando-vip" rate-limit="50M/50M 5M/5M 10000/10000" idle-timeout=2h session-timeout=168h comment="HotBando VIP" } else={ /ip hotspot user profile set $hbVipProfile rate-limit="50M/50M 5M/5M 10000/10000" idle-timeout=2h session-timeout=168h comment="HotBando VIP" }
 
-/ip hotspot user remove [find comment~"HotBando"]
 # Only emit the admin hotspot user when a strong password is configured.
-${HOTSPOT_ADMIN_PASSWORD ? `/ip hotspot user add name="admin" password="${sanitize(HOTSPOT_ADMIN_PASSWORD)}" profile=hotbando-vip server=hotbando-server comment="HotBando admin"` : `# HotBando admin hotspot user not created: HOTSPOT_ADMIN_PASSWORD is not configured`}
+${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name="admin"]
+:if ([:len $hbAdminUser] = 0) do={ /ip hotspot user add name="admin" password="${sanitize(HOTSPOT_ADMIN_PASSWORD)}" profile=hotbando-vip server=hotbando-server comment="HotBando admin" } else={ /ip hotspot user set $hbAdminUser password="${sanitize(HOTSPOT_ADMIN_PASSWORD)}" profile=hotbando-vip server=hotbando-server comment="HotBando admin" }` : `# HotBando admin hotspot user not created: HOTSPOT_ADMIN_PASSWORD is not configured`}
 
-/ip hotspot ip-binding remove [find comment~"HotBando"]
-
-/system scheduler remove [find name="hotbando-watchdog"]
+/system scheduler remove [find name="hotbando-watchdog" comment="HotBando watchdog"]
 /system scheduler add name="hotbando-watchdog" interval=2m on-event={
   :do { /ip hotspot set [find name="hotbando-server"] disabled=no } on-error={}
-  :do { /radius enable [find service=hotspot] } on-error={}
+  :do { /radius enable [find comment="HotBando FreeRADIUS"] } on-error={}
   :do { /interface wireguard set [find name="wg-hotbando"] disabled=no } on-error={}
-  :do { /ip service set api disabled=no address=${wireguardService.networkCidr} } on-error={}
-  :do { /radius set [find service=hotspot] address=${wireguardService.serverIp} src-address=${assignedIp} timeout=3000ms } on-error={}
+  :do { /ip service set [find name="api"] disabled=no } on-error={}
+  :do { /radius set [find comment="HotBando FreeRADIUS"] address=${wireguardService.serverIp} src-address=${assignedIp} timeout=3000ms } on-error={}
 } comment="HotBando watchdog"
 
 # ----------------------------------------------------------------------------
@@ -795,13 +979,8 @@ ${HOTSPOT_ADMIN_PASSWORD ? `/ip hotspot user add name="admin" password="${saniti
 #    /api/zero-touch/provision endpoint when router settings change.
 # ----------------------------------------------------------------------------
 # Stop the approval poller — config is now applied
-/system scheduler remove [find name="hotbando-poll"]
+:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll for approval"] } on-error={}
 :global hbPollUrl ""
-
-/system scheduler remove [find name="hotbando-heartbeat"]
-/system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
-  :do { /tool fetch url=("${PUBLIC_BASE_URL}/api/zero-touch/heartbeat?router_id=${routerID}&secret=${ROUTER_REGISTRATION_SECRET}") mode=https keep-result=no check-certificate=yes } on-error={}
-} comment="HotBando heartbeat"
 
 # ----------------------------------------------------------------------------
 # 6. CAPTIVE PORTAL REDIRECT PAGE
@@ -817,8 +996,20 @@ ${HOTSPOT_ADMIN_PASSWORD ? `/ip hotspot user add name="admin" password="${saniti
 :local loginHtml "<!-- HotBando -->\\n<html>\\n<head>\\n<meta charset='utf-8'>\\n<meta http-equiv='refresh' content='0;url=$portalUrl'>\\n<meta name='viewport' content='width=device-width,initial-scale=1'>\\n<title>HotBando WiFi</title>\\n</head>\\n<body style='margin:0;font-family:system-ui,Arial,sans-serif;background:#0b0b12;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh'>\\n<div style='text-align:center;padding:24px;max-width:340px'>\\n<div style='font-size:42px;margin-bottom:12px'>&#128246;</div>\\n<h2 style='margin:0 0 8px'>HotBando WiFi</h2>\\n<p style='color:#9ca3af;margin:0 0 18px'>Inafungua HotBando portal...</p>\\n<a href='$portalUrl' style='display:inline-block;background:#FF7A30;color:#fff;text-decoration:none;padding:12px 22px;border-radius:10px;font-weight:700'>Open HotBando</a>\\n</div>\\n<script>window.location.href='$portalUrl';</script>\\n</body>\\n</html>\\n"
 /file add name="hotspot/login.html" contents=$loginHtml
 
+# Install the completion heartbeat only after all required setup commands and
+# the captive portal file have been applied. The server still verifies WG.
+/system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat"]
+/system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
+  :local hbHeartbeatSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
+  :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
+  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("secret=" . $hbHeartbeatSecret . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={}
+} comment="HotBando heartbeat"
+:local hbHeartbeatSecret [:convert "${sanitize(ROUTER_REGISTRATION_SECRET)}" to=url]
+:local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
+:do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("secret=" . $hbHeartbeatSecret . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={ :put "Configuration commands completed; server will mark online after a fresh WireGuard handshake." }
+
 :put "============================================="
-:put "HotBando router provisioned successfully!"
+:put "HotBando configuration script reached its final step. Online status awaits server handshake verification."
 :put "Router: ${routerID}  WG IP: ${assignedIp}"
 :put "SSID: ${sanitize(ssid)}"
 :put "============================================="

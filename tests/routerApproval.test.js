@@ -189,7 +189,7 @@ describe('generated provisioning script (live configuration)', () => {
         expect(result.script).toContain('ROUTERPRIVATEKEY');
     });
 
-    test('the provision script is safe to re-run: destructive removes are scoped', async () => {
+    test('the provision script is safe to retry: managed resources are reconciled in place', async () => {
         const { script } = await routerProvision.connectRouter(ROUTER_ID);
 
         // Never wipe a pre-existing site hotspot / RADIUS configuration.
@@ -197,8 +197,10 @@ describe('generated provisioning script (live configuration)', () => {
         expect(script).not.toMatch(/\/radius remove \[find service=hotspot\]/);
         // A missing login.html must not abort the import.
         expect(script).toContain(':do { /file remove hotspot/login.html } on-error={}');
-        // Our own objects are still removed/recreated (idempotency).
-        expect(script).toContain('/ip hotspot remove [find name="hotbando-server"]');
-        expect(script).toContain('/interface wireguard remove [find name="wg-hotbando"]');
+        // HotBando resources are updated in place; unrelated/shared state is not wiped.
+        expect(script).toContain('/ip hotspot set $hbHotspotServer');
+        expect(script).toContain('/interface wireguard set $hbWgIface');
+        expect(script).not.toContain('/ip hotspot remove [find name="hotbando-server"]');
+        expect(script).not.toContain('/interface wireguard remove [find name="wg-hotbando"]');
     });
 });

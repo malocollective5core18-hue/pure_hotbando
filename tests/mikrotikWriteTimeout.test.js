@@ -86,14 +86,23 @@ describe('bounded RouterOS writes', () => {
     });
 
     test('concurrent commands keep independent deadlines and responses', async () => {
-        const conn = patched(command => new Promise(resolve => {
+        jest.useFakeTimers();
+        try {
+            const conn = patched(command => new Promise(resolve => {
             const delay = command === '/slow/print' ? 35 : 2;
             setTimeout(() => resolve([{ command }]), delay);
-        }));
-        const fast = conn.write('/fast/print');
-        const slow = conn.write('/slow/print');
-        await expect(fast).resolves.toEqual([{ command: '/fast/print' }]);
-        await expect(slow).rejects.toMatchObject({ code: 'HB-MIKROTIK-WRITE-TIMEOUT' });
+            }));
+            const fast = conn.write('/fast/print');
+            const slow = conn.write('/slow/print');
+            const fastResult = expect(fast).resolves.toEqual([{ command: '/fast/print' }]);
+            const slowResult = expect(slow).rejects.toMatchObject({ code: 'HB-MIKROTIK-WRITE-TIMEOUT' });
+            await jest.advanceTimersByTimeAsync(2);
+            await fastResult;
+            await jest.advanceTimersByTimeAsync(13);
+            await slowResult;
+        } finally {
+            jest.useRealTimers();
+        }
     });
 
     test('mutation timeout rejects with the same typed contract', async () => {

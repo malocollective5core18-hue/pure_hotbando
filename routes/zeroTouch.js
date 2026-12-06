@@ -27,6 +27,7 @@ const { getPublicBaseUrl } = require('../utils/publicBaseUrl');
 const db = require('../config/database');
 const logger = require('../utils/logger');
 const mikrotikService = require('../utils/mikrotik');
+const wireguardService = require('../utils/wireguard');
 
 // Base URL the routers themselves use to reach this server (proven by the
 // heartbeat they already send every 2 minutes).
@@ -373,26 +374,53 @@ router.get('/repair-status/:routerID', (req, res) => {
     res.json({ success: true, ...routerRepairState(req.params.routerID) });
 });
 
-// ── POST/GET /heartbeat — check-in ──
-router.post('/heartbeat', authRegister, async (req, res) => {
+// ── POST/GET /heartbeat — liveness check and verified setup completion ──
+async function handleHeartbeat(req, res) {
     try {
-        const routerID = req.body.router_id || req.body.routerId || req.query.router_id || req.query.routerId;
+        const body = req.body || {};
+        const query = req.query || {};
+        const routerID = body.router_id || body.routerId || query.router_id || query.routerId;
         if (!routerID) return res.status(400).json({ success: false, message: 'router_id required' });
 
-        // Auto-mark ONLINE when router is configured (has WG peer + IP).
-        // Routers remain PENDING until owner clicks CONNECT in the admin panel;
-        // after that, heartbeat keeps them online.
+        const [rows] = await db.execute(
+            'SELECT setup_status, ssid, wireguard_ip, wireguard_public_key, updated_at FROM mikrotiks WHERE router_id = ?',
+            [routerID]
+        );
+        const router = rows[0] || null;
+        if (!router) return res.status(404).json({ success: false, message: 'Router not found' });
+
+        let setupVerified = false;
+        if (String(body.setup_complete || '') === '1' && router.setup_status === 'configuring' && router.wireguard_public_key) {
+            const status = await wireguardService.getServerStatus();
+            const handshake = Number(status?.peerHandshakes?.[router.wireguard_public_key]) || 0;
+            const ageSeconds = Date.now() / 1000 - handshake;
+            setupVerified = !!status?.running && handshake > 0 && ageSeconds >= 0 && ageSeconds <= 180;
+            if (setupVerified) {
+                const [promotionResult] = await db.execute(
+                    `UPDATE mikrotiks SET status = 'online', setup_status = 'configured', setup_step = 3,
+                        setup_completed_at = NOW(), wireguard_configured = 1, last_seen = NOW()
+                     WHERE router_id = ? AND setup_status = 'configuring'`,
+                    [routerID]
+                );
+                setupVerified = Number(promotionResult?.affectedRows ?? promotionResult?.rowCount ?? 0) > 0;
+                if (!setupVerified) {
+                    logger.warn('Zero-touch completion state changed before verification was recorded', { routerID });
+                }
+            } else {
+                logger.warn('Zero-touch completion reported without a fresh WireGuard handshake', { routerID });
+            }
+        }
+
         await db.execute(
             `UPDATE mikrotiks SET last_seen = NOW(),
-                status = IF(setup_status = 'configured', 'online', status)
+                status = CASE WHEN setup_status = 'configured' THEN 'online' ELSE status END
              WHERE router_id = ?`,
             [routerID]
         );
-
-        const [r] = await db.execute(
-            'SELECT setup_status, ssid, wireguard_ip FROM mikrotiks WHERE router_id = ?', [routerID]
+        const [latestRows] = await db.execute(
+            'SELECT setup_status, ssid, wireguard_ip, updated_at FROM mikrotiks WHERE router_id = ?', [routerID]
         );
-        const router = r[0] || null;
+        const latest = latestRows[0] || router;
 
         // Apply any pending remote repair (background, never blocks the reply)
         maybeApplyRouterRepair(routerID);
@@ -400,44 +428,16 @@ router.post('/heartbeat', authRegister, async (req, res) => {
         res.json({
             success: true,
             ok: true,
-            needsConfig: !!(router && router.setup_status !== 'configured'),
-            configVersion: router ? router.updated_at : null,
-            ssid: router ? router.ssid : null
+            setupVerified,
+            needsConfig: latest.setup_status !== 'configured',
+            configVersion: latest.updated_at || null,
+            ssid: latest.ssid || null
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
-});
-router.get('/heartbeat', authRegister, async (req, res) => {
-    try {
-        const routerID = req.query.router_id || req.query.routerId;
-        if (!routerID) return res.status(400).json({ success: false, message: 'router_id required' });
-
-        await db.execute(
-            `UPDATE mikrotiks SET last_seen = NOW(),
-                status = IF(setup_status = 'configured', 'online', status)
-             WHERE router_id = ?`,
-            [routerID]
-        );
-
-        const [r] = await db.execute(
-            'SELECT setup_status, ssid, wireguard_ip FROM mikrotiks WHERE router_id = ?', [routerID]
-        );
-        const router = r[0] || null;
-
-        // Apply any pending remote repair (background, never blocks the reply)
-        maybeApplyRouterRepair(routerID);
-
-        res.json({
-            success: true,
-            ok: true,
-            needsConfig: !!(router && router.setup_status !== 'configured'),
-            configVersion: router ? router.updated_at : null,
-            ssid: router ? router.ssid : null
-        });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-});
+}
+router.post('/heartbeat', authRegister, handleHeartbeat);
+router.get('/heartbeat', authRegister, handleHeartbeat);
 
 module.exports = router;
