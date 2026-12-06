@@ -59,6 +59,13 @@ describe('hotbando-wg-apply.path — event-based activation only', () => {
 });
 
 describe('service and timer behaviour preserved', () => {
+    test('status includes only the live public key needed for app identity matching', () => {
+        const publishStatus = watcher.slice(watcher.indexOf('publish_status()'), watcher.indexOf('\nCHANGED='));
+        expect(publishStatus).toContain('wg show wg0 public-key');
+        expect(publishStatus).toContain('serverPublicKey');
+        expect(publishStatus).not.toContain('private-key');
+    });
+
     test('service remains a oneshot with the same ExecStart and no restart loop', () => {
         expect(service).toContain('Type=oneshot');
         expect(service).toContain('ExecStart=/usr/local/bin/hotbando-wg-apply');

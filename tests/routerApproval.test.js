@@ -14,7 +14,8 @@ const path = require('path');
 
 const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hotbando-approve-'));
 process.env.WG_PEERS_DIR = sharedDir;
-process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
+const SERVER_PUBLIC_KEY = 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+process.env.WG_SERVER_PUBLIC_KEY = SERVER_PUBLIC_KEY;
 process.env.WG_PORT = '443';
 process.env.PUBLIC_BASE_URL = 'https://example.test';
 process.env.SERVER_PUBLIC_HOST = 'hotbandowifi.online';
@@ -35,6 +36,10 @@ const db = require('../config/database');
 const logger = require('../utils/logger');
 const routerProvision = require('../utils/routerProvision');
 const wireguard = require('../utils/wireguard');
+const realWireguardMethods = {
+    assertServerReady: wireguard.assertServerReady,
+    addPeerToServer: wireguard.addPeerToServer
+};
 
 const ROUTER_ID = 'HB-D5AD0DD733CD';
 
@@ -47,7 +52,7 @@ function fullProvisioningScript() {
         wireguard: {
             routerPublicKey: state.row.wireguard_public_key,
             routerPrivateKey: state.row.wireguard_private_key,
-            serverPublicKey: 'SERVERPUBKEY4444',
+            serverPublicKey: SERVER_PUBLIC_KEY,
             presharedKey: state.row.wireguard_preshared_key
         }
     });
@@ -82,6 +87,12 @@ beforeEach(() => {
         fs.unlinkSync(path.join(sharedDir, name));
     }
     state.row = baseRow();
+    wireguard.assertServerReady = realWireguardMethods.assertServerReady;
+    wireguard.addPeerToServer = realWireguardMethods.addPeerToServer;
+    wireguard.getServerStatus = jest.fn(async () => ({
+        running: true, serverPublicKey: SERVER_PUBLIC_KEY, listenPort: 443,
+        statusAvailable: true, updatedAt: Math.floor(Date.now() / 1000), peerHandshakes: { ROUTERPUBKEY: 0 }
+    }));
     db.execute.mockImplementation(async (sql) => {
         if (/SELECT \* FROM mikrotiks WHERE router_id = \?/.test(sql)) {
             return [[{ ...state.row }], []];
@@ -163,6 +174,22 @@ describe('connectRouter (owner approval)', () => {
             .rejects.toThrow(/not awaiting approval/);
         expect(updateCalls()).toHaveLength(0);
     });
+
+    test('missing server identity stops approval before database access', async () => {
+        wireguard.assertServerReady = jest.fn(async () => {
+            throw new Error('WireGuard server identity is missing');
+        });
+
+        await expect(routerProvision.connectRouter(ROUTER_ID)).rejects.toThrow(/server identity is missing/);
+        expect(db.execute).not.toHaveBeenCalled();
+    });
+
+    test('failed live peer confirmation does not mark the router approved', async () => {
+        wireguard.addPeerToServer = jest.fn(async () => ({ success: false, message: 'host watcher unavailable' }));
+
+        await expect(routerProvision.connectRouter(ROUTER_ID)).rejects.toThrow(/Failed to add WireGuard peer/);
+        expect(updateCalls().some(sql => /setup_status = 'configuring'/.test(sql))).toBe(false);
+    });
 });
 
 describe('generated provisioning script (live configuration)', () => {
@@ -176,14 +203,14 @@ describe('generated provisioning script (live configuration)', () => {
         expect(script).not.toContain('endpoint-port=51820');
 
         // Server identity + router identity.
-        expect(script).toContain('SERVERPUBKEY4444');
+        expect(script).toContain(SERVER_PUBLIC_KEY);
         expect(script).toContain('endpoint-address=hotbandowifi.online');
         expect(script).toContain('address=10.7.0.2/32');
         expect(script).toContain('allowed-address=10.7.0.1/32');
         expect(script).toContain('dst-address=10.7.0.1/32');
 
         // Approval state is reflected in the DB row handed back.
-        expect(result.serverPublicKey).toBe('SERVERPUBKEY4444');
+        expect(result.serverPublicKey).toBe(SERVER_PUBLIC_KEY);
         expect(result.wgPort).toBe(443);
     });
 

@@ -214,6 +214,9 @@ async function registerRouter(payload = {}) {
  */
 async function connectRouter(routerID, payload = {}) {
     const { ssid } = payload;
+    // Fail before allocating router keys/IPs or changing approval state when
+    // the persistent host WireGuard identity/runtime cannot be verified.
+    const { identity: serverIdentity } = await wireguardService.assertServerReady();
 
     const [rows] = await db.execute('SELECT * FROM mikrotiks WHERE router_id = ?', [routerID]);
     if (!rows.length) throw new Error('Router not found');
@@ -265,7 +268,7 @@ async function connectRouter(routerID, payload = {}) {
         routerId: routerID,
         assignedIp,
         wireguardIp: assignedIp,
-        serverPublicKey: wireguardService.ensureServerKeys().publicKey,
+        serverPublicKey: serverIdentity.publicKey,
         serverPublicIp: SERVER_PUBLIC_HOST,
         wgPort: wireguardService.listenPort,
         wgNetwork: wireguardService.networkCidr,
@@ -449,10 +452,13 @@ async function provisionRouter(payload = {}) {
 
     const assignedIp = current.wireguard_ip || await wireguardService.getNextAvailableIp();
 
-    const serverKeys = wireguardService.ensureServerKeys();
+    const { identity: serverKeys } = await wireguardService.assertServerReady();
 
     // Ensure the WG peer is present on the server (re-applying configs can re-trigger)
-    await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
+    const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
+    if (!peerResult?.success) {
+        throw new Error('WireGuard host did not confirm the router peer: ' + (peerResult?.message || 'unknown failure'));
+    }
 
     const credentials = await require('../services/routerCredentials').getRouterCredentialSet(routerID);
     if (!credentials) throw new Error('Router credentials are missing or revoked');

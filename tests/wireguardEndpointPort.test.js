@@ -18,6 +18,8 @@ jest.mock('../utils/encryption', () => ({
     isEncrypted: () => false
 }));
 
+const SERVER_PUBLIC_KEY = Buffer.alloc(32, 9).toString('base64');
+
 function loadWithWgPort(value) {
     if (value === undefined) delete process.env.WG_PORT;
     else process.env.WG_PORT = value;
@@ -37,7 +39,7 @@ function generateScript(routerProvision) {
         wireguard: {
             routerPublicKey: 'ROUTERPUBKEY',
             routerPrivateKey: 'ROUTERPRIVATEKEY',
-            serverPublicKey: 'SERVERPUBKEY4444',
+            serverPublicKey: SERVER_PUBLIC_KEY,
             presharedKey: ''
         }
     });
@@ -49,7 +51,7 @@ afterAll(() => {
 
 describe('endpoint port follows WG_PORT', () => {
     test('WG_PORT=443 (production) produces endpoint-port=443', () => {
-        process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
+        process.env.WG_SERVER_PUBLIC_KEY = SERVER_PUBLIC_KEY;
         const { wireguard, routerProvision } = loadWithWgPort('443');
 
         expect(wireguard.listenPort).toBe(443);
@@ -59,7 +61,7 @@ describe('endpoint port follows WG_PORT', () => {
     });
 
     test('unset WG_PORT falls back to the documented 51820 default', () => {
-        process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
+        process.env.WG_SERVER_PUBLIC_KEY = SERVER_PUBLIC_KEY;
         const { wireguard, routerProvision } = loadWithWgPort(undefined);
 
         expect(wireguard.listenPort).toBe(51820);
@@ -67,7 +69,7 @@ describe('endpoint port follows WG_PORT', () => {
     });
 
     test('a malformed WG_PORT never yields NaN in the router script', () => {
-        process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
+        process.env.WG_SERVER_PUBLIC_KEY = SERVER_PUBLIC_KEY;
         const { wireguard, routerProvision } = loadWithWgPort('not-a-port');
 
         expect(wireguard.listenPort).toBe(51820);

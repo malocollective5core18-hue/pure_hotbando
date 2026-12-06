@@ -1209,7 +1209,7 @@ async function deleteRouter(r) {
 }
 
 async function connectRouter(r) {
-  if (!confirm('Connect "' + (r.router_name || r.router_id) + '" now? WireGuard peer will be added and the router will pull and apply its full config on its next poll (≤2 min).')) return
+  if (!confirm('Approve "' + (r.router_name || r.router_id) + '" for provisioning? HotBando will continue only if the persistent WireGuard host confirms its identity and the live router peer. The router can pull its full config after that.')) return
   try {
     const res = await adminPost('/routers/' + r.router_id + '/connect')
     showToast(res.message || 'Router connected — configuring')

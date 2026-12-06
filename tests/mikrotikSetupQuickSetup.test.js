@@ -21,7 +21,7 @@ jest.mock('../utils/routerManager', () => ({
     registerVerifiedRouter: jest.fn(async () => ({ success: true, data: { routerID: 'RT-LAB' } }))
 }));
 jest.mock('../utils/wireguard', () => ({
-    ensureServerKeys: jest.fn(() => ({ publicKey: 'SERVER-PUBLIC' })), serverIp: '10.7.0.1',
+    assertServerReady: jest.fn(async () => ({ identity: { publicKey: 'SERVER-PUBLIC' }, status: { running: true } })), serverIp: '10.7.0.1',
     serverPublicIp: 'vpn.example.test', listenPort: 51820
 }));
 jest.mock('../utils/quickSetupWireguard', () => ({
@@ -37,6 +37,7 @@ const request = require('supertest');
 const quickSetup = require('../routes/mikrotikSetup');
 const { provisionQuickSetup, markQuickSetupFailed } = require('../utils/quickSetupWireguard');
 const routerManager = require('../utils/routerManager');
+const wireguardService = require('../utils/wireguard');
 const app = express();
 app.use(express.json());
 app.use('/api/mikrotik-setup', quickSetup);
@@ -81,5 +82,14 @@ describe('quick-setup SSE success contract', () => {
         expect(response.text).toContain('wan-preflight');
         expect(routerManager.registerVerifiedRouter).not.toHaveBeenCalled();
         expect(provisionQuickSetup).not.toHaveBeenCalled();
+    });
+
+    test('does not configure the router when the server interface identity is unavailable', async () => {
+        wireguardService.assertServerReady.mockRejectedValueOnce(new Error('WireGuard host is not confirmed running'));
+        const response = await request(app).post('/api/mikrotik-setup/configure').send({ ip: '192.0.2.1' });
+
+        expect(response.text).toContain('WireGuard host is not confirmed running');
+        expect(provisionQuickSetup).not.toHaveBeenCalled();
+        expect(markQuickSetupFailed).toHaveBeenCalledWith(expect.anything(), 'RT-LAB');
     });
 });

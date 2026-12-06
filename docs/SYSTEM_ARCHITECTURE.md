@@ -84,7 +84,7 @@ The diagram records configured/source paths, not proof that a production deploym
 - ClickPesa webhook and polling/reconciliation paths may run the same effective fulfillment; DB transaction and order `processed` state are intended to make fulfillment idempotent.
 - Router auto-connect after fulfillment is best-effort and deliberately runs after DB commit with timeout (`services/paymentFulfillment.js`).
 - Router collector tunnels carry requests over outbound WebSockets (`utils/collectorTunnel.js`, `collector/server.js`, `routes/routerFleet.js`).
-- WireGuard peer descriptors are shared into the container; host `scripts/hotbando-wg-apply` validates/applies them through systemd units under `scripts/systemd/`.
+- In the supported Docker-on-VPS layout, WireGuard peer descriptors are shared into the app container; the host `scripts/hotbando-wg-apply` validates/applies them through systemd units under `scripts/systemd/`. This host path/status bind-mount architecture is not available to a separately hosted Render Web Service; see [Render WireGuard requirements](RENDER_WIREGUARD.md). No remote host agent is currently implemented.
 - Router freshness monitoring and expired-package jobs are in `utils/routerStatusMonitor.js` and `utils/expiryScheduler.js`.
 
 ## Data and trust boundaries

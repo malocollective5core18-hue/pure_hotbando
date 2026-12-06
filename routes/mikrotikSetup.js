@@ -216,10 +216,11 @@ router.post('/configure', async (req, res) => {
             sse.send('detected', { identity: routerIdentity, model: routerModel, firmware: routerFirmware, serial: routerSerial });
 
             sse.send('progress', { step: 4, total: 8, label: 'Preparing WireGuard identity' });
-            const [serverKeys, savedIdentity] = await Promise.all([
-                Promise.resolve(wireguardService.ensureServerKeys()),
+            const [serverReadiness, savedIdentity] = await Promise.all([
+                wireguardService.assertServerReady(),
                 quickSetupWireguard.loadOrCreateRouterKeys({ db, routerId: routerID, wireguardService })
             ]);
+            const serverKeys = serverReadiness.identity;
             privateKeyForRedaction = savedIdentity.routerKeys.privateKey;
             if (!serverKeys?.publicKey) throw new Error('WireGuard server public key is not configured');
             sse.send('keys-generated', { assignedIp: savedIdentity.assignedIp });

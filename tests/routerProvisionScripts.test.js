@@ -13,6 +13,10 @@ jest.mock('../config/database', () => ({
     query: jest.fn(async () => [[]])
 }));
 
+jest.mock('../services/routerCredentials', () => ({
+    getRouterCredentialSet: jest.fn(async () => ({ heartbeatToken: 'h'.repeat(43) }))
+}));
+
 jest.mock('../utils/logger', () => ({
     info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn()
 }));
@@ -24,6 +28,7 @@ jest.mock('../utils/wireguard', () => ({
     saveRouterWireGuard: jest.fn(),
     addPeerToServer: jest.fn(async () => ({ success: true })),
     ensureServerKeys: jest.fn(() => ({ publicKey: 'SERVERPUBKEY' })),
+    assertServerReady: jest.fn(async () => ({ identity: { publicKey: 'SERVERPUBKEY' }, status: { running: true } })),
     listenPort: 51820,
     networkCidr: '10.7.0.0/16',
     serverIp: '10.7.0.1'
@@ -37,6 +42,45 @@ jest.mock('../utils/routerIdentity', () => ({
 }));
 
 const routerProvision = require('../utils/routerProvision');
+const db = require('../config/database');
+const routerIdentity = require('../utils/routerIdentity');
+const wireguardService = require('../utils/wireguard');
+const routerCredentials = require('../services/routerCredentials');
+
+describe('approved router configuration delivery readiness', () => {
+    const approvedRouter = {
+        router_id: 'RT-READY', router_name: 'Ready Router', setup_status: 'configuring',
+        wireguard_ip: '10.7.0.8', wireguard_public_key: 'ROUTER-PUB', wireguard_private_key: 'ROUTER-PRIV',
+        wireguard_preshared_key: '', ssid: 'Site WiFi'
+    };
+
+    beforeEach(() => {
+        db.execute.mockReset().mockResolvedValue([[approvedRouter]]);
+        routerIdentity.resolveRouterIdentity.mockReset().mockResolvedValue({ router: approvedRouter });
+        routerCredentials.getRouterCredentialSet.mockReset().mockResolvedValue({ heartbeatToken: 'h'.repeat(43) });
+        wireguardService.assertServerReady.mockReset().mockResolvedValue({
+            identity: { publicKey: 'SERVERPUBKEY' }, status: { running: true }
+        });
+        wireguardService.addPeerToServer.mockReset().mockResolvedValue({ success: true });
+    });
+
+    test('does not return the full configuration when the host identity is unavailable', async () => {
+        wireguardService.assertServerReady.mockRejectedValueOnce(new Error('WireGuard host is not confirmed running'));
+
+        await expect(routerProvision.provisionRouter({ routerId: 'RT-READY' }))
+            .rejects.toThrow(/WireGuard host is not confirmed running/);
+        expect(wireguardService.addPeerToServer).not.toHaveBeenCalled();
+        expect(routerCredentials.getRouterCredentialSet).not.toHaveBeenCalled();
+    });
+
+    test('does not return the full configuration unless the live host confirms the peer', async () => {
+        wireguardService.addPeerToServer.mockResolvedValueOnce({ success: false, message: 'peer not applied' });
+
+        await expect(routerProvision.provisionRouter({ routerId: 'RT-READY' }))
+            .rejects.toThrow(/did not confirm the router peer/);
+        expect(routerCredentials.getRouterCredentialSet).not.toHaveBeenCalled();
+    });
+});
 
 describe('independent RouterOS enrollment steps', () => {
     const sessionId = '123e4567-e89b-42d3-a456-426614174000';

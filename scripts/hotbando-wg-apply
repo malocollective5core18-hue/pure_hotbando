@@ -92,6 +92,12 @@ publish_status() {
 
     running=false
     ip link show wg0 >/dev/null 2>&1 && running=true
+    server_public_key=$(wg show wg0 public-key 2>/dev/null || true)
+    # The public key is not secret. Reporting it lets the app verify that the
+    # running host interface matches WG_SERVER_PUBLIC_KEY before provisioning.
+    # Never include the interface's private key in this status file.
+    server_public_key_json="\"${server_public_key}\""
+    [ -n "$server_public_key" ] || server_public_key_json="null"
     lport=$(wg show wg0 listen-port 2>/dev/null || true); lport=${lport:-0}
     peers=$(wg show wg0 peers 2>/dev/null | wc -l)
     active=$(wg show wg0 latest-handshakes 2>/dev/null | awk '$2 > 0' | wc -l)
@@ -100,8 +106,8 @@ publish_status() {
     allowed=$(wg show wg0 allowed-ips 2>/dev/null \
         | awk -F'[ \t]+' 'BEGIN { sep = "" } { for (i = 2; i <= NF; i++) { split($i, a, "/"); if (a[1] != "") { printf "%s\"%s\"", sep, a[1]; sep = "," } } }')
 
-    printf '{"running":%s,"listenPort":%d,"wgPeers":%d,"activePeers":%d,"peerHandshakes":{%s},"allowedIps":[%s],"applyBlocked":%s,"applyBlockedPeers":[%s],"updatedAt":%d}\n' \
-        "$running" "$lport" "$peers" "$active" "$handshakes" "$allowed" "$apply_blocked" "$blocked_peers" "$(date +%s)" > "$STATUS"
+    printf '{"running":%s,"serverPublicKey":%s,"listenPort":%d,"wgPeers":%d,"activePeers":%d,"peerHandshakes":{%s},"allowedIps":[%s],"applyBlocked":%s,"applyBlockedPeers":[%s],"updatedAt":%d}\n' \
+        "$running" "$server_public_key_json" "$lport" "$peers" "$active" "$handshakes" "$allowed" "$apply_blocked" "$blocked_peers" "$(date +%s)" > "$STATUS"
 }
 
 CHANGED=0
