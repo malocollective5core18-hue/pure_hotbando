@@ -9,7 +9,11 @@ bind mount; `scripts/hotbando-wg-apply` validates and applies them, while
 systemd publishes aggregate runtime status in
 `/etc/wireguard/.wg-status-result`.
 
-Render does not receive those host mounts. This repository does not currently
+Render Web Services route public inbound traffic to one HTTP port; they do not
+provide the public UDP listener required for a WireGuard server. A Render
+persistent disk belongs to that Render service and does not mount VPS host
+paths. See [Render Web Services](https://render.com/docs/web-services) and
+[Render persistent disks](https://render.com/docs/disks). This repository does not currently
 implement a remote WireGuard agent or an authenticated API for sending peer
 changes/status between Render and a separate WireGuard host. Setting
 `WG_SERVER_PUBLIC_KEY` in Render alone is therefore insufficient. Approval and
@@ -54,7 +58,8 @@ Until a remote host agent is implemented and deployed, use the existing
 same-host Docker architecture for both the application and WireGuard host, or
 keep router approval disabled on Render. The current code fails closed when
 Render cannot read fresh host status. A Render environment variable cannot
-create UDP service, a host interface, persistent host storage, or a bind mount.
+create the required public UDP listener, the remote host interface, or a
+cross-host bind mount.
 
 Any future Render-to-host integration must authenticate both directions,
 limit peer writes to validated router descriptors, return the live interface
