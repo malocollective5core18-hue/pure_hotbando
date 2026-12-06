@@ -228,12 +228,21 @@
               <li>The router phones home and appears under <b>Waiting for Connect</b> (PENDING). Press <b>Connect</b>.</li>
             </ol>
             <p class="text-xs" style="color: #6b7280">Do not use Auto-Detect or 192.168.88.1 from this admin portal — the server is in the cloud and cannot reach that IP.</p>
+            <label class="flex items-start gap-2 p-3 rounded-lg text-xs" style="background: #0a0a0f; border: 1px solid var(--border); color: #9ca3af">
+              <input v-model="authorizeCaRepair" type="checkbox" class="mt-0.5">
+              <span><b class="text-white">Authorize built-in CA trust repair for this script</b><br>Off by default. When selected, the script may only run <code>/certificate/settings/set builtin-trust-anchors=trusted</code>, then it verifies the setting. It does not weaken TLS checks.</span>
+            </label>
+            <p class="text-xs" style="color: #9ca3af">
+              Selected next script: <b :style="authorizeCaRepair ? 'color: #fbbf24' : 'color: #34d399'">{{ authorizeCaRepair ? 'authorized CA trust repair' : 'read-only diagnostics' }}</b>.
+              Loaded script: <b :style="loadedCaRepair ? 'color: #fbbf24' : 'color: #34d399'">{{ loadedCaRepair ? 'authorized CA trust repair' : 'read-only diagnostics' }}</b>.
+              Reload after changing the selection before copying or downloading.
+            </p>
             <div class="flex gap-2 flex-wrap">
               <button @click="loadBootstrap()" :disabled="loadingBootstrap" class="btn btn-secondary btn-sm">
                 <i class="fas mr-1" :class="loadingBootstrap ? 'fa-spinner fa-spin' : 'fa-file-code'"></i> {{ bootstrapScript ? 'Reload script' : 'Load site script' }}
               </button>
-              <button v-if="bootstrapScript" @click="copyBootstrap()" class="btn btn-primary btn-sm"><i class="fas fa-copy mr-1"></i> Copy script</button>
-              <button v-if="bootstrapScript" @click="downloadBootstrap()" class="btn btn-secondary btn-sm"><i class="fas fa-download mr-1"></i> Download .rsc</button>
+              <button v-if="bootstrapScript" @click="copyBootstrap()" :disabled="loadedCaRepair !== authorizeCaRepair" class="btn btn-primary btn-sm"><i class="fas fa-copy mr-1"></i> Copy script</button>
+              <button v-if="bootstrapScript" @click="downloadBootstrap()" :disabled="loadedCaRepair !== authorizeCaRepair" class="btn btn-secondary btn-sm"><i class="fas fa-download mr-1"></i> Download .rsc</button>
             </div>
             <div v-if="bootstrapScript">
               <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background: #0a0a0f; border: 1px solid var(--border); color: #9ca3af">{{ bootstrapScript }}</pre>
@@ -265,6 +274,31 @@
             </div>
           </div>
           <p v-else class="text-sm text-center py-4" style="color: #6b7280">No pending routers. A router appears here within a minute of the site paste.</p>
+        </div>
+      </div>
+      <div class="section-card mt-4">
+        <div class="section-header">
+          <h3 class="section-title"><i class="fas fa-clipboard-check" style="color: #60a5fa"></i> Router Preflight Reports</h3>
+          <button @click="loadPreflightReports()" class="btn btn-secondary btn-sm"><i class="fas fa-sync-alt mr-1"></i> Refresh reports</button>
+        </div>
+        <div class="section-body">
+          <p v-if="preflightReportsUnavailable" class="text-xs mb-3" style="color: #fbbf24">Reports are unavailable. Apply database migration <code>20261206_add_router_preflight_reports.sql</code>, then refresh.</p>
+          <div v-if="preflightReports.length" class="space-y-2">
+            <div v-for="report in preflightReports" :key="report.diagnostic_id" class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 p-3 rounded-xl" style="background: #0a0a0f; border: 1px solid var(--border)">
+              <div>
+                <p class="text-sm font-medium text-white">{{ report.router_identity || report.serial_number }} <span class="text-xs font-mono" style="color: #6b7280">{{ report.model || 'model unknown' }} · RouterOS {{ report.routeros_version || 'unknown' }}</span></p>
+                <p class="text-xs font-mono" style="color: #6b7280">Serial {{ report.serial_number }} · {{ report.created_at ? new Date(report.created_at).toLocaleString() : 'time unknown' }}</p>
+                <p class="text-xs font-mono" style="color: #9ca3af">{{ report.checks_summary || 'Per-check results unavailable' }}</p>
+                <p v-if="report.failed_check" class="text-xs text-red-400">Failed check: {{ report.failed_check }}</p>
+              </div>
+              <div class="text-right">
+                <span class="text-xs px-2 py-1 rounded-full" :class="report.status === 'pass' ? 'bg-green-500/10 text-green-400' : 'bg-red-500/10 text-red-400'">{{ report.status === 'pass' ? 'PASS' : 'FAILED' }}</span>
+                <p class="text-xs font-mono mt-1" style="color: #6b7280">{{ report.diagnostic_id }}</p>
+                <button @click="downloadPreflightReport(report)" class="text-xs mt-1" style="color: #60a5fa">Download report</button>
+              </div>
+            </div>
+          </div>
+          <p v-else-if="!preflightReportsUnavailable" class="text-sm text-center py-4" style="color: #6b7280">No router-side reports have been received. Offline TLS/DNS failures are shown in the router terminal but cannot be uploaded.</p>
         </div>
       </div>
     </template>
@@ -631,7 +665,7 @@ function showToast(message, type = 'success') {
 
 onMounted(async () => {
   loading.value = true
-  await Promise.all([loadRouters(), loadLocations(), loadWGStatus(), loadBootstrap()])
+  await Promise.all([loadRouters(), loadLocations(), loadWGStatus(), loadBootstrap(), loadPreflightReports()])
   loading.value = false
   liveRefreshTimer = window.setInterval(() => loadRouters(), 60000)
 })
@@ -639,8 +673,29 @@ onUnmounted(() => window.clearInterval(liveRefreshTimer))
 
 async function refreshAll() {
   loading.value = true
-  await Promise.all([loadRouters(), loadLocations(), loadWGStatus()])
+  await Promise.all([loadRouters(), loadLocations(), loadWGStatus(), loadPreflightReports()])
   loading.value = false
+}
+
+async function loadPreflightReports() {
+  try {
+    const result = await adminGet('/mikrotik-setup/preflight-reports')
+    preflightReports.value = result.reports || []
+    preflightReportsUnavailable.value = !result.success
+  } catch (_) {
+    preflightReports.value = []
+    preflightReportsUnavailable.value = true
+  }
+}
+
+function downloadPreflightReport(report) {
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${report.diagnostic_id || 'router-preflight'}.json`
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
 async function loadRouters() {
@@ -887,13 +942,18 @@ function startWireGuardConfig() {
 // ── Site setup ──
 const bootstrapScript = ref('')
 const loadingBootstrap = ref(false)
+const authorizeCaRepair = ref(false)
+const loadedCaRepair = ref(false)
+const preflightReports = ref([])
+const preflightReportsUnavailable = ref(false)
 const pendingRouters = computed(() => routers.value.filter(r => r.setup_status === 'pending'))
 
 async function loadBootstrap() {
   loadingBootstrap.value = true
   try {
-    const r = await adminGet('/mikrotik-setup/bootstrap')
+    const r = await adminGet('/mikrotik-setup/bootstrap' + (authorizeCaRepair.value ? '?selfRepair=true' : ''))
     bootstrapScript.value = r.script || ''
+    loadedCaRepair.value = r.mode === 'authorized-ca-repair'
   } catch (e) {
     showToast('Failed to load site script', 'error')
   }

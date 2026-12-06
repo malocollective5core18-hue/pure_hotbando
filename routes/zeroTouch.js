@@ -250,6 +250,32 @@ function authRegister(req, res, next) {
     next();
 }
 
+// Reports are submitted only after the router completed a certificate-
+// verified HTTPS health request. Keep fields bounded and never persist secrets.
+router.post('/preflight', authRegister, async (req, res) => {
+    const body = req.body || {};
+    const serial = String(body.serial || '').trim();
+    const diagnosticId = String(body.diagnostic_id || '');
+    const status = String(body.status || '');
+    if (!serial || serial.length > 128 || !/^HB-PF-[0-9a-f-]{36}$/i.test(diagnosticId) || !['pass', 'failed'].includes(status)) {
+        return res.status(400).json({ success: false, message: 'Invalid preflight report fields' });
+    }
+    try {
+        await db.execute(
+            `INSERT INTO router_preflight_reports
+                (diagnostic_id, serial_number, router_identity, model, routeros_version, status, failed_check, checks_summary, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+            [diagnosticId, serial, String(body.identity || '').slice(0, 128), String(body.model || '').slice(0, 128),
+                String(body.routeros_version || '').slice(0, 64), status, String(body.failed_check || '').slice(0, 160),
+                String(body.checks_summary || '').slice(0, 512)]
+        );
+        return res.status(201).json({ success: true, diagnosticId });
+    } catch (error) {
+        logger.error('Router preflight report could not be stored', { diagnosticId, error: error.message });
+        return res.status(500).json({ success: false, message: 'Preflight report storage failed', diagnosticId });
+    }
+});
+
 function extractRouterPayload(req) {
     const q = req.query || {};
     const b = req.body || {};

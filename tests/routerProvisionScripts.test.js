@@ -52,16 +52,54 @@ describe('generateBootstrapScript security', () => {
     });
 
     test('removes a stale download before fetching', () => {
-        const removeIdx = script.indexOf('/file remove [find name="universal-bootstrap.rsc"]');
-        const fetchIdx = script.indexOf('/tool fetch url=$hbRegUrl');
+        const removeIdx = script.indexOf('/file remove [find name="hb-bootstrap-');
+        const fetchIdx = script.indexOf('/tool fetch url=$hbRegUrl dst-path="hb-bootstrap-');
         expect(removeIdx).toBeGreaterThan(-1);
         expect(fetchIdx).toBeGreaterThan(-1);
         expect(removeIdx).toBeLessThan(fetchIdx);
+        expect(script).not.toContain('universal-bootstrap.rsc');
+    });
+
+    test('runs read-only router preflight before contacting the server or changing router state', () => {
+        expect(script).toContain('HOTBANDO PREFLIGHT: starting');
+        expect(script).toContain('HOTBANDO PREFLIGHT: PASS');
+        expect(script.indexOf('HOTBANDO PREFLIGHT: starting')).toBeLessThan(script.indexOf('/tool fetch url=$hbRegUrl'));
+        expect(script).not.toMatch(/\/interface wireguard remove|\/system scheduler remove/);
+        expect(script).toContain('check-certificate=yes');
+        expect(script).not.toContain('check-certificate=no');
+    });
+
+    test('requires the actual physical serial and never makes up a fallback identity', () => {
+        expect(script).toContain('Stable physical serial number required');
+        expect(script).not.toContain('CHR-');
+    });
+
+    test('does not authorize a trust-store change by default', () => {
+        expect(script).toContain('Mode: READ-ONLY');
+        expect(script).not.toContain('/certificate/settings/set builtin-trust-anchors=trusted');
+    });
+
+    test('CA trust repair appears only when explicitly authorized and is verified afterward', () => {
+        const repairScript = routerProvision.generateBootstrapScript({ allowCaRepair: true });
+        const repairCommand = repairScript.indexOf('/certificate/settings/set builtin-trust-anchors=trusted');
+        const verifyRead = repairScript.indexOf(':set hbCaState [/certificate/settings get builtin-trust-anchors]', repairCommand);
+        expect(repairScript).toContain('Mode: AUTHORIZED CA-TRUST REPAIR');
+        expect(repairCommand).toBeGreaterThan(-1);
+        expect(verifyRead).toBeGreaterThan(repairCommand);
+        expect(repairScript).toContain('check-certificate=yes');
+        expect(repairScript).not.toContain('check-certificate=no');
+    });
+
+    test('sends a bounded report after verified HTTPS without printing the shared secret', () => {
+        expect(script).toContain('/api/zero-touch/preflight');
+        expect(script).toContain('&checks_summary=');
+        expect(script).toContain('check-certificate=yes');
+        expect(script).not.toMatch(/:put\s+.*hotbandoSecret/);
     });
 
     test('validates the downloaded size before importing', () => {
         const sizeIdx = script.indexOf(':if ($fileSize < 100)');
-        const importIdx = script.indexOf('/import file-name="universal-bootstrap.rsc"');
+        const importIdx = script.indexOf('/import file-name="hb-bootstrap-');
         expect(sizeIdx).toBeGreaterThan(-1);
         expect(importIdx).toBeGreaterThan(-1);
         expect(sizeIdx).toBeLessThan(importIdx);
@@ -79,12 +117,24 @@ describe('generateWaitScript security', () => {
         expect(script).not.toContain('check-certificate=no');
     });
 
+    test('runs readiness checks before installing polling or heartbeat schedulers', () => {
+        expect(script.indexOf('HOTBANDO PREFLIGHT: starting')).toBeLessThan(script.indexOf('/system scheduler add'));
+        expect(script).toContain('check-certificate=yes');
+        expect(script).toContain('comment="HotBando poll for approval"');
+        expect(script).toContain('comment="HotBando heartbeat"');
+        expect(script).toContain('non-HotBando scheduler already uses hotbando-poll');
+        expect(script).toContain('non-HotBando scheduler already uses hotbando-heartbeat');
+        expect(script).not.toMatch(/\/system scheduler remove \[find name=/);
+    });
+
     test('removes the temp file before fetching so a stale file is never imported', () => {
         const removeIdx = script.indexOf('/file remove $tmp');
         const fetchIdx = script.indexOf('/tool fetch url=$hbPollUrl');
         expect(removeIdx).toBeGreaterThan(-1);
         expect(fetchIdx).toBeGreaterThan(-1);
         expect(removeIdx).toBeLessThan(fetchIdx);
+        expect(script).toContain('hb-poll-');
+        expect(script).not.toContain('hb-latest.rsc');
     });
 });
 
@@ -105,6 +155,12 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).not.toContain('HotBandoApi2024');
         // With MIKROTIK_API_PASSWORD unset the API user is not created.
         expect(script).not.toMatch(/\/user add name="hotbando-api"/);
+    });
+
+    test('runs read-only readiness and preserves TLS validation before provision changes', () => {
+        expect(script.indexOf('HOTBANDO PREFLIGHT: starting')).toBeLessThan(script.indexOf('/system identity set'));
+        expect(script).toContain('HOTBANDO PREFLIGHT: FAILED');
+        expect(script).not.toContain('check-certificate=no');
     });
 
     test('never embeds a hardcoded hotspot admin password', () => {

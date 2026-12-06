@@ -34,6 +34,7 @@ const { RouterIdentityConflictError } = require('../utils/routerIdentity');
 const zeroTouchRouter = require('../routes/zeroTouch');
 
 const app = express();
+app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 app.use('/api/zero-touch', zeroTouchRouter);
 
@@ -60,6 +61,37 @@ beforeEach(() => {
 });
 
 describe('zero-touch registration endpoints (mocked)', () => {
+    test('stores bounded preflight reports only when authenticated by registration secret', async () => {
+        const db = require('../config/database');
+        const response = await request(app)
+            .post('/api/zero-touch/preflight')
+            .type('form')
+            .send({
+                secret: 'test-registration-secret', diagnostic_id: 'HB-PF-123e4567-e89b-42d3-a456-426614174000',
+                status: 'failed', serial: 'S-001', identity: 'Site', model: 'hAP',
+                routeros_version: '7.19', failed_check: 'CA trust disabled'
+            });
+
+        expect(response.status).toBe(201);
+        expect(db.execute).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO router_preflight_reports'), [
+            'HB-PF-123e4567-e89b-42d3-a456-426614174000', 'S-001', 'Site', 'hAP', '7.19', 'failed', 'CA trust disabled', ''
+        ]);
+    });
+
+    test('rejects malformed preflight IDs and reports without a physical serial', async () => {
+        const response = await request(app)
+            .post('/api/zero-touch/preflight')
+            .send({ secret: 'test-registration-secret', diagnostic_id: 'bad', status: 'pass', serial: '' });
+        expect(response.status).toBe(400);
+    });
+
+    test('rejects preflight report without registration authentication', async () => {
+        const response = await request(app)
+            .post('/api/zero-touch/preflight')
+            .send({ diagnostic_id: 'HB-PF-123e4567-e89b-42d3-a456-426614174000', status: 'pass', serial: 'S-001' });
+        expect(response.status).toBe(401);
+    });
+
     test('normal registration returns the wait script and does not auto-connect', async () => {
         const response = await request(app)
             .post('/api/zero-touch/register')

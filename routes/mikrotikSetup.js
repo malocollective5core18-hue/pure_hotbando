@@ -285,10 +285,32 @@ router.get('/bootstrap', async (req, res) => {
         const routerProvision = require('../utils/routerProvision');
         res.json({
             success: true,
-            script: routerProvision.generateBootstrapScript()
+            script: routerProvision.generateBootstrapScript({
+                allowCaRepair: req.query.selfRepair === 'true'
+            }),
+            mode: req.query.selfRepair === 'true' ? 'authorized-ca-repair' : 'read-only'
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// Latest router-side diagnostic per serial for the admin Site Setup dashboard.
+router.get('/preflight-reports', async (req, res) => {
+    try {
+        const [reports] = await db.execute(
+            `SELECT p.diagnostic_id, p.serial_number, p.router_identity, p.model,
+                    p.routeros_version, p.status, p.failed_check, p.checks_summary, p.created_at
+               FROM router_preflight_reports p
+               JOIN (SELECT serial_number, MAX(id) AS latest_id
+                       FROM router_preflight_reports GROUP BY serial_number) latest
+                 ON latest.latest_id = p.id
+              ORDER BY p.created_at DESC LIMIT 100`
+        );
+        res.json({ success: true, reports });
+    } catch (error) {
+        logger.error('Router preflight reports unavailable', { error: error.message });
+        res.status(503).json({ success: false, code: 'PREFLIGHT_REPORTS_UNAVAILABLE', reports: [] });
     }
 });
 

@@ -21,8 +21,10 @@
  */
 
 const db = require('../config/database');
+const crypto = require('crypto');
 const wireguardService = require('./wireguard');
 const logger = require('./logger');
+const { generateRouterPreflightScript } = require('./routerPreflight');
 const { encrypt } = require('./encryption');
 const { resolveRouterIdentity, normalizeRouterId, routerIdFromSerial } = require('./routerIdentity');
 
@@ -254,7 +256,8 @@ async function connectRouter(routerID, payload = {}) {
  * the site person pastes once into WebFig Terminal on the fresh router.
  * Everything after that is automatic (register → Connect → provision).
  */
-function generateBootstrapScript() {
+function generateBootstrapScript({ allowCaRepair = false } = {}) {
+    const bootstrapTempFile = `hb-bootstrap-${crypto.randomUUID()}.rsc`;
     return `# ============================================================================
 # HotBando Zero-Touch Bootstrap — paste ONCE into WebFig Terminal
 # (http://192.168.88.1 on a fresh router with internet on its WAN)
@@ -262,31 +265,28 @@ function generateBootstrapScript() {
 # After this import everything is automatic: register → owner Connect → full config.
 # ============================================================================
 
-# ============================================================================
-# CLEAN START (delete old files/config before fresh install)
-# ============================================================================
-:put "=== Cleaning old HotBando files / configs ==="
-:do { /file remove [find name="hotbando-provision.rsc"] } on-error={}
-:do { /file remove [find name="hb-provision.rsc"] } on-error={}
-:do { /file remove [find name="provision.rsc"] } on-error={}
-:do { /interface wireguard remove [find name="wg-hotbando"] } on-error={}
-:do { /system scheduler remove [find name="hotbando-poll"] } on-error={}
-:do { /system scheduler remove [find name="hotbando-heartbeat"] } on-error={}
-:put "=== Old config removed — starting fresh ==="
-
-# --- Step 1: Gather router info (with fallbacks for CHR/emulators) ---
+# This is needed only for the subsequent authenticated registration/report.
+# It is never printed. All transport continues to require verified HTTPS.
 :global hotbandoBaseUrl "${PUBLIC_BASE_URL}"
 :global hotbandoSecret "${ROUTER_REGISTRATION_SECRET}"
 
-# Serial number: try routerboard first, fall back to identity + clock
+# Readiness checks run before any registration, import, or router changes.
+# The default is read-only. CA trust repair is included only after an admin
+# explicitly selects the authorized repair option in the admin interface.
+${generateRouterPreflightScript({ baseUrl: PUBLIC_BASE_URL, allowCaRepair, reportToBackend: true })}
+
+# --- Step 1: Gather router info ---
+
+# A physical serial is required; identity and clock are not stable hardware IDs.
 :global hbSerial ""
 :do {
     :set hbSerial [/system routerboard get serial-number]
 } on-error={
-    :put "WARN: could not read serial-number, using fallback"
+    :put "FAILED: physical serial number is unavailable"
 }
 :if ([:len $hbSerial] = 0) do={
-    :set hbSerial ("CHR-" . [/system clock get date] . "-" . [/system clock get time])
+    :put "HOTBANDO SETUP STOPPED: no physical router serial"
+    :error "Stable physical serial number required"
 }
 
 # Identity
@@ -336,20 +336,20 @@ function generateBootstrapScript() {
 :global dlOk false
 
 # Remove any stale copy first so a failed/old download can never be imported.
-:do { /file remove [find name="universal-bootstrap.rsc"] } on-error={}
+:do { /file remove [find name="${bootstrapTempFile}"] } on-error={}
 
 :for i from=1 to=3 do={
     # Clear the destination before every attempt (no partial file survives)
-    :do { /file remove [find name="universal-bootstrap.rsc"] } on-error={}
+    :do { /file remove [find name="${bootstrapTempFile}"] } on-error={}
     :put ("Attempt " . $i . " of 3 (HTTPS, certificate verified)...")
     :do {
-        /tool fetch url=$hbRegUrl dst-path="universal-bootstrap.rsc" mode=https check-certificate=yes
+        /tool fetch url=$hbRegUrl dst-path="${bootstrapTempFile}" mode=https check-certificate=yes
     } on-error={
         :put "  fetch failed, retrying..."
     }
     :delay 3
     :local gotSize 0
-    :do { :set gotSize [/file get [/file find name="universal-bootstrap.rsc"] size] } on-error={}
+    :do { :set gotSize [/file get [/file find name="${bootstrapTempFile}"] size] } on-error={}
     :if ($gotSize > 100) do={
         :set dlOk true
         :put "Download successful!"
@@ -357,7 +357,7 @@ function generateBootstrapScript() {
 }
 
 :if (!$dlOk) do={
-    :do { /file remove [find name="universal-bootstrap.rsc"] } on-error={}
+    :do { /file remove [find name="${bootstrapTempFile}"] } on-error={}
     :put "============================================="
     :put "ERROR: could not download provisioning script over HTTPS!"
     :put "Check internet on the router (ping 8.8.8.8)."
@@ -369,7 +369,7 @@ function generateBootstrapScript() {
 # --- Step 3: Verify downloaded file ---
 :global fileSize 0
 :do {
-    :set fileSize [/file get [/file find name="universal-bootstrap.rsc"] size]
+    :set fileSize [/file get [/file find name="${bootstrapTempFile}"] size]
 } on-error={
     :put "WARN: could not read file size"
 }
@@ -383,7 +383,7 @@ function generateBootstrapScript() {
 # --- Step 4: Apply configuration ---
 :put "Applying HotBando configuration..."
 :do {
-    /import file-name="universal-bootstrap.rsc"
+    /import file-name="${bootstrapTempFile}"
     :put "Configuration applied successfully!"
 } on-error={
     :put "ERROR: failed to import provisioning script!"
@@ -405,7 +405,7 @@ function generateBootstrapScript() {
 /ping ${SERVER_PUBLIC_HOST} count=3
 
 # --- Step 6: Cleanup ---
-:do { /file remove "universal-bootstrap.rsc" } on-error={}
+:do { /file remove "${bootstrapTempFile}" } on-error={}
 
 :put "============================================="
 :put "HotBando setup complete! Router is provisioned and ONLINE."
@@ -414,6 +414,7 @@ function generateBootstrapScript() {
 `;
 }
 function generateWaitScript({ routerID, routerName, assignedIp }) {
+    const pollTempFile = `hb-poll-${crypto.randomUUID()}.rsc`;
     return `
 # ============================================================================
 # HotBando Router — REGISTERED, awaiting CONNECT approval
@@ -423,14 +424,19 @@ function generateWaitScript({ routerID, routerName, assignedIp }) {
 # every 2 minutes and pull + apply the full config automatically.
 # ============================================================================
 
+${generateRouterPreflightScript({ baseUrl: PUBLIC_BASE_URL })}
+
 :global hbRouterId "${sanitize(routerID)}"
 :global hbPollUrl ("${PUBLIC_BASE_URL}/api/zero-touch/provision/" . $hbRouterId . "?secret=${ROUTER_REGISTRATION_SECRET}")
 
 :put ("HotBando registered: " . $hbRouterId . " — waiting for CONNECT approval")
 
-/system scheduler remove [find name="hotbando-poll"]
+:local hbOwnedPoll [/system scheduler find where name="hotbando-poll" and comment="HotBando poll for approval"]
+:if ([:len $hbOwnedPoll] > 0) do={ /system scheduler remove $hbOwnedPoll }
+:local hbPollConflict [/system scheduler find where name="hotbando-poll"]
+:if ([:len $hbPollConflict] > 0) do={ :error "A non-HotBando scheduler already uses hotbando-poll; resolve the conflict manually" }
 /system scheduler add name="hotbando-poll" interval=2m start-time=startup on-event={
-  :local tmp "hb-latest.rsc"
+  :local tmp "${pollTempFile}"
   :do { /file remove $tmp } on-error={}
   :do { /tool fetch url=$hbPollUrl dst-path=$tmp mode=https check-certificate=yes } on-error={
     :do { /file remove [find name=$tmp] } on-error={}
@@ -451,7 +457,10 @@ function generateWaitScript({ routerID, routerName, assignedIp }) {
 } comment="HotBando poll for approval"
 
 # Also keep a heartbeat-style ping so the panel can see the router attempted
-/system scheduler remove [find name="hotbando-heartbeat"]
+:local hbOwnedHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment="HotBando heartbeat"]
+:if ([:len $hbOwnedHeartbeat] > 0) do={ /system scheduler remove $hbOwnedHeartbeat }
+:local hbHeartbeatConflict [/system scheduler find where name="hotbando-heartbeat"]
+:if ([:len $hbHeartbeatConflict] > 0) do={ :error "A non-HotBando scheduler already uses hotbando-heartbeat; resolve the conflict manually" }
 /system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
   :do { /tool fetch url=("${PUBLIC_BASE_URL}/api/zero-touch/heartbeat?router_id=${routerID}&secret=${ROUTER_REGISTRATION_SECRET}") mode=https keep-result=no check-certificate=yes } on-error={}
 } comment="HotBando heartbeat"
@@ -577,6 +586,8 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard }) {
 # WireGuard IP: ${assignedIp}
 # Do NOT edit manually. Generated at: ${new Date().toISOString()}
 # ============================================================================
+
+${generateRouterPreflightScript({ baseUrl: PUBLIC_BASE_URL })}
 
 # HotBando does not guess or overwrite operator WAN addressing. Stop before
 # changing the router unless an IPv4 default route exists and is active.
@@ -833,5 +844,6 @@ module.exports = {
     generateProvisionScript,
     generateBootstrapScript,
     generateWaitScript,
+    generateRouterPreflightScript,
     ROUTER_REGISTRATION_SECRET
 };
