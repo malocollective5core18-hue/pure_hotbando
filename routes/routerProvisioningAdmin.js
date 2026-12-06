@@ -4,7 +4,7 @@ const router = express.Router();
 const { adminAuth } = require('../middleware/authMiddleware');
 const sessions = require('../services/routerProvisioningSessions');
 const credentials = require('../services/routerCredentials');
-const { generateBootstrapScript, generateWaitScript } = require('../utils/routerProvision');
+const { generateBootstrapScript, generateRegistrationScript, generateWaitScript } = require('../utils/routerProvision');
 const logger = require('../utils/logger');
 const { rateLimit } = require('../middleware/security');
 
@@ -39,9 +39,7 @@ router.post('/sessions', ownerProvisionLimit, async (req, res) => {
             routerId: req.body?.routerId || req.body?.router_id || null
         });
         const script = generateBootstrapScript({
-            registrationSecret: result.secret,
-            expectedSerial: serialNumber,
-            targetRouterId: result.routerId || '',
+            preparationToken: result.preparationToken,
             sessionId: result.sessionId
         });
         res.set('Cache-Control', 'no-store, private').set('Pragma', 'no-cache');
@@ -54,8 +52,7 @@ router.post('/sessions', ownerProvisionLimit, async (req, res) => {
                 createdAt: result.createdAt,
                 expiresAt: result.expiresAt
             },
-            secret: result.secret,
-            bootstrapScript: script
+            preparationScript: script
         });
     } catch (error) {
         const errorId = `HB-ERR-${crypto.randomUUID()}`;
@@ -90,6 +87,76 @@ router.post('/sessions', ownerProvisionLimit, async (req, res) => {
             request_id: req.requestId || null,
             diagnostic
         });
+    }
+});
+
+router.get('/sessions/:sessionId/preparation-script', ownerProvisionLimit, async (req, res) => {
+    try {
+        const session = await sessions.getPreparationCredential({ sessionId: req.params.sessionId, ...ownerContext(req) });
+        const script = generateBootstrapScript({ sessionId: session.sessionId, preparationToken: session.preparationToken });
+        res.set('Cache-Control', 'no-store, private').set('Pragma', 'no-cache')
+            .json({ success: true, script, serialNumber: session.serialNumber, preparationVerified: session.preparationVerified });
+    } catch (error) {
+        logger.warn('Router preparation script request failed', {
+            requestId: req.requestId || null, sessionId: req.params.sessionId, ownerId: req.user?.id,
+            message: error.message
+        });
+        res.status(409).json({ success: false, message: 'This preparation step is no longer available; revoke the session and create a new one' });
+    }
+});
+
+router.get('/sessions/:sessionId/registration-script', ownerProvisionLimit, async (req, res) => {
+    try {
+        const session = await sessions.getRegistrationCredential({ sessionId: req.params.sessionId, ...ownerContext(req) });
+        const script = generateRegistrationScript({
+            sessionId: session.sessionId,
+            registrationSecret: session.registrationSecret,
+            expectedSerial: session.serialNumber
+        });
+        res.set('Cache-Control', 'no-store, private').set('Pragma', 'no-cache')
+            .json({ success: true, script, sessionId: session.sessionId, serialNumber: session.serialNumber });
+    } catch (error) {
+        logger.warn('Router registration step requested before preparation was verified', {
+            requestId: req.requestId || null, sessionId: req.params.sessionId, ownerId: req.user?.id,
+            message: error.message
+        });
+        res.status(409).json({ success: false, message: 'Complete and verify Step 1 before requesting Step 2' });
+    }
+});
+
+router.get('/sessions/:sessionId/verification', async (req, res) => {
+    try {
+        const verification = await sessions.getRegistrationVerification({ sessionId: req.params.sessionId, ...ownerContext(req) });
+        return res.set('Cache-Control', 'no-store, private').json({ success: true, verification });
+    } catch (error) {
+        const status = error.message === 'Enrollment session not found' ? 404 : 500;
+        logger.error('Router registration verification lookup failed', {
+            requestId: req.requestId || null, sessionId: req.params.sessionId,
+            ownerId: req.user?.id, message: error.message
+        });
+        return res.status(status).json({ success: false, message: 'Unable to verify router registration' });
+    }
+});
+
+router.get('/sessions/:sessionId/pending-script', ownerProvisionLimit, async (req, res) => {
+    try {
+        const verification = await sessions.getRegistrationVerification({ sessionId: req.params.sessionId, ...ownerContext(req) });
+        if (!verification.registration_verified || !['pending', 'configuring'].includes(verification.setup_status)) return res.status(409).json({ success: false, message: 'Pending router recovery is unavailable for this state' });
+        const credentialSet = await credentials.getRouterCredentialSet(verification.router_id);
+        if (!credentialSet) return res.status(409).json({ success: false, message: 'Router credentials are unavailable; revoke and re-enroll the router' });
+        const script = generateWaitScript({
+            routerID: verification.router_id,
+            routerName: verification.router_name || verification.router_id,
+            assignedIp: verification.wireguard_ip || '',
+            credentials: credentialSet
+        });
+        res.set('Cache-Control', 'no-store, private').set('Pragma', 'no-cache')
+            .json({ success: true, script, routerId: verification.router_id });
+    } catch (error) {
+        logger.error('Pending router script recovery failed', {
+            requestId: req.requestId || null, sessionId: req.params.sessionId, ownerId: req.user?.id, message: error.message
+        });
+        res.status(500).json({ success: false, message: 'Unable to recover the pending router script' });
     }
 });
 

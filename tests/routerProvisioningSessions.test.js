@@ -1,4 +1,5 @@
 jest.mock('../config/database', () => ({ execute: jest.fn(), getConnection: jest.fn() }));
+jest.mock('../utils/encryption', () => ({ encrypt: value => `enc:${value}`, decrypt: value => String(value).slice(4) }));
 
 const db = require('../config/database');
 const sessions = require('../services/routerProvisioningSessions');
@@ -14,6 +15,7 @@ function connectionFor(state) {
                 expect(sql).toMatch(/state = 'issued'/);
                 expect(sql).toMatch(/revoked_at IS NULL/);
                 expect(sql).toMatch(/expires_at > NOW\(\)/);
+                expect(sql).toMatch(/preparation_verified_at IS NOT NULL/);
                 if (state.consumed) return [[], []];
                 state.consumed = true;
                 return [[{
@@ -32,20 +34,50 @@ describe('owner-issued provisioning session primitives', () => {
         const connection = connectionFor({ consumed: false });
         db.getConnection.mockResolvedValue(connection);
         const result = await sessions.createSession({ ownerId: 7, serialNumber: 'serial-123' });
-        expect(result.secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+        expect(result.preparationToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
         expect(result.sessionId).toMatch(/^[0-9a-f-]{36}$/i);
         const insert = connection.execute.mock.calls.find(([sql]) => /INSERT INTO router_provisioning_sessions/.test(sql));
         expect(insert).toBeDefined();
-        expect(insert[1][4]).toBe(sessions.hashToken(result.secret));
-        expect(insert[1][4]).not.toBe(result.secret);
+        expect(insert[1][4]).toMatch(/^[0-9a-f]{64}$/);
+        expect(insert[1][7]).toBe(sessions.hashToken(result.preparationToken));
+        expect(insert[1][7]).not.toBe(result.preparationToken);
         expect(result.expiresAt.getTime() - result.createdAt.getTime()).toBeGreaterThanOrEqual(SESSION_TTL_MINIMUM);
+    });
+
+    test('preparation is verified against the stored target serial and minimum RouterOS version', async () => {
+        db.execute.mockResolvedValueOnce([[{
+            session_id: '123e4567-e89b-42d3-a456-426614174000',
+            target_serial_normalized: 'SERIAL123', preparation_verified_at: new Date('2026-12-06T00:00:00Z')
+        }]]);
+        const result = await sessions.verifyPreparation({
+            sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
+            serialNumber: 'SERIAL123', identity: 'Shop', model: 'RB5009', firmwareVersion: '7.19.1', routerOsVersion: '7.19.1'
+        });
+        expect(result.serialNumber).toBe('SERIAL123');
+        expect(db.execute.mock.calls[0][0]).toContain("state = 'issued'");
+        expect(db.execute.mock.calls[0][0]).toContain('expires_at > NOW()');
+        expect(db.execute.mock.calls[0][0]).toContain('preparation_token_hash = ?');
+        expect(db.execute.mock.calls[0][1][6]).toBe(sessions.hashToken('p'.repeat(43)));
+    });
+
+    test('rejects unsupported RouterOS versions and mismatched/expired sessions without recording preparation', async () => {
+        await expect(sessions.verifyPreparation({
+            sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
+            serialNumber: 'SERIAL123', routerOsVersion: '7.18.2'
+        })).rejects.toMatchObject({ code: 'HB_ROUTEROS_VERSION_UNSUPPORTED' });
+        db.execute.mockResolvedValueOnce([[]]);
+        await expect(sessions.verifyPreparation({
+            sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
+            serialNumber: 'WRONG-SERIAL', routerOsVersion: '7.19.1'
+        })).rejects.toThrow(/invalid, expired, revoked, or already used/);
+        expect(db.execute).toHaveBeenCalledTimes(1);
     });
 
     test('only one of two concurrent consumers succeeds; replay is rejected', async () => {
         const state = { consumed: false };
         db.getConnection.mockImplementation(async () => connectionFor(state));
-        const work = jest.fn(async () => ({ router: { router_id: 'HB-SERIAL123' } }));
-        const request = { secret: 'x'.repeat(43), serialNumber: 'SERIAL123' };
+        const work = jest.fn(async () => ({ router: { router_id: 'HB-SERIAL123', setup_status: 'pending' }, created: false }));
+        const request = { secret: 'x'.repeat(43), serialNumber: 'SERIAL123', sessionId: '123e4567-e89b-42d3-a456-426614174000' };
         const results = await Promise.allSettled([
             sessions.withConsumedSession(request, work),
             sessions.withConsumedSession(request, work)
@@ -56,9 +88,9 @@ describe('owner-issued provisioning session primitives', () => {
     });
 
     test('refuses blank identity and weak credential inputs before database access', async () => {
-        await expect(sessions.withConsumedSession({ secret: 'short', serialNumber: 'SERIAL123' }, async () => ({})))
+        await expect(sessions.withConsumedSession({ secret: 'short', serialNumber: 'SERIAL123', sessionId: '123e4567-e89b-42d3-a456-426614174000' }, async () => ({})))
             .rejects.toThrow(/invalid, expired, revoked, or already used/);
-        await expect(sessions.withConsumedSession({ secret: 'x'.repeat(43), serialNumber: ' ' }, async () => ({})))
+        await expect(sessions.withConsumedSession({ secret: 'x'.repeat(43), serialNumber: ' ', sessionId: '123e4567-e89b-42d3-a456-426614174000' }, async () => ({})))
             .rejects.toThrow(/serial number is required/);
         expect(db.getConnection).not.toHaveBeenCalled();
     });

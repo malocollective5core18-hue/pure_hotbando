@@ -471,6 +471,7 @@ class WireGuardService {
                         wgIp: p.wireguard_ip,
                         publicKey: p.wireguard_public_key,
                         status: peerIsOnline ? 'online' : (hasHandshakeData ? 'offline' : p.status),
+                        lastHandshakeAt: handshake > 0 ? new Date(handshake * 1000).toISOString() : null,
                         lastSeen: handshake > 0
                             ? new Date(handshake * 1000).toISOString()
                             : (activeBySinglePeerCount && observedAt ? new Date(observedAt * 1000).toISOString() : p.last_seen)

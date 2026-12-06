@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const db = require('../config/database');
 const { normalizeSerial } = require('../utils/routerIdentity');
 const logger = require('../utils/logger');
+const { encrypt, decrypt } = require('../utils/encryption');
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const GENERIC_INVALID_SESSION = 'Provisioning credential is invalid, expired, revoked, or already used';
@@ -27,6 +28,7 @@ async function createSession({ ownerId, serialNumber, routerId = null, requestId
     const serial = validateTargetSerial(serialNumber);
     const sessionId = crypto.randomUUID();
     const secret = crypto.randomBytes(32).toString('base64url');
+    const preparationToken = crypto.randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
     let connection;
     let operation = 'acquire_database_connection';
@@ -79,13 +81,14 @@ async function createSession({ ownerId, serialNumber, routerId = null, requestId
         operation = 'insert_provisioning_session';
         await connection.execute(
             `INSERT INTO router_provisioning_sessions
-             (session_id, owner_user_id, target_router_id, target_serial_normalized, secret_hash, state, expires_at)
-             VALUES (?, ?, ?, ?, ?, 'issued', ?) RETURNING session_id`,
-            [sessionId, owner, targetRouterId, serial, hashToken(secret), expiresAt]
+             (session_id, owner_user_id, target_router_id, target_serial_normalized, secret_hash, secret_encrypted, preparation_token_encrypted,
+              preparation_token_hash, state, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?) RETURNING session_id`,
+            [sessionId, owner, targetRouterId, serial, hashToken(secret), encrypt(secret), encrypt(preparationToken), hashToken(preparationToken), expiresAt]
         );
         operation = 'commit_transaction';
         await connection.commit();
-        return { sessionId, secret, serialNumber: serial, routerId: targetRouterId, createdAt: new Date(), expiresAt };
+        return { sessionId, preparationToken, serialNumber: serial, routerId: targetRouterId, createdAt: new Date(), expiresAt };
     } catch (error) {
         error.operation = error.operation || operation;
         logger.error('Router enrollment session service failed', {
@@ -115,9 +118,9 @@ async function createSession({ ownerId, serialNumber, routerId = null, requestId
     }
 }
 
-async function withConsumedSession({ secret, serialNumber, routerId = null }, work) {
+async function withConsumedSession({ secret, serialNumber, routerId = null, sessionId }, work) {
     const serial = validateTargetSerial(serialNumber);
-    if (typeof secret !== 'string' || secret.length < 40 || secret.length > 128) {
+    if (typeof secret !== 'string' || secret.length < 40 || secret.length > 128 || !/^[0-9a-f-]{36}$/i.test(String(sessionId || ''))) {
         throw new Error(GENERIC_INVALID_SESSION);
     }
     const connection = await db.getConnection();
@@ -127,21 +130,30 @@ async function withConsumedSession({ secret, serialNumber, routerId = null }, wo
             `WITH consumed AS (
                  UPDATE router_provisioning_sessions
                  SET state = 'consumed', consumed_at = NOW()
-                 WHERE secret_hash = ? AND target_serial_normalized = ? AND state = 'issued'
-                   AND revoked_at IS NULL AND expires_at > NOW()
+                 WHERE secret_hash = ? AND session_id = ? AND target_serial_normalized = ? AND state = 'issued'
+                   AND revoked_at IS NULL AND expires_at > NOW() AND preparation_verified_at IS NOT NULL
                    AND (target_router_id IS NULL OR target_router_id = ?)
                  RETURNING session_id, owner_user_id, target_router_id, target_serial_normalized
              ) SELECT * FROM consumed`,
-            [hashToken(secret), serial, routerId]
+            [hashToken(secret), sessionId, serial, routerId]
         );
         const session = rows[0];
         if (!session) throw new Error(GENERIC_INVALID_SESSION);
         const result = await work({ connection, session });
+        if (!result?.router?.router_id || result.router.setup_status !== 'pending') {
+            throw new Error('Router registration did not finish in pending state');
+        }
         await connection.execute(
-            'UPDATE router_provisioning_sessions SET router_id = ? WHERE session_id = ?',
+            'UPDATE router_provisioning_sessions SET router_id = ?, registration_received_at = NOW(), registration_verified_at = NOW() WHERE session_id = ?',
             [result.router.router_id, session.session_id]
         );
         await connection.commit();
+        logger.info(result.created ? 'Router enrollment created router record' : 'Router enrollment reused router record', {
+            sessionId: session.session_id, routerId: result.router.router_id, routerSerial: serial
+        });
+        logger.info('Router enrollment credential consumed exactly once', {
+            sessionId: session.session_id, routerId: result.router.router_id, routerSerial: serial
+        });
         return result;
     } catch (error) {
         try { await connection.rollback(); } catch (_) {}
@@ -149,6 +161,97 @@ async function withConsumedSession({ secret, serialNumber, routerId = null }, wo
     } finally {
         connection.release();
     }
+}
+
+async function verifyPreparation({ sessionId, preparationToken, serialNumber, identity, model, firmwareVersion, routerOsVersion }) {
+    if (!/^[0-9a-f-]{36}$/i.test(String(sessionId || '')) || typeof preparationToken !== 'string' || preparationToken.length < 32) {
+        throw new Error(GENERIC_INVALID_SESSION);
+    }
+    const serial = validateTargetSerial(serialNumber);
+    const version = String(routerOsVersion || '').trim();
+    const versionMatch = version.match(/^(\d+)\.(\d+)/);
+    if (!versionMatch || Number(versionMatch[1]) < 7 || (Number(versionMatch[1]) === 7 && Number(versionMatch[2]) < 19)) {
+        const error = new Error('RouterOS 7.19 or newer is required for certificate-verified enrollment');
+        error.code = 'HB_ROUTEROS_VERSION_UNSUPPORTED';
+        throw error;
+    }
+    const safeValue = (value, max) => String(value || '').trim().slice(0, max) || null;
+    const [updated] = await db.execute(
+        `UPDATE router_provisioning_sessions
+         SET preparation_verified_at = COALESCE(preparation_verified_at, NOW()),
+             preparation_serial_normalized = COALESCE(preparation_serial_normalized, ?),
+             preparation_identity = COALESCE(preparation_identity, ?), preparation_model = COALESCE(preparation_model, ?),
+             preparation_firmware_version = COALESCE(preparation_firmware_version, ?),
+             preparation_routeros_version = COALESCE(preparation_routeros_version, ?)
+         WHERE session_id = ? AND preparation_token_hash = ? AND target_serial_normalized = ?
+           AND state = 'issued' AND revoked_at IS NULL AND expires_at > NOW()
+           AND (preparation_verified_at IS NULL OR preparation_serial_normalized = ?)
+         RETURNING session_id, target_serial_normalized, preparation_verified_at`,
+        [serial, safeValue(identity, 255), safeValue(model, 255), safeValue(firmwareVersion, 100),
+            version.slice(0, 100), sessionId, hashToken(preparationToken), serial, serial]
+    );
+    if (!updated?.length) throw new Error(GENERIC_INVALID_SESSION);
+    logger.info('Router preparation verified', {
+        sessionId, routerSerial: serial, routerOsVersion: version.slice(0, 100)
+    });
+    return { sessionId, serialNumber: serial, verifiedAt: updated[0].preparation_verified_at };
+}
+
+async function getPreparationCredential({ sessionId, ownerId, isSuperAdmin = false }) {
+    const owner = validOwnerId(ownerId);
+    const [rows] = await db.execute(
+        `SELECT session_id, preparation_token_encrypted, preparation_verified_at, target_serial_normalized, state, expires_at
+         FROM router_provisioning_sessions WHERE session_id = ? AND (? = TRUE OR owner_user_id = ?)
+           AND state = 'issued' AND expires_at > NOW() AND revoked_at IS NULL`,
+        [sessionId, !!isSuperAdmin, owner]
+    );
+    const session = rows[0];
+    if (!session?.preparation_token_encrypted) throw new Error(GENERIC_INVALID_SESSION);
+    return {
+        sessionId: session.session_id, serialNumber: session.target_serial_normalized,
+        preparationToken: decrypt(session.preparation_token_encrypted),
+        preparationVerified: !!session.preparation_verified_at
+    };
+}
+
+async function getRegistrationCredential({ sessionId, ownerId, isSuperAdmin = false }) {
+    const owner = validOwnerId(ownerId);
+    const [rows] = await db.execute(
+        `SELECT session_id, owner_user_id, target_serial_normalized, secret_encrypted,
+                preparation_verified_at, state, expires_at
+         FROM router_provisioning_sessions
+         WHERE session_id = ? AND (? = TRUE OR owner_user_id = ?)
+           AND state = 'issued' AND expires_at > NOW() AND revoked_at IS NULL
+           AND preparation_verified_at IS NOT NULL`,
+        [sessionId, !!isSuperAdmin, owner]
+    );
+    const session = rows[0];
+    if (!session?.secret_encrypted) throw new Error(GENERIC_INVALID_SESSION);
+    return {
+        sessionId: session.session_id,
+        serialNumber: session.target_serial_normalized,
+        registrationSecret: decrypt(session.secret_encrypted)
+    };
+}
+
+async function getRegistrationVerification({ sessionId, ownerId, isSuperAdmin = false }) {
+    const owner = validOwnerId(ownerId);
+    const [rows] = await db.execute(
+        `SELECT s.session_id, s.target_serial_normalized, s.state, s.created_at, s.expires_at,
+                s.preparation_verified_at, s.registration_received_at, s.registration_verified_at, s.consumed_at, s.router_id,
+                m.router_name, m.serial_number, m.model, m.firmware_version, m.setup_status,
+                m.status AS router_status, m.last_seen, m.last_heartbeat_at, m.wireguard_ip
+         FROM router_provisioning_sessions s
+         LEFT JOIN mikrotiks m ON m.router_id = s.router_id
+         WHERE s.session_id = ? AND (? = TRUE OR s.owner_user_id = ?)`,
+        [sessionId, !!isSuperAdmin, owner]
+    );
+    const row = rows[0];
+    if (!row) throw new Error('Enrollment session not found');
+    const serialMatches = !!row.serial_number && normalizeSerial(row.serial_number) === row.target_serial_normalized;
+    const registrationVerified = row.state === 'consumed' && !!row.consumed_at && !!row.registration_verified_at &&
+        !!row.router_id && serialMatches;
+    return { ...row, registration_verified: registrationVerified };
 }
 
 async function markSessionFailed(sessionId) {
@@ -164,7 +267,8 @@ async function listSessions({ ownerId, isSuperAdmin = false, limit = 50 }) {
     const [rows] = await db.execute(
         `SELECT session_id, owner_user_id, target_router_id, target_serial_normalized,
                 CASE WHEN state = 'issued' AND expires_at <= NOW() THEN 'expired' ELSE state END AS state,
-                created_at, expires_at, consumed_at, revoked_at, failed_at, router_id
+                created_at, expires_at, consumed_at, revoked_at, failed_at, router_id,
+                preparation_verified_at, preparation_identity, preparation_model, preparation_routeros_version, registration_received_at, registration_verified_at
          FROM router_provisioning_sessions
          WHERE (? = TRUE OR owner_user_id = ?)
          ORDER BY created_at DESC LIMIT ?`, [!!isSuperAdmin, owner, max]
@@ -185,6 +289,10 @@ async function revokeSession({ sessionId, ownerId, isSuperAdmin = false }) {
 module.exports = {
     createSession,
     withConsumedSession,
+    verifyPreparation,
+    getRegistrationCredential,
+    getPreparationCredential,
+    getRegistrationVerification,
     markSessionFailed,
     listSessions,
     revokeSession,

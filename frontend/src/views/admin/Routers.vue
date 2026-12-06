@@ -219,31 +219,86 @@
     <!-- ===================== SITE SETUP TAB ===================== -->
     <template v-if="activeTab === 'sitesetup'">
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div class="section-card lg:col-span-2">
-          <div class="section-header"><h3 class="section-title"><i class="fas fa-satellite-dish" style="color: #FF7A30"></i> Plug in a new router</h3></div>
-          <div class="section-body space-y-2">
-            <p class="text-xs" style="color: #9ca3af">Generate a short-lived credential for the physical router. Its serial number is checked by the router and server before enrollment.</p>
-            <label class="block text-xs" style="color: #9ca3af">RouterBOARD serial number
-              <input v-model.trim="enrollmentSerial" class="form-input mt-1 w-full" autocomplete="off" placeholder="Enter the serial printed on the router" :disabled="!!issuedSecret" />
-            </label>
-            <div class="flex gap-2 flex-wrap">
-              <button @click="createEnrollment" :disabled="creatingEnrollment || !enrollmentSerial || !!issuedSecret" class="btn btn-primary btn-sm">
-                <i class="fas mr-1" :class="creatingEnrollment ? 'fa-spinner fa-spin' : 'fa-key'"></i> Generate one-time secret
+        <div class="lg:col-span-2 space-y-3">
+          <div class="section-card">
+            <div class="section-header"><h3 class="section-title"><i class="fas fa-satellite-dish" style="color: #FF7A30"></i> Start router enrollment</h3></div>
+            <div class="section-body space-y-3">
+              <p class="text-xs" style="color: #9ca3af">Enrollment is split into independent scripts. Each next step stays locked until the server verifies the prior step.</p>
+              <label class="block text-xs" style="color: #9ca3af">RouterBOARD serial number
+                <input v-model.trim="enrollmentSerial" class="form-input mt-1 w-full" autocomplete="off" placeholder="Enter the serial printed on the router" :disabled="!!activeEnrollment" />
+              </label>
+              <button @click="createEnrollment" :disabled="creatingEnrollment || !enrollmentSerial || !!activeEnrollment" class="btn btn-primary btn-sm">
+                <i class="fas mr-1" :class="creatingEnrollment ? 'fa-spinner fa-spin' : 'fa-key'"></i> Create enrollment session
               </button>
-              <button v-if="issuedSecret" @click="copyEnrollmentSecret" class="btn btn-secondary btn-sm"><i class="fas fa-copy mr-1"></i> Copy secret</button>
-              <button v-if="bootstrapScript" @click="copyBootstrap" class="btn btn-secondary btn-sm"><i class="fas fa-file-code mr-1"></i> Copy bootstrap</button>
-              <button v-if="bootstrapScript" @click="downloadBootstrap" class="btn btn-secondary btn-sm"><i class="fas fa-download mr-1"></i> Download .rsc</button>
+              <button v-if="activeEnrollment" @click="closeActiveEnrollment" class="btn btn-secondary btn-sm ml-2">Close steps</button>
+              <div v-if="activeEnrollment" class="text-xs" style="color: #9ca3af">
+                Session {{ activeEnrollment.sessionId }} · router {{ activeEnrollment.serialNumber }} · expires {{ formatDate(activeEnrollment.expiresAt) }}
+              </div>
             </div>
-            <div v-if="issuedSecret" class="rounded-xl p-3 space-y-2" style="background: #0a0a0f; border: 1px solid var(--border)">
-              <p class="text-xs" style="color: #fbbf24">Shown once in this browser session. Copy the secret or bootstrap now; it is not saved in browser storage.</p>
-              <p class="text-xs" style="color: #93c5fd">Run on RouterOS 7.19 or newer. Paste the entire copied script in one operation so its variables stay in scope, or download the .rsc file and import it. Do not execute the script one line at a time.</p>
-              <div class="text-xs" style="color: #9ca3af">Router {{ issuedSession?.serialNumber }} · created {{ formatDate(issuedSession?.createdAt) }} · expires {{ formatDate(issuedSession?.expiresAt) }} ({{ countdown(issuedSession?.expiresAt) }} remaining)</div>
-              <code class="block break-all select-all text-xs text-white">{{ issuedSecret }}</code>
-              <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background: #111118; border: 1px solid var(--border); color: #9ca3af">{{ bootstrapScript }}</pre>
-              <button @click="clearIssuedSecret" class="btn btn-secondary btn-sm">Clear secret from this page</button>
+          </div>
+
+          <div v-if="activeEnrollment" class="section-card">
+            <div class="section-header">
+              <h3 class="section-title">STEP 1 - Router preparation</h3>
+              <span class="text-xs" :style="preparationVerified ? 'color:#34d399' : 'color:#fbbf24'">{{ preparationVerified ? 'SERVER VERIFIED' : preparationReported ? 'AWAITING SERVER VERIFICATION' : 'NOT VERIFIED' }}</span>
             </div>
-            <div class="text-xs" style="color: #6b7280">
-              Connect WAN and power, open <span class="font-mono text-white">http://192.168.88.1</span>, then paste the copied bootstrap into WebFig → Terminal. The router stays PENDING until an admin explicitly presses Connect.
+            <div class="section-body space-y-2">
+              <p class="text-xs" style="color:#9ca3af">Read-only check of the physical serial, identity, model, RouterOS version, DNS and verified HTTPS. It does not change WAN, LAN, firewall, DHCP, WireGuard or scheduler settings.</p>
+              <p class="text-xs" style="color:#93c5fd">Requires RouterOS 7.19 or newer and working DNS/internet. Download the .rsc file and import it in WebFig when possible; the script is short and also supports one-step paste.</p>
+              <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background:#111118;border:1px solid var(--border);color:#9ca3af">{{ preparationScript }}</pre>
+              <div class="flex gap-2 flex-wrap">
+                <button @click="copyEnrollmentScript(preparationScript, 'Step 1')" class="btn btn-secondary btn-sm">Copy Script</button>
+                <button @click="downloadEnrollmentScript(preparationScript, 'hotbando-step-1-preparation.rsc')" class="btn btn-secondary btn-sm">Download .rsc</button>
+                <button @click="markPreparationExecuted" class="btn btn-secondary btn-sm">Mark as Executed</button>
+                <button @click="refreshEnrollmentVerification" class="btn btn-primary btn-sm">Check Verification</button>
+              </div>
+              <p v-if="preparationReported && !preparationVerified" class="text-xs" style="color:#fbbf24">Your click is only a report. The server unlocks Step 2 only after the router POST verifies.</p>
+            </div>
+          </div>
+
+          <div v-if="preparationVerified" class="section-card">
+            <div class="section-header">
+              <h3 class="section-title">STEP 2 - Server registration</h3>
+              <span class="text-xs" :style="registrationVerified ? 'color:#34d399' : 'color:#fbbf24'">{{ registrationVerified ? 'SERVER VERIFIED' : registrationReported ? 'CHECKING SERVER' : 'READY' }}</span>
+            </div>
+            <div class="section-body space-y-2">
+              <p class="text-xs" style="color:#9ca3af">This independent script reads the physical serial again and sends the one-time credential only in a certificate-verified HTTPS POST body. It prints no credential and imports only the server's pending-only router script after receiving the ASCII success marker.</p>
+              <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background:#111118;border:1px solid var(--border);color:#9ca3af">{{ registrationScript }}</pre>
+              <div class="flex gap-2 flex-wrap">
+                <button @click="copyEnrollmentScript(registrationScript, 'Step 2')" class="btn btn-secondary btn-sm">Copy Script</button>
+                <button @click="downloadEnrollmentScript(registrationScript, 'hotbando-step-2-registration.rsc')" class="btn btn-secondary btn-sm">Download .rsc</button>
+                <button @click="markRegistrationExecuted" class="btn btn-secondary btn-sm">Mark as Executed</button>
+                <button @click="refreshEnrollmentVerification" class="btn btn-primary btn-sm">Verify Registration</button>
+              </div>
+              <p v-if="registrationError" class="text-xs" style="color:#f87171">{{ registrationError }}</p>
+            </div>
+          </div>
+
+          <div v-if="preparationVerified && registrationScript" class="section-card">
+            <div class="section-header"><h3 class="section-title">STEP 3 - Registration verification</h3><span class="text-xs" :style="registrationVerified ? 'color:#34d399' : 'color:#fbbf24'">{{ registrationVerified ? 'VERIFIED' : 'WAITING FOR SERVER' }}</span></div>
+            <div class="section-body space-y-2">
+              <p class="text-xs" style="color:#9ca3af">The server confirms the credential was consumed once, the serial matches, and the router row was committed pending. “Mark as Executed” does not count as verification.</p>
+              <div class="text-xs text-white">{{ registrationVerified ? (enrollmentVerification?.router_name || enrollmentVerification?.router_id) : 'No committed registration found' }} · {{ enrollmentVerification?.serial_number || activeEnrollment?.serialNumber }} · {{ enrollmentVerification?.setup_status || activeEnrollment?.sessionId }}</div>
+              <button v-if="!registrationVerified" @click="refreshEnrollmentVerification" class="btn btn-primary btn-sm">Check registration status</button>
+            </div>
+          </div>
+
+          <div v-if="registrationVerified" class="section-card">
+            <div class="section-header"><h3 class="section-title">STEP 4 - Owner approval and provisioning</h3><span class="text-xs" style="color:#fbbf24">OWNER APPROVAL REQUIRED</span></div>
+            <div class="section-body space-y-2 text-xs">
+              <div>Router: <span class="text-white">{{ enrollmentVerification?.router_name || enrollmentVerification?.router_id }}</span></div>
+              <div>Serial: <span class="text-white">{{ enrollmentVerification?.serial_number }}</span></div>
+              <div>Registration: <span class="text-white">{{ enrollmentVerification?.registration_verified ? 'Verified' : 'Not verified' }}</span></div>
+              <div>Owner approval: <span class="text-white">{{ enrollmentVerification?.setup_status === 'pending' ? 'Pending' : ['configuring', 'configured'].includes(enrollmentVerification?.setup_status) ? 'Approved' : 'Not verified' }}</span></div>
+              <div>Provisioning: <span class="text-white">{{ enrollmentVerification?.setup_status === 'configuring' ? 'In progress' : enrollmentVerification?.setup_status === 'configured' ? 'Configured' : enrollmentVerification?.setup_status === 'failed' ? 'Failed' : enrollmentVerification?.setup_status || 'Not started' }}</span></div>
+              <div>Last heartbeat: <span class="text-white">{{ formatDate(enrollmentVerification?.last_heartbeat_at) }}</span></div>
+              <div>Last successful WireGuard handshake: <span class="text-white">{{ formatDate(enrolledRouter?.last_handshake) }}</span></div>
+              <div>Operational connectivity: <span class="text-white">{{ enrolledRouter?.status === 'online' ? 'Verified by router API or live WireGuard handshake' : 'Not verified' }}</span></div>
+              <div class="flex gap-2 flex-wrap mt-2">
+                <button v-if="enrollmentVerification?.setup_status === 'pending'" @click="connectRouter(enrolledRouter || enrollmentVerification)" class="btn btn-primary btn-sm">Approve and provision</button>
+                <button @click="recoverPendingScript" class="btn btn-secondary btn-sm">Download pending router script</button>
+                <button @click="refreshEnrollmentVerification" class="btn btn-secondary btn-sm">Refresh state</button>
+              </div>
             </div>
           </div>
         </div>
@@ -285,7 +340,10 @@
               <div class="text-white font-mono">{{ session.target_serial_normalized }} · {{ session.state.toUpperCase() }}</div>
               <div style="color: #9ca3af">Created {{ formatDate(session.created_at) }} · expires {{ formatDate(session.expires_at) }}</div>
             </div>
-            <button v-if="session.state === 'issued'" @click="revokeProvisioningSession(session)" class="btn btn-secondary btn-sm">Revoke</button>
+            <div class="flex gap-2">
+              <button @click="resumeEnrollment(session)" class="btn btn-secondary btn-sm">Open steps</button>
+              <button v-if="session.state === 'issued'" @click="revokeProvisioningSession(session)" class="btn btn-secondary btn-sm">Revoke</button>
+            </div>
           </div>
           <p v-if="!provisioningSessions.length" class="text-xs" style="color: #6b7280">No provisioning sessions have been created.</p>
         </div>
@@ -667,10 +725,6 @@ onMounted(async () => {
   liveRefreshTimer = window.setInterval(() => loadRouters(), 60000)
   enrollmentExpiryTimer = window.setInterval(() => {
     currentTime.value = Date.now()
-    if (issuedSecret.value && issuedSession.value && new Date(issuedSession.value.expiresAt).getTime() <= currentTime.value) {
-      clearIssuedSecret()
-      showToast('The one-time provisioning secret expired. Generate a new one to continue.', 'error')
-    }
     if (rotationScript.value && rotationExpiresAt.value && new Date(rotationExpiresAt.value).getTime() <= currentTime.value) {
       rotationScript.value = ''
       rotationExpiresAt.value = null
@@ -682,8 +736,8 @@ onMounted(async () => {
 onUnmounted(() => {
   window.clearInterval(liveRefreshTimer)
   window.clearInterval(enrollmentExpiryTimer)
-  issuedSecret.value = ''
-  bootstrapScript.value = ''
+  preparationScript.value = ''
+  registrationScript.value = ''
   rotationScript.value = ''
 })
 
@@ -708,6 +762,7 @@ async function loadRouters() {
         cpu_load: current.apiReachable ? Number(current.cpu || 0) : null,
         memory_usage: current.apiReachable ? Number(current.memory || 0) : null,
         live_checked_at: new Date().toISOString(),
+        last_handshake: current.lastHandshakeAt || null,
       } : router
     })
   }
@@ -934,11 +989,15 @@ function startWireGuardConfig() {
   })
 }
 
-// ── Site setup ──
-const bootstrapScript = ref('')
+// ── Multi-step site enrollment ──
 const enrollmentSerial = ref('')
-const issuedSecret = ref('')
-const issuedSession = ref(null)
+const activeEnrollment = ref(null)
+const preparationScript = ref('')
+const registrationScript = ref('')
+const preparationReported = ref(false)
+const registrationReported = ref(false)
+const enrollmentVerification = ref(null)
+const registrationError = ref('')
 const creatingEnrollment = ref(false)
 const provisioningSessions = ref([])
 const rotatingCredentials = ref(false)
@@ -946,11 +1005,11 @@ const rotationScript = ref('')
 const rotationRouterId = ref('')
 const rotationExpiresAt = ref(null)
 const pendingRouters = computed(() => routers.value.filter(r => r.setup_status === 'pending'))
+const preparationVerified = computed(() => !!enrollmentVerification.value?.preparation_verified_at)
+const registrationVerified = computed(() => enrollmentVerification.value?.registration_verified === true)
+const enrolledRouter = computed(() => routers.value.find(r => String(r.router_id) === String(enrollmentVerification.value?.router_id)) || null)
 
-function formatDate(value) {
-  return value ? new Date(value).toLocaleString() : 'unknown'
-}
-
+function formatDate(value) { return value ? new Date(value).toLocaleString() : 'Not yet observed' }
 function countdown(value) {
   if (!value) return 'unknown'
   const seconds = Math.max(0, Math.ceil((new Date(value).getTime() - currentTime.value) / 1000))
@@ -967,49 +1026,118 @@ async function loadProvisioningSessions() {
 async function createEnrollment() {
   if (creatingEnrollment.value || !enrollmentSerial.value) return
   creatingEnrollment.value = true
-  bootstrapScript.value = ''
-  issuedSecret.value = ''
-  issuedSession.value = null
+  activeEnrollment.value = null
+  preparationScript.value = ''
+  registrationScript.value = ''
+  enrollmentVerification.value = null
+  preparationReported.value = false
+  registrationReported.value = false
+  registrationError.value = ''
   try {
     const result = await adminPost('/router-provisioning/sessions', { serialNumber: enrollmentSerial.value })
-    issuedSecret.value = result.secret
-    issuedSession.value = result.session
-    bootstrapScript.value = result.bootstrapScript
+    activeEnrollment.value = { ...result.session, state: 'issued' }
+    preparationScript.value = result.preparationScript
     await loadProvisioningSessions()
-    showToast('One-time credential created. Copy it before closing this page.', 'success')
+    showToast('Step 1 is ready. No router configuration has been changed.', 'success')
   } catch (e) {
-    showToast(e.response?.data?.message || 'Failed to generate provisioning secret', 'error')
-  } finally {
-    creatingEnrollment.value = false
+    showToast(e.response?.data?.message || 'Failed to create enrollment session', 'error')
+  } finally { creatingEnrollment.value = false }
+}
+
+async function resumeEnrollment(session) {
+  activeEnrollment.value = {
+    sessionId: session.session_id, serialNumber: session.target_serial_normalized,
+    expiresAt: session.expires_at, state: session.state
   }
-}
-
-async function copyEnrollmentSecret() {
-  try { await navigator.clipboard.writeText(issuedSecret.value); showToast('One-time secret copied', 'success') }
-  catch (e) { showToast('Copy failed — select the secret manually', 'error') }
-}
-
-function clearIssuedSecret() {
-  issuedSecret.value = ''
-  issuedSession.value = null
-  bootstrapScript.value = ''
-}
-
-async function copyBootstrap() {
+  enrollmentSerial.value = session.target_serial_normalized
+  registrationScript.value = ''
+  enrollmentVerification.value = null
   try {
-    await navigator.clipboard.writeText(bootstrapScript.value)
-    showToast('Script copied — paste the entire block at once in WebFig Terminal', 'success')
+    const step = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(session.session_id)}/preparation-script`)
+    preparationScript.value = step.script || ''
+  } catch (e) { preparationScript.value = '' }
+  await refreshEnrollmentVerification()
+}
+
+async function refreshEnrollmentVerification() {
+  if (!activeEnrollment.value?.sessionId) return
+  registrationError.value = ''
+  try {
+    const result = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/verification`)
+    enrollmentVerification.value = result.verification
+    if (result.verification?.preparation_verified_at && result.verification?.state === 'issued' && !registrationScript.value) {
+      const step = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/registration-script`)
+      registrationScript.value = step.script || ''
+    }
+    if (result.verification?.registration_verified) await loadRouters()
+    await loadProvisioningSessions()
   } catch (e) {
-    showToast('Copy failed — select the text manually', 'error')
+    registrationError.value = e.response?.data?.message || 'The server could not verify this step yet.'
   }
+}
+
+async function markPreparationExecuted() {
+  preparationReported.value = true
+  await refreshEnrollmentVerification()
+}
+
+async function markRegistrationExecuted() {
+  registrationReported.value = true
+  await refreshEnrollmentVerification()
+}
+
+async function copyEnrollmentScript(script, step) {
+  if (!script) return
+  try { await navigator.clipboard.writeText(script); showToast(`${step} script copied`, 'success') }
+  catch (e) { showToast('Copy failed; download the .rsc file instead', 'error') }
+}
+
+function downloadEnrollmentScript(script, filename) {
+  if (!script) return
+  const blob = new Blob([script], { type: 'text/plain' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+async function recoverPendingScript() {
+  if (!activeEnrollment.value?.sessionId) return
+  try {
+    const result = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/pending-script`)
+    downloadEnrollmentScript(result.script, 'hotbando-pending-router.rsc')
+    showToast('Pending-only script downloaded. Import it on the intended router.', 'success')
+  } catch (e) { showToast(e.response?.data?.message || 'Unable to recover pending router script', 'error') }
+}
+
+async function closeActiveEnrollment() {
+  if (!activeEnrollment.value) return
+  if (activeEnrollment.value.state === 'issued') {
+    try {
+      await adminPost(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/revoke`, {})
+      await loadProvisioningSessions()
+    } catch (e) { showToast('Could not revoke the active enrollment; it remains open', 'error'); return }
+  }
+  activeEnrollment.value = null
+  preparationScript.value = ''
+  registrationScript.value = ''
+  enrollmentVerification.value = null
+  preparationReported.value = false
+  registrationReported.value = false
 }
 
 async function revokeProvisioningSession(session) {
   try {
     await adminPost(`/router-provisioning/sessions/${encodeURIComponent(session.session_id)}/revoke`, {})
     await loadProvisioningSessions()
-    if (issuedSession.value?.sessionId === session.session_id) clearIssuedSecret()
-    showToast('Provisioning session revoked', 'success')
+    if (activeEnrollment.value?.sessionId === session.session_id) {
+      activeEnrollment.value = null
+      preparationScript.value = ''
+      registrationScript.value = ''
+    }
+    showToast('Enrollment session revoked', 'success')
   } catch (e) { showToast('Unable to revoke provisioning session', 'error') }
 }
 
@@ -1031,17 +1159,6 @@ async function rotateRouterCredentials(router) {
 async function copyRotationScript() {
   try { await navigator.clipboard.writeText(rotationScript.value); showToast('Rotation script copied', 'success') }
   catch (e) { showToast('Copy failed — select the script manually', 'error') }
-}
-
-function downloadBootstrap() {
-  if (!bootstrapScript.value) return
-  const blob = new Blob([bootstrapScript.value], { type: 'text/plain' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = 'hotbando-zero-touch.rsc'
-  a.click()
-  URL.revokeObjectURL(url)
 }
 
 // ── Fleet management ──

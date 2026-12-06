@@ -132,6 +132,7 @@ async function registerRouter(payload = {}) {
 
     return withConsumedSession({
         secret: payload.provisioningSecret,
+        sessionId: payload.sessionId,
         serialNumber: serial,
         routerId: payload.routerId || null
     }, async ({ connection, session }) => {
@@ -279,176 +280,133 @@ async function connectRouter(routerID, payload = {}) {
  * the site person pastes once into WebFig Terminal on the fresh router.
  * Everything after that is automatic (register → Connect → provision).
  */
-function generateBootstrapScript({ registrationSecret, expectedSerial, targetRouterId = '', sessionId = '' } = {}) {
-    if (typeof registrationSecret !== 'string' || registrationSecret.length < 40) {
-        throw new Error('A generated one-time provisioning secret is required');
-    }
-    if (!expectedSerial || !String(expectedSerial).trim()) throw new Error('The intended router serial number is required');
-    if (!/^[0-9a-f-]{36}$/i.test(sessionId)) throw new Error('A provisioning session ID is required');
-    const fileStem = `hb-enroll-${sessionId}`;
-    return `# HotBando one-time router enrollment
-# Server: ${PUBLIC_BASE_URL}
-# Intended serial: ${sanitize(expectedSerial)}
-# Session: ${sessionId}
-# Run only on the router whose serial the owner approved.
-
-:onerror hbEnrollmentError in={
-:local hbVersion [/system resource get version]
-:put ("RouterOS detected: " . $hbVersion)
-:local hbDot [:find $hbVersion "."]
-:if ([:typeof $hbDot] = "nil") do={ :error "Cannot parse RouterOS version; no changes were made" }
-:local hbMajor [:tonum [:pick $hbVersion 0 $hbDot]]
-:local hbMinorEnd [:find $hbVersion "." ($hbDot + 1)]
-:if ([:typeof $hbMinorEnd] = "nil") do={ :set hbMinorEnd [:len $hbVersion] }
-:local hbMinor [:tonum [:pick $hbVersion ($hbDot + 1) $hbMinorEnd]]
-:if (($hbMajor < 7) or ($hbMajor = 7 and $hbMinor < 19)) do={ :error "HotBando secure enrollment requires RouterOS 7.19 or newer; no changes were made" }
-:local hbShaProbe ""
-:set hbShaProbe [:convert "HotBando SHA-512 capability probe" transform=sha512]
-:if ([:len $hbShaProbe] != 128) do={ :error "RouterOS SHA-512 support is required; enrollment stopped before sending the credential" }
-:set hbShaProbe ""
-:local hbResolvedAddress [:resolve "${PUBLIC_HOSTNAME}"]
-
-:local hbSerial [/system routerboard get serial-number]
-:if ([:len $hbSerial] = 0) do={ :error "RouterBOARD serial is empty; enrollment stopped" }
-:local hbIdentity [/system identity get name]
-:local hbModel [/system resource get board-name]
-:local hbFirmware [/system resource get version]
-:local hbEnrollmentSecret "${sanitize(registrationSecret)}"
-:local hbExpectedSerial "${sanitize(expectedSerial)}"
-:local hbRouterId "${sanitize(targetRouterId)}"
-:local hbPostData ("secret=" . [:convert $hbEnrollmentSecret to=url] . "&serial=" . [:convert $hbSerial to=url] . "&expected_serial=" . [:convert $hbExpectedSerial to=url] . "&identity=" . [:convert $hbIdentity to=url] . "&model=" . [:convert $hbModel to=url] . "&firmware=" . [:convert $hbFirmware to=url] . "&router_id=" . [:convert $hbRouterId to=url])
-:local hbResponseFile "${fileStem}-response.rsc"
-:local hbVerifiedFile "${fileStem}-verified.rsc"
-:local hbAccepted false
-:for hbAttempt from=1 to=3 do={
-  :do { /file remove [find name=$hbResponseFile] } on-error={}
-  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-  :local hbFetchFailed false
-  :onerror hbFetchError in={
-    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/register" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=$hbPostData dst-path=$hbResponseFile mode=https check-certificate=yes
-  } do={
-    :set hbFetchFailed true
-    :put ("Registration request failed: " . $hbFetchError)
-  }
-  :if (!$hbFetchFailed) do={
-    :do {
-    :local hbSize 0
-    :do { :set hbSize [/file get [/file find name=$hbResponseFile] size] } on-error={ :set hbSize 0 }
-    :if (($hbSize > 100) and ($hbSize < 12000)) do={
-      :local hbEnvelope [/file get [/file find name=$hbResponseFile] contents as-string]
-      :local hbTag "# HB-MAC "
-      :local hbMacStart [:find $hbEnvelope $hbTag]
-      :if ([:typeof $hbMacStart] != "nil") do={
-        :local hbMacValueStart ($hbMacStart + [:len $hbTag])
-        :local hbMacLineEnd [:find $hbEnvelope "\\n" $hbMacValueStart]
-        :if ([:typeof $hbMacLineEnd] != "nil") do={
-          :local hbExpectedMac [:pick $hbEnvelope $hbMacValueStart $hbMacLineEnd]
-          :local hbPayloadStart ($hbMacLineEnd + 1)
-          :local hbPayload [:pick $hbEnvelope $hbPayloadStart [:len $hbEnvelope]]
-          :local hbPayloadHash [:convert $hbPayload transform=sha512]
-          :local hbMacKey [:pick [:convert $hbEnrollmentSecret transform=sha512] 0 64]
-          :local hbActualMac [:convert ("HotBando-Provisioning-v1:" . $hbMacKey . ":" . $hbPayloadHash) transform=sha512]
-          :if (($hbActualMac = $hbExpectedMac) and ([:find $hbPayload "# HotBando Router — REGISTERED"] >= 0)) do={
-            /file add name=$hbVerifiedFile contents=$hbPayload
-            :set hbAccepted true
-          }
-        }
-      }
-    }
-    } on-error={ :set hbAccepted false }
-  }
-  :do { /file remove [find name=$hbResponseFile] } on-error={}
-  :if ($hbAccepted) do={ :break }
-  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-  :if ($hbAttempt < 3) do={ :delay 3s }
-}
-:set hbEnrollmentSecret ""
-:set hbPostData ""
-:if (!$hbAccepted) do={
-  :do { /file remove [find name=$hbResponseFile] } on-error={}
-  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-  :error "Enrollment failed. Confirm the one-time credential is current and the target serial is correct."
+function validateEnrollmentSessionId(sessionId) {
+    if (!/^[0-9a-f-]{36}$/i.test(String(sessionId || ''))) throw new Error('A provisioning session ID is required');
+    return String(sessionId);
 }
 
-# The response is imported only after its one-time-secret authenticated manifest verifies.
-:do { /import file-name=$hbVerifiedFile } on-error={
-  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-  :error "Enrollment response import failed; setup is not complete"
+// Step 1 is read-only: it verifies the physical identity and reports RouterOS
+// capabilities to the backend without changing any router configuration.
+function generatePreparationScript({ sessionId, preparationToken } = {}) {
+    validateEnrollmentSessionId(sessionId);
+    if (typeof preparationToken !== 'string' || preparationToken.length < 32) throw new Error('A preparation token is required');
+    const responseFile = `hb-prep-${sessionId}.txt`;
+    return `# HOTBANDO PREPARATION V1
+# Read-only check. Run this step on the intended router only.
+:onerror hbPrepError in={
+  :local hbVersion [/system resource get version]
+  :local hbSerial [/system routerboard get serial-number]
+  :local hbIdentity [/system identity get name]
+  :local hbModel [/system resource get board-name]
+  :if ([:len $hbSerial] = 0) do={ :error "Physical router serial is unavailable" }
+  :local hbResponseFile "${responseFile}"
+  :do { /file remove [find name=$hbResponseFile] } on-error={}
+  /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/prepare" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("session_id=${sessionId}&preparation_token=${preparationToken}&serial=" . [:convert $hbSerial to=url] . "&identity=" . [:convert $hbIdentity to=url] . "&model=" . [:convert $hbModel to=url] . "&firmware=" . [:convert $hbVersion to=url] . "&routeros_version=" . [:convert $hbVersion to=url]) dst-path=$hbResponseFile mode=https check-certificate=yes
+  :local hbResponse [/file get [/file find name=$hbResponseFile] contents as-string]
+  :local hbMarkerPosition [:find $hbResponse "# HOTBANDO-PREPARATION-VERIFIED-V1"]
+  :if ([:typeof $hbMarkerPosition] = "nil") do={ :error "Server did not verify preparation; do not continue" }
+  :do { /file remove [find name=$hbResponseFile] } on-error={}
+  :put "Preparation verified by HotBando. Return to the admin page for Step 2."
+} do={
+  :do { /file remove [find name="${responseFile}"] } on-error={}
+  :put ("Preparation failed. No router configuration was changed. RouterOS error: " . $hbPrepError)
 }
-:do { /file remove [find name=$hbVerifiedFile] } on-error={}
-:put "Enrollment accepted. Router remains pending until explicit owner approval."
-} do={ :put ("Enrollment stopped safely: " . $hbEnrollmentError . ". Setup was not confirmed.") }
 `;
 }
+
+// Step 2 uses certificate-verified HTTPS as the standard authenticated,
+// integrity-protected channel. It imports only the server's pending-only script
+// after checking an ASCII protocol marker; no custom hash is called a MAC.
+function generateRegistrationScript({ sessionId, registrationSecret, expectedSerial } = {}) {
+    validateEnrollmentSessionId(sessionId);
+    if (typeof registrationSecret !== 'string' || registrationSecret.length < 40) throw new Error('An active one-time registration credential is required');
+    if (!expectedSerial || !String(expectedSerial).trim()) throw new Error('The intended router serial number is required');
+    const responseFile = `hb-register-${sessionId}.rsc`;
+    return `# HOTBANDO REGISTRATION V1
+# Backend binds the session to its owner-selected normalized serial. The credential is POST-only and never printed.
+:onerror hbRegisterError in={
+  :local hbSerial [/system routerboard get serial-number]
+  :if ([:len $hbSerial] = 0) do={ :error "Physical router serial is unavailable" }
+  :local hbIdentity [/system identity get name]
+  :local hbModel [/system resource get board-name]
+  :local hbVersion [/system resource get version]
+  :local hbResponseFile "${responseFile}"
+  :do { /file remove [find name=$hbResponseFile] } on-error={}
+  /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/register" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("session_id=${sessionId}&secret=${registrationSecret}&expected_serial=" . [:convert $hbSerial to=url] . "&serial=" . [:convert $hbSerial to=url] . "&identity=" . [:convert $hbIdentity to=url] . "&model=" . [:convert $hbModel to=url] . "&firmware=" . [:convert $hbVersion to=url] . "&routeros_version=" . [:convert $hbVersion to=url]) dst-path=$hbResponseFile mode=https check-certificate=yes
+  :local hbResponse [/file get [/file find name=$hbResponseFile] contents as-string]
+  :local hbMarkerPosition [:find $hbResponse "# HOTBANDO-REGISTRATION-VERIFIED-V1"]
+  :if ([:typeof $hbMarkerPosition] = "nil") do={ :error "Server did not confirm registration; check the admin page before retrying" }
+  :do { /import file-name=$hbResponseFile } on-error={ :error "Registration was accepted but the pending polling script did not import" }
+  :do { /file remove [find name=$hbResponseFile] } on-error={}
+  :put "Pending polling installed. Return to the admin page and verify registration."
+} do={
+  :do { /file remove [find name="${responseFile}"] } on-error={}
+  :put ("Registration script stopped. Check the admin status before retrying. RouterOS error: " . $hbRegisterError)
+}
+`;
+}
+
+// Compatibility name: this now emits Step 1 only, never a multi-step bootstrap.
+function generateBootstrapScript(options = {}) {
+    return generatePreparationScript(options);
+}
+
 function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
-    if (!credentials?.heartbeatToken || !credentials?.pollToken || !credentials?.configMacKey) {
-        throw new Error('Per-router credentials are required to generate the wait script');
+    if (!credentials?.heartbeatToken || !credentials?.pollToken) {
+        throw new Error('Per-router polling and heartbeat credentials are required');
     }
-    return `# HotBando Router — REGISTERED, awaiting owner approval
-# Router: ${sanitize(routerID)} — ${sanitize(routerName)}
+    return `# HOTBANDO-PENDING-ROUTER-V1
+# Router: ${sanitize(routerID)} - ${sanitize(routerName)}
 # Reserved WireGuard IP: ${sanitize(assignedIp)}
-# This script contains router-scoped credentials; keep it private.
+# Server scripts are accepted only over certificate-verified HTTPS.
 
 :local hbPollSchedulers [/system scheduler find where name="hotbando-poll"]
 :if ([:len $hbPollSchedulers] > 1) do={ :error "Duplicate HotBando poll schedulers; left unchanged" }
-:if ([:len $hbPollSchedulers] = 1 and [/system scheduler get $hbPollSchedulers comment] != "HotBando poll v2") do={ :error "hotbando-poll is not owned by HotBando; left unchanged" }
+:if ([:len $hbPollSchedulers] = 1 and [/system scheduler get $hbPollSchedulers comment] != "HotBando poll v3") do={ :error "hotbando-poll is not verified as HotBando-owned; left unchanged" }
 :local hbHeartbeatSchedulers [/system scheduler find where name="hotbando-heartbeat"]
 :if ([:len $hbHeartbeatSchedulers] > 1) do={ :error "Duplicate HotBando heartbeat schedulers; left unchanged" }
-:if ([:len $hbHeartbeatSchedulers] = 1 and [/system scheduler get $hbHeartbeatSchedulers comment] != "HotBando heartbeat v2") do={ :error "hotbando-heartbeat is not owned by HotBando; left unchanged" }
-:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v2"] } on-error={}
-:do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v2"] } on-error={}
+:if ([:len $hbHeartbeatSchedulers] = 1 and [/system scheduler get $hbHeartbeatSchedulers comment] != "HotBando heartbeat v3") do={ :error "hotbando-heartbeat is not verified as HotBando-owned; left unchanged" }
+:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
+:do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v3"] } on-error={}
 
 /system scheduler add name="hotbando-poll" interval=2m start-time=startup on-event={
   :local hbRouterId "${sanitize(routerID)}"
   :local hbPollToken "${sanitize(credentials.pollToken)}"
-  :local hbConfigKey "${sanitize(credentials.configMacKey)}"
+  :local hbStatusFile "hb-provision-status.txt"
   :local hbPackageFile "hb-provision-package.rsc"
-  :local hbVerifiedFile "hb-provision-verified.rsc"
+  :do { /file remove [find name=$hbStatusFile] } on-error={}
   :do { /file remove [find name=$hbPackageFile] } on-error={}
-  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-  :local hbFetchFailed false
+  :local hbStatusFailed false
   :do {
-    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbPackageFile mode=https check-certificate=yes
-  } on-error={ :set hbFetchFailed true }
-  :if (!$hbFetchFailed) do={
-    :do {
-    :local hbSize 0
-    :do { :set hbSize [/file get [/file find name=$hbPackageFile] size] } on-error={ :set hbSize 0 }
-    :if (($hbSize > 300) and ($hbSize < 120000)) do={
-      :local hbPackage [/file get [/file find name=$hbPackageFile] contents as-string]
-      :local hbMacTag "# HB-MAC "
-      :local hbMacStart [:find $hbPackage $hbMacTag]
-      :if ([:typeof $hbMacStart] = "nil") do={ :error "Provisioning package has no authenticated manifest" }
-      :local hbMacValueStart ($hbMacStart + [:len $hbMacTag])
-      :local hbMacLineEnd [:find $hbPackage "\\n" $hbMacValueStart]
-      :if ([:typeof $hbMacLineEnd] = "nil") do={ :error "Provisioning manifest is malformed" }
-      :local hbExpectedMac [:pick $hbPackage $hbMacValueStart $hbMacLineEnd]
-      :local hbPayloadStart ($hbMacLineEnd + 1)
-      :local hbPayload [:pick $hbPackage $hbPayloadStart [:len $hbPackage]]
-      :local hbPayloadDigest [:convert $hbPayload transform=sha512]
-      :local hbActualMac [:convert ("HotBando-Provisioning-v1:" . $hbConfigKey . ":" . $hbPayloadDigest) transform=sha512]
-      :if ($hbActualMac != $hbExpectedMac) do={ :error "Provisioning package authentication failed; no configuration was imported" }
-      /file add name=$hbVerifiedFile contents=$hbPayload
-      :do { /import file-name=$hbVerifiedFile } on-error={
-        :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-        :error "Approved provisioning configuration import failed"
+    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision/status" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbStatusFile mode=https check-certificate=yes
+  } on-error={ :set hbStatusFailed true }
+  :if (!$hbStatusFailed) do={
+    :local hbStatus [/file get [/file find name=$hbStatusFile] contents as-string]
+    :local hbReadyPosition [:find $hbStatus "# HOTBANDO-PROVISION-READY-V1"]
+    :if (([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) do={
+      :local hbConfigFetchFailed false
+      :do {
+        /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbPackageFile mode=https check-certificate=yes
+      } on-error={ :set hbConfigFetchFailed true }
+      :if (!$hbConfigFetchFailed) do={
+        :local hbPackageSize 0
+        :do { :set hbPackageSize [/file get [/file find name=$hbPackageFile] size] } on-error={ :set hbPackageSize 0 }
+        :if ($hbPackageSize > 300) do={
+          :do { /import file-name=$hbPackageFile } on-error={ :log error "HotBando approved config import failed" }
+        }
       }
     }
-    } on-error={
-      :do { /file remove [find name=$hbPackageFile] } on-error={}
-      :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-    }
   }
+  :do { /file remove [find name=$hbStatusFile] } on-error={}
   :do { /file remove [find name=$hbPackageFile] } on-error={}
-  :do { /file remove [find name=$hbVerifiedFile] } on-error={}
-} comment="HotBando poll v2"
+} comment="HotBando poll v3"
 
 /system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
   :local hbRouterId "${sanitize(routerID)}"
   :local hbHeartbeatToken "${sanitize(credentials.heartbeatToken)}"
-  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbHeartbeatToken to=url]) mode=https keep-result=no check-certificate=yes } on-error={}
-} comment="HotBando heartbeat v2"
-:put "Router is pending owner approval. No HotBando network configuration has been applied."
+  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbHeartbeatToken to=url]) mode=https keep-result=no check-certificate=yes } on-error={ :log warning "HotBando heartbeat failed" }
+} comment="HotBando heartbeat v3"
+:put "Router enrollment is pending owner approval. No HotBando network configuration has been applied."
 `;
 }
 
@@ -959,12 +917,12 @@ ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name
 
 # Install the completion heartbeat only after all required setup commands and
 # the captive portal file have been applied. The server still verifies WG.
-/system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v2"]
+/system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v3"]
 /system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
   :local hbHeartbeatCredential "${sanitize(credentials.heartbeatToken)}"
   :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
   :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("credential=" . [:convert $hbHeartbeatCredential to=url] . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={}
-} comment="HotBando heartbeat v2"
+} comment="HotBando heartbeat v3"
 :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
 :local hbHeartbeatCredential "${sanitize(credentials.heartbeatToken)}"
 :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("credential=" . [:convert $hbHeartbeatCredential to=url] . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={ :put "Configuration commands completed; server will mark online after a fresh WireGuard handshake." }
@@ -977,16 +935,9 @@ ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name
 `;
 }
 
-function generateProvisioningPackage(payload, configMacKey) {
-    if (typeof payload !== 'string' || typeof configMacKey !== 'string' || !/^[0-9a-f]{64}$/i.test(configMacKey)) {
-        throw new Error('A valid per-router configuration integrity key and payload are required');
-    }
-    const payloadDigest = crypto.createHash('sha512').update(payload, 'utf8').digest('hex');
-    // Fixed-length inner digest avoids raw secret-prefix SHA-512 length-extension.
-    // RouterOS 7.19 can compute SHA-512 in its scripting language.
-    const mac = crypto.createHash('sha512')
-        .update(`HotBando-Provisioning-v1:${configMacKey}:${payloadDigest}`, 'utf8').digest('hex');
-    return `# HB-PROVISIONING-V1\n# HB-MAC ${mac}\n${payload}`;
+function generateProvisioningPackage(payload) {
+    if (typeof payload !== 'string') throw new Error('A provisioning script payload is required');
+    return `# HOTBANDO-PROVISION-V1\n${payload}`;
 }
 
 module.exports = {
@@ -995,6 +946,8 @@ module.exports = {
     provisionRouter,
     generateProvisionScript,
     generateBootstrapScript,
+    generatePreparationScript,
+    generateRegistrationScript,
     generateWaitScript,
     generateProvisioningPackage
 };

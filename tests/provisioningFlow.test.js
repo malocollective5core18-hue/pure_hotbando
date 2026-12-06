@@ -10,12 +10,15 @@ jest.mock('../services/routerCredentials', () => ({
     getRouterCredentialSet: jest.fn(async () => ({ configMacKey: 'c'.repeat(64) }))
 }));
 
+const mockVerifyPreparation = jest.fn();
+jest.mock('../services/routerProvisioningSessions', () => ({ verifyPreparation: (...args) => mockVerifyPreparation(...args) }));
+
 const mockRegisterRouter = jest.fn();
 const mockProvisionRouter = jest.fn();
 jest.mock('../utils/routerProvision', () => ({
     registerRouter: (...args) => mockRegisterRouter(...args),
     provisionRouter: (...args) => mockProvisionRouter(...args),
-    generateProvisioningPackage: (payload) => `# HB-PROVISIONING-V1\n# HB-MAC ${'0'.repeat(128)}\n${payload}`
+    generateProvisioningPackage: (payload) => `# HOTBANDO-PROVISION-V1\n${payload}`
 }));
 
 jest.mock('../utils/mikrotik', () => ({ getRouterConnection: jest.fn(), fetchAndImportScript: jest.fn() }));
@@ -33,12 +36,14 @@ app.use(express.urlencoded({ extended: true }));
 app.use('/api/zero-touch', zeroTouchRouter);
 
 const ROUTER_ID = 'HB-TEST-001';
+const SESSION_ID = '123e4567-e89b-42d3-a456-426614174000';
 const SECRET = 's'.repeat(43);
 const routerRow = { setup_status: 'pending', ssid: null, wireguard_ip: '10.7.0.9', wireguard_public_key: 'PUB' };
 
 beforeEach(() => {
     jest.clearAllMocks();
-    mockRegisterRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, script: '# wait script', pending: true });
+    mockRegisterRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, script: '# HOTBANDO-PENDING-ROUTER-V1\n# wait script', pending: true });
+    mockVerifyPreparation.mockResolvedValue({ sessionId: SESSION_ID, serialNumber: 'ABC-123', verifiedAt: new Date() });
     mockProvisionRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, script: '# full script', pending: false });
     mockFindCredential.mockImplementation(async (id, scope, token) => token === SECRET ? { routerId: id, scope } : null);
     mockGetWireguardStatus.mockResolvedValue({ running: true, peerHandshakes: {} });
@@ -56,22 +61,53 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(mockRegisterRouter).not.toHaveBeenCalled();
     });
 
+    test('preparation endpoint verifies hardware facts on the server and has no registration side effect', async () => {
+        const response = await https(request(app).post('/api/zero-touch/prepare')).send({
+            session_id: SESSION_ID, preparation_token: 'p'.repeat(43), serial: 'ABC-123',
+            identity: 'Site Router', model: 'RB5009', firmware: '7.19.1', routeros_version: '7.19.1'
+        });
+        expect(response.status).toBe(200);
+        expect(response.text).toContain('# HOTBANDO-PREPARATION-VERIFIED-V1');
+        expect(mockVerifyPreparation).toHaveBeenCalledWith(expect.objectContaining({
+            sessionId: SESSION_ID, serialNumber: 'ABC-123', routerOsVersion: '7.19.1'
+        }));
+        expect(mockRegisterRouter).not.toHaveBeenCalled();
+    });
+
+    test('poll status returns only a TLS-authenticated state marker and never a full config while pending', async () => {
+        db.execute.mockResolvedValueOnce([[{ setup_status: 'pending' }]]);
+        const pending = await https(request(app).post('/api/zero-touch/provision/status'))
+            .send({ router_id: ROUTER_ID, credential: SECRET });
+        expect(pending.status).toBe(200);
+        expect(pending.text).toContain('# HOTBANDO-PENDING-V1');
+        expect(pending.text).not.toContain('# HOTBANDO-PROVISION-READY-V1');
+
+        db.execute.mockResolvedValueOnce([[{ setup_status: 'configuring' }]]);
+        const ready = await https(request(app).post('/api/zero-touch/provision/status'))
+            .send({ router_id: ROUTER_ID, credential: SECRET });
+        expect(ready.status).toBe(200);
+        expect(ready.text).toContain('# HOTBANDO-PROVISION-READY-V1');
+        expect(ready.text).not.toContain('full script');
+    });
+
     test('checks the expected physical serial and registers without auto-approval', async () => {
         const response = await https(request(app).post('/api/zero-touch/register'))
-            .send({ secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
+            .send({ session_id: SESSION_ID, secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
         expect(response.status).toBe(200);
         expect(response.headers['cache-control']).toContain('no-store');
         expect(response.headers['x-hotbando-status']).toBe('pending');
         expect(mockRegisterRouter).toHaveBeenCalledWith(expect.objectContaining({
-            serial: 'ABC-123', expectedSerial: 'ABC-123', provisioningSecret: SECRET
+            sessionId: SESSION_ID, serial: 'ABC-123', expectedSerial: 'ABC-123', provisioningSecret: SECRET
         }));
-        expect(response.text).toContain('HB-MAC');
+        expect(response.text).toContain('# HOTBANDO-REGISTRATION-VERIFIED-V1');
+        expect(response.text).toContain('# HOTBANDO-PENDING-ROUTER-V1');
+        expect(response.text).not.toContain('HB-MAC');
     });
 
     test('rejects an invalid one-time secret generically and leaves no registration result', async () => {
         mockRegisterRouter.mockRejectedValueOnce(new Error('Provisioning credential is invalid, expired, revoked, or already used'));
         const response = await https(request(app).post('/api/zero-touch/register'))
-            .send({ secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
+            .send({ session_id: SESSION_ID, secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
         expect(response.status).toBe(401);
         expect(response.body.message).not.toContain(SECRET);
         expect(response.body.error_id).toMatch(/^HB-ERR-[0-9a-f-]{36}$/i);
@@ -84,7 +120,7 @@ describe('owner-issued zero-touch enrollment API', () => {
             code: '42703', detail: 'database detail must remain server-side'
         }));
         const response = await https(request(app).post('/api/zero-touch/register'))
-            .send({ secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
+            .send({ session_id: SESSION_ID, secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
 
         expect(response.status).toBe(500);
         expect(response.body).toMatchObject({

@@ -13,7 +13,7 @@ const mockProvisionRouter = jest.fn();
 jest.mock('../utils/routerProvision', () => ({
     provisionRouter: (...args) => mockProvisionRouter(...args),
     registerRouter: jest.fn(),
-    generateProvisioningPackage: (payload) => `# HB-MAC ${'0'.repeat(128)}\n${payload}`
+    generateProvisioningPackage: (payload) => `# HOTBANDO-PROVISION-V1\n${payload}`
 }));
 
 const zeroTouchRouter = require('../routes/zeroTouch');
@@ -49,7 +49,7 @@ describe('router-scoped configuration polling', () => {
             .send({ router_id: routerId, credential: token });
         expect(response.status).toBe(200);
         expect(response.headers['x-hotbando-status']).toBe('configuring');
-        expect(response.text).toContain('HB-MAC');
+        expect(response.text).toContain('# HOTBANDO-PROVISION-V1');
         expect(mockFindCredential).toHaveBeenCalledWith(routerId, 'poll', token);
     });
 
@@ -59,8 +59,8 @@ describe('router-scoped configuration polling', () => {
             .send({ router_id: routerId, credential: token });
         expect(response.status).toBe(200);
         expect(response.headers['x-hotbando-status']).toBe('pending');
-        expect(response.text).not.toContain('HB-MAC');
-        expect(response.text).toContain('awaiting explicit owner approval');
+        expect(response.text).not.toContain('# HOTBANDO-PROVISION-V1');
+        expect(response.text).toContain('# HOTBANDO-PENDING-V1');
     });
 
     test('configured routers do not receive a repeated full configuration import', async () => {

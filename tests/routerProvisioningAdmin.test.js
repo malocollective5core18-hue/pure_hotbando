@@ -4,17 +4,26 @@ const request = require('supertest');
 const mockCreateSession = jest.fn();
 const mockListSessions = jest.fn();
 const mockRevokeSession = jest.fn();
+const mockGetPreparationCredential = jest.fn();
+const mockGetRegistrationCredential = jest.fn();
+const mockGetRegistrationVerification = jest.fn();
 jest.mock('../services/routerProvisioningSessions', () => ({
     createSession: (...args) => mockCreateSession(...args),
     listSessions: (...args) => mockListSessions(...args),
-    revokeSession: (...args) => mockRevokeSession(...args)
+    revokeSession: (...args) => mockRevokeSession(...args),
+    getPreparationCredential: (...args) => mockGetPreparationCredential(...args),
+    getRegistrationCredential: (...args) => mockGetRegistrationCredential(...args),
+    getRegistrationVerification: (...args) => mockGetRegistrationVerification(...args)
 }));
 const mockCreatePendingRotation = jest.fn();
-jest.mock('../services/routerCredentials', () => ({ createPendingRotation: (...args) => mockCreatePendingRotation(...args) }));
+const mockGetRouterCredentialSet = jest.fn();
+jest.mock('../services/routerCredentials', () => ({ createPendingRotation: (...args) => mockCreatePendingRotation(...args), getRouterCredentialSet: (...args) => mockGetRouterCredentialSet(...args) }));
 const mockGenerateBootstrapScript = jest.fn(() => '# one-time bootstrap');
 const mockGenerateWaitScript = jest.fn(() => '# router rotation script');
+const mockGenerateRegistrationScript = jest.fn(() => '# registration step');
 jest.mock('../utils/routerProvision', () => ({
     generateBootstrapScript: (...args) => mockGenerateBootstrapScript(...args),
+    generateRegistrationScript: (...args) => mockGenerateRegistrationScript(...args),
     generateWaitScript: (...args) => mockGenerateWaitScript(...args)
 }));
 jest.mock('../utils/logger', () => ({ warn: jest.fn(), info: jest.fn(), error: jest.fn() }));
@@ -32,11 +41,15 @@ beforeEach(() => {
     jest.clearAllMocks();
     mockCreateSession.mockResolvedValue({
         sessionId: '123e4567-e89b-42d3-a456-426614174000',
-        secret: 'S'.repeat(43), serialNumber: 'ABC123', routerId: null,
+        preparationToken: 'P'.repeat(43), serialNumber: 'ABC123', routerId: null,
         createdAt: new Date('2026-12-06T00:00:00Z'), expiresAt: new Date('2026-12-06T00:15:00Z')
     });
     mockListSessions.mockResolvedValue([{ session_id: 'public-metadata-only', state: 'issued' }]);
     mockRevokeSession.mockResolvedValue(true);
+    mockGetPreparationCredential.mockResolvedValue({ sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'P'.repeat(43), serialNumber: 'ABC123' });
+    mockGetRegistrationCredential.mockResolvedValue({ sessionId: '123e4567-e89b-42d3-a456-426614174000', registrationSecret: 'S'.repeat(43), serialNumber: 'ABC123' });
+    mockGetRegistrationVerification.mockResolvedValue({ registration_verified: true, router_id: 'HB-1', setup_status: 'pending' });
+    mockGetRouterCredentialSet.mockResolvedValue({ pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43) });
     mockCreatePendingRotation.mockResolvedValue({
         credentialSet: { heartbeatToken: 'heartbeat-secret', pollToken: 'poll-secret', configMacKey: 'c'.repeat(64) },
         expiresAt: new Date('2026-12-06T01:00:00Z'),
@@ -51,17 +64,43 @@ describe('owner-controlled router provisioning endpoints', () => {
         expect(mockCreateSession).not.toHaveBeenCalled();
     });
 
-    test('returns generated secret once with no-store headers and binds it to the requested serial', async () => {
+    test('returns only Step 1 and keeps the registration secret server-side until preparation is verified', async () => {
         const response = await request(app).post('/api/admin/router-provisioning/sessions')
             .set('authorization', 'admin').send({ serialNumber: 'ABC123' });
         expect(response.status).toBe(201);
         expect(response.headers['cache-control']).toContain('no-store');
-        expect(response.body.secret).toBe('S'.repeat(43));
-        expect(response.body.bootstrapScript).toBe('# one-time bootstrap');
+        expect(response.body).not.toHaveProperty('secret');
+        expect(response.body.preparationScript).toBe('# one-time bootstrap');
         expect(mockCreateSession).toHaveBeenCalledWith(expect.objectContaining({ ownerId: 12, serialNumber: 'ABC123' }));
         expect(mockGenerateBootstrapScript).toHaveBeenCalledWith(expect.objectContaining({
-            registrationSecret: 'S'.repeat(43), expectedSerial: 'ABC123'
+            preparationToken: 'P'.repeat(43)
         }));
+    });
+
+    test('Step 2 script requires server-verified Step 1 and never returns a separate secret field', async () => {
+        const response = await request(app).get('/api/admin/router-provisioning/sessions/123e4567-e89b-42d3-a456-426614174000/registration-script')
+            .set('authorization', 'admin');
+        expect(response.status).toBe(200);
+        expect(response.headers['cache-control']).toContain('no-store');
+        expect(response.body.script).toBe('# registration step');
+        expect(response.body).not.toHaveProperty('registrationSecret');
+        expect(mockGetRegistrationCredential).toHaveBeenCalledWith(expect.objectContaining({ ownerId: 12 }));
+    });
+
+    test('Step 2 remains locked when Step 1 has not been verified by the server', async () => {
+        mockGetRegistrationCredential.mockRejectedValueOnce(new Error('not prepared'));
+        const response = await request(app).get('/api/admin/router-provisioning/sessions/123e4567-e89b-42d3-a456-426614174000/registration-script')
+            .set('authorization', 'admin');
+        expect(response.status).toBe(409);
+        expect(response.body.message).toMatch(/Complete and verify Step 1/);
+        expect(mockGenerateRegistrationScript).not.toHaveBeenCalled();
+    });
+
+    test('server returns independently computed registration verification to the owner', async () => {
+        const response = await request(app).get('/api/admin/router-provisioning/sessions/123e4567-e89b-42d3-a456-426614174000/verification')
+            .set('authorization', 'admin');
+        expect(response.status).toBe(200);
+        expect(response.body.verification).toMatchObject({ registration_verified: true, setup_status: 'pending' });
     });
 
     test('session listing returns metadata only and revocation is owner authenticated', async () => {

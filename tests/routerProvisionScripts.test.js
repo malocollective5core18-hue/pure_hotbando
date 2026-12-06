@@ -3,7 +3,6 @@
 // not mocked) while mocking DB / wireguard / logger / encryption / identity so
 // no external resources are touched.
 
-const crypto = require('crypto');
 
 process.env.PUBLIC_BASE_URL = 'https://example.test';
 delete process.env.MIKROTIK_API_PASSWORD;
@@ -39,123 +38,80 @@ jest.mock('../utils/routerIdentity', () => ({
 
 const routerProvision = require('../utils/routerProvision');
 
-describe('generateBootstrapScript security', () => {
-    const enrollment = {
-        registrationSecret: 'a'.repeat(43), expectedSerial: 'ABC-123',
-        targetRouterId: '', sessionId: '123e4567-e89b-42d3-a456-426614174000'
-    };
-    const script = routerProvision.generateBootstrapScript(enrollment);
-
-    test('uses HTTPS with certificate verification and never HTTP fallback', () => {
-        expect(script).toContain('mode=https check-certificate=yes');
-        expect(script).not.toMatch(/mode=http\b/);
-        expect(script).not.toContain('check-certificate=no');
+describe('independent RouterOS enrollment steps', () => {
+    const sessionId = '123e4567-e89b-42d3-a456-426614174000';
+    const prep = routerProvision.generatePreparationScript({ sessionId, preparationToken: 'p'.repeat(43) });
+    const registration = routerProvision.generateRegistrationScript({
+        sessionId, registrationSecret: 's'.repeat(43), expectedSerial: 'ABC-123'
     });
 
-    test('does not send auto_connect (registration must stay pending)', () => {
-        expect(script).not.toContain('auto_connect=1');
+    test('preparation is a standalone read-only server-verified step', () => {
+        expect(prep).toContain('/api/zero-touch/prepare');
+        expect(prep).toContain('check-certificate=yes');
+        expect(prep).toContain('[/system routerboard get serial-number]');
+        expect(prep).toContain('routeros_version=');
+        expect(prep).toContain('# HOTBANDO-PREPARATION-VERIFIED-V1');
+        expect(prep).not.toMatch(/\/system scheduler add|\/interface wireguard add|\/ip (firewall|dhcp) /);
+        expect(prep).not.toContain('/import file-name=');
+        expect(prep).not.toContain('s'.repeat(43));
     });
 
-    test('removes stale response files before each bounded fetch retry', () => {
-        const removeIdx = script.indexOf('/file remove [find name=$hbResponseFile]');
-        const fetchIdx = script.indexOf('/tool fetch url="https://example.test/api/zero-touch/register"');
-        expect(removeIdx).toBeGreaterThan(-1);
-        expect(fetchIdx).toBeGreaterThan(-1);
-        expect(removeIdx).toBeLessThan(fetchIdx);
-        expect(script).toContain(':for hbAttempt from=1 to=3');
-        expect(script).toContain(':if ($hbAccepted) do={ :break }');
+    test('registration is separately executable and cannot rely on preparation locals', () => {
+        expect(registration).toContain('/api/zero-touch/register');
+        expect(registration).toContain('session_id=123e4567-e89b-42d3-a456-426614174000');
+        expect(registration).toContain('check-certificate=yes');
+        expect(registration).toContain('http-method=post');
+        expect(registration).toContain('secret=ssss');
+        expect(registration).toContain('# HOTBANDO-REGISTRATION-VERIFIED-V1');
+        expect(registration).toContain('/import file-name=$hbResponseFile');
+        expect(registration).not.toContain('HB-MAC');
+        expect(registration).not.toContain('HotBando-Provisioning-v1');
+        expect(registration).not.toContain(':global');
+        expect(registration).not.toContain('Enrollment accepted');
+        expect(prep).not.toContain('hbEnrollmentSecret');
     });
 
-    test('authenticates the response and physical serial before import', () => {
-        const sizeIdx = script.indexOf('($hbSize > 100) and ($hbSize < 12000)');
-        const verifyIdx = script.indexOf('HotBando-Provisioning-v1:');
-        const importIdx = script.indexOf('/import file-name=$hbVerifiedFile');
-        expect(sizeIdx).toBeGreaterThan(-1);
-        expect(verifyIdx).toBeGreaterThan(-1);
-        expect(importIdx).toBeGreaterThan(-1);
-        expect(verifyIdx).toBeLessThan(importIdx);
-        expect(script).toContain('[/system routerboard get serial-number]');
-        expect(script).toContain('requires RouterOS 7.19 or newer');
+    test('each script declares its own variables and stops its own execution on errors', () => {
+        for (const script of [prep, registration]) {
+            expect(script).toMatch(/^# HOTBANDO [A-Z]+ V1/);
+            expect(script).toContain(':onerror ');
+            expect(script).toContain('} do={');
+            expect(script).toContain('check-certificate=yes');
+        }
     });
 
-    test('fails before sending the one-time secret if SHA-512 capability is unavailable', () => {
-        const capability = script.indexOf('SHA-512 support is required');
-        const fetch = script.indexOf('/tool fetch url="https://example.test/api/zero-touch/register"');
-        expect(capability).toBeGreaterThan(-1);
-        expect(fetch).toBeGreaterThan(capability);
-    });
-
-    test('uses POST bodies for registration secrets and preserves existing router configuration', () => {
-        expect(script).toContain('http-method=post');
-        expect(script).toContain('Content-Type:application/x-www-form-urlencoded');
-        expect(script).not.toContain('/api/zero-touch/register?secret=');
-        expect(script).not.toContain('/interface wireguard remove [find name="wg-hotbando"]');
-        expect(script).not.toContain('/file remove [find name="provision.rsc"]');
-        expect(script).toContain('Router remains pending until explicit owner approval.');
-        expect(script).not.toContain('a'.repeat(43) + '"&serial');
-        expect(script).toContain('secret=" . [:convert $hbEnrollmentSecret to=url]');
-    });
-
-    test('runs as one error-captured paste block and clears temporary secrets with valid syntax', () => {
-        expect(script).toMatch(/^# HotBando one-time router enrollment[\s\S]*:onerror hbEnrollmentError in=\{/);
-        expect(script).toContain(':set hbShaProbe ""');
-        expect(script).toContain(':set hbEnrollmentSecret ""');
-        expect(script).toContain(':set hbPostData ""');
-        expect(script).toContain(':onerror hbFetchError in={');
-        expect(script).toContain('Registration request failed: ');
-        expect(script).toContain('} do={ :put ("Enrollment stopped safely: " . $hbEnrollmentError');
+    test('preparation response is marked by standard TLS, without a custom SHA protocol', () => {
+        const packageText = routerProvision.generateProvisioningPackage('# harmless config\n');
+        expect(packageText).toBe('# HOTBANDO-PROVISION-V1\n# harmless config\n');
+        expect(packageText).not.toContain('HB-MAC');
+        expect(packageText).not.toContain('sha512');
     });
 });
 
-describe('authenticated provisioning package', () => {
-    test('server manifest key derivation matches bootstrap SHA-512 derivation and detects tampering', () => {
-        const secret = 'z'.repeat(43);
-        const routerDerivedKey = crypto.createHash('sha512').update(secret).digest('hex').slice(0, 64);
-        const payload = '# HotBando Router — REGISTERED\n/system identity set name="verified"\n';
-        const packageText = routerProvision.generateProvisioningPackage(payload, routerDerivedKey);
-        const [, macLine, ...payloadLines] = packageText.split('\n');
-        const advertisedMac = macLine.replace('# HB-MAC ', '');
-        const actualPayload = payloadLines.join('\n');
-        const digest = crypto.createHash('sha512').update(actualPayload).digest('hex');
-        const expected = crypto.createHash('sha512')
-            .update(`HotBando-Provisioning-v1:${routerDerivedKey}:${digest}`).digest('hex');
-        expect(advertisedMac).toBe(expected);
-        const changedPayload = actualPayload.replace('verified', 'tampered');
-        const changedDigest = crypto.createHash('sha512').update(changedPayload).digest('hex');
-        const changedMac = crypto.createHash('sha512')
-            .update(`HotBando-Provisioning-v1:${routerDerivedKey}:${changedDigest}`).digest('hex');
-        expect(changedMac).not.toBe(advertisedMac);
-    });
-});
-
-describe('generateWaitScript security', () => {
+describe('generateWaitScript secure pending state', () => {
     const script = routerProvision.generateWaitScript({
         routerID: 'RT-1', routerName: 'Site', assignedIp: '10.7.0.5',
         credentials: { pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43), configMacKey: 'c'.repeat(64) }
     });
 
-    test('poll and heartbeat fetches verify TLS and never use HTTP', () => {
+    test('uses certificate-verified HTTPS and imports only a TLS-authenticated approved response', () => {
         expect(script).toContain('mode=https check-certificate=yes');
-        expect(script).toContain('https://example.test/api/zero-touch/provision"');
-        expect(script).not.toMatch(/mode=http\b/);
-        expect(script).not.toContain('check-certificate=no');
+        expect(script).toContain('/api/zero-touch/provision/status');
+        expect(script).toContain('# HOTBANDO-PROVISION-READY-V1');
+        expect(script).toContain(':typeof $hbReadyPosition');
+        expect(script).not.toContain('HB-MAC');
+        expect(script).not.toContain('HotBando-Provisioning-v1');
+        expect(script).not.toContain('configMacKey');
+        expect(script).not.toContain('hbPackage [/file get');
     });
 
-    test('removes the temp file before fetching so a stale file is never imported', () => {
-        const removeIdx = script.indexOf('/file remove [find name=$hbPackageFile]');
-        const fetchIdx = script.indexOf('/tool fetch url="https://example.test/api/zero-touch/provision"');
-        expect(removeIdx).toBeGreaterThan(-1);
-        expect(fetchIdx).toBeGreaterThan(-1);
-        expect(removeIdx).toBeLessThan(fetchIdx);
-    });
-
-    test('does not put the registration secret in poll or heartbeat URLs', () => {
-        expect(script).toContain('http-method=post');
-        expect(script).toContain('/api/zero-touch/provision" http-method=post');
-        expect(script).not.toContain('?secret=');
-        expect(script).toContain('/api/zero-touch/heartbeat" http-method=post');
-        expect(script).toContain('HotBando-Provisioning-v1:');
-        expect(script).toContain('check-certificate=yes');
+    test('refuses unrelated or duplicate named schedulers and never imports a pending marker', () => {
+        expect(script).toContain('Duplicate HotBando poll schedulers; left unchanged');
+        expect(script).toContain('not verified as HotBando-owned; left unchanged');
+        expect(script).toContain('[:find $hbStatus "# HOTBANDO-PROVISION-READY-V1"]');
+        expect(script).toContain('# HOTBANDO-PENDING-ROUTER-V1');
+        expect(script).not.toContain('/interface wireguard remove');
+        expect(script).not.toContain('/system scheduler remove [find name="hotbando-poll"]');
     });
 });
 

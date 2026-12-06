@@ -22,7 +22,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { registerRouter, provisionRouter, generateProvisioningPackage } = require('../utils/routerProvision');
 const { httpStatusForIdentityError, isRouterIdentityError, normalizeSerial } = require('../utils/routerIdentity');
-const { findRouterCredential, getRouterCredentialSet } = require('../services/routerCredentials');
+const { findRouterCredential } = require('../services/routerCredentials');
+const enrollmentSessions = require('../services/routerProvisioningSessions');
 const { rateLimit } = require('../middleware/security');
 const { getPublicBaseUrl } = require('../utils/publicBaseUrl');
 const db = require('../config/database');
@@ -278,10 +279,43 @@ function extractRouterPayload(req) {
         firmware: b.firmware,
         publicIp: b.public_ip || b.publicIp,
         routerId: b.router_id || b.device_id,
+        sessionId: b.session_id,
         locationId: b.location_id || null,
         ssid: b.ssid || null
     };
 }
+
+// Step 1 reports observed hardware facts. This endpoint makes no router record
+// and returns only a fixed ASCII status marker over certificate-verified TLS.
+router.post('/prepare', enrollRateLimit, async (req, res) => {
+    if (!req.secure) return res.status(426).json({ success: false, message: 'HTTPS is required' });
+    if (req.query?.preparation_token || req.query?.secret) {
+        return res.status(400).json({ success: false, message: 'Credentials are accepted only in POST bodies' });
+    }
+    try {
+        const result = await enrollmentSessions.verifyPreparation({
+            sessionId: req.body?.session_id,
+            preparationToken: req.body?.preparation_token,
+            serialNumber: req.body?.serial,
+            identity: req.body?.identity,
+            model: req.body?.model,
+            firmwareVersion: req.body?.firmware,
+            routerOsVersion: req.body?.routeros_version || req.body?.firmware
+        });
+        logger.info('Router preparation request verified', {
+            requestId: req.requestId || null, sessionId: result.sessionId, routerSerial: result.serialNumber
+        });
+        return res.set('Cache-Control', 'no-store, private')
+            .type('text/plain').send('# HOTBANDO-PREPARATION-VERIFIED-V1\n');
+    } catch (error) {
+        return sendRouterError(req, res, 'Router preparation verification failed', error, {
+            level: 'warn', status: error.code === 'HB_ROUTEROS_VERSION_UNSUPPORTED' ? 422 : 401,
+            errorCode: error.code || 'HB_ROUTER_PREPARATION_REJECTED',
+            safeMessage: error.message === 'RouterOS 7.19 or newer is required for certificate-verified enrollment'
+                ? error.message : 'Preparation could not be verified for this enrollment session'
+        });
+    }
+});
 
 // ── POST /register — atomically consume the owner's one-time session ──
 async function handleRegister(req, res) {
@@ -301,6 +335,10 @@ async function handleRegister(req, res) {
                     safeMessage: 'Provisioning credential is invalid or does not match this router'
                 });
         }
+        logger.info('Router enrollment registration request received', {
+            requestId: req.requestId || null, sessionId: payload.sessionId || null,
+            routerSerial: normalizeSerial(payload.serial) || null
+        });
         const result = await registerRouter(payload);
 
         res.set('Cache-Control', 'no-store, private');
@@ -308,9 +346,11 @@ async function handleRegister(req, res) {
         res.set('Content-Type', 'text/plain; charset=utf-8');
         res.set('X-HotBando-Router-ID', result.router.router_id);
         res.set('X-HotBando-Status', 'pending');
-        // Matches RouterOS: first 256 bits (64 hex chars) of SHA-512(secret).
-        const enrollmentMacKey = crypto.createHash('sha512').update(payload.provisioningSecret, 'utf8').digest('hex').slice(0, 64);
-        res.send(generateProvisioningPackage(result.script, enrollmentMacKey));
+        res.set('Cache-Control', 'no-store, private');
+        logger.info('Router enrollment committed; pending response generated', {
+            requestId: req.requestId || null, sessionId: payload.sessionId || null, routerID: result.router.router_id
+        });
+        res.send(`# HOTBANDO-REGISTRATION-VERIFIED-V1\n${result.script}`);
     } catch (error) {
         if (/one-time owner-issued|invalid, expired, revoked, or already used/i.test(error.message)) {
             return sendRouterError(req, res, 'Router enrollment credential rejected', error, {
@@ -334,12 +374,34 @@ router.get('/register', (_req, res) => res.status(405).set('Allow', 'POST').json
 // (routes/mikrotikSetup.js, protected by adminAuth). The former public route
 // leaked the secret to anyone who could reach the server.
 
+// Poll status is a small independent response. The router downloads the full
+// configuration only after this TLS-authenticated state says READY.
+async function serveProvisioningStatus(req, res) {
+    try {
+        const [rows] = await db.execute('SELECT setup_status FROM mikrotiks WHERE router_id = ?', [req.routerID]);
+        const setupStatus = rows[0]?.setup_status;
+        if (!setupStatus) return res.status(404).json({ success: false, message: 'Router not found' });
+        const marker = setupStatus === 'pending'
+            ? '# HOTBANDO-PENDING-V1\n'
+            : setupStatus === 'configuring'
+                ? '# HOTBANDO-PROVISION-READY-V1\n'
+                : setupStatus === 'configured'
+                    ? '# HOTBANDO-CONFIGURED-V1\n'
+                    : '# HOTBANDO-NOT-READY-V1\n';
+        res.set('Cache-Control', 'no-store, private').set('Content-Type', 'text/plain; charset=utf-8')
+            .set('X-HotBando-Status', setupStatus).send(marker);
+    } catch (error) {
+        return sendRouterError(req, res, 'Router provisioning status check failed', error, {
+            safeMessage: 'Router provisioning status could not be checked'
+        });
+    }
+}
+router.post('/provision/status', routerApiRateLimit, authRouterScope('poll'), serveProvisioningStatus);
+
 // ── POST /provision — per-router poll credential, body only ──
 async function serveScript(req, res) {
     try {
         const routerID = req.routerID;
-        const credentials = await getRouterCredentialSet(routerID);
-        if (!credentials) return res.status(401).json({ success: false, message: 'Router credentials are revoked' });
         const result = await provisionRouter({
             routerId: routerID
         });
@@ -351,10 +413,10 @@ async function serveScript(req, res) {
         res.set('X-HotBando-Status', result.status || (result.pending ? 'pending' : 'configuring'));
         if (!result.pending) {
             logger.info('Provisioning script delivered to router', { routerID });
-            res.send(generateProvisioningPackage(result.script, credentials.configMacKey));
+            res.send(generateProvisioningPackage(result.script));
             return;
         }
-        res.send('# HotBando PENDING: awaiting explicit owner approval\n');
+        res.send('# HOTBANDO-PENDING-V1\n');
     } catch (error) {
         return sendRouterError(req, res, 'Router configuration delivery failed', error, {
             safeMessage: 'Router configuration could not be delivered'
@@ -398,7 +460,7 @@ async function handleHeartbeat(req, res) {
         if (!routerID) return res.status(401).json({ success: false, message: 'Router authentication failed' });
 
         const [rows] = await db.execute(
-            'SELECT setup_status, ssid, wireguard_ip, wireguard_public_key, updated_at FROM mikrotiks WHERE router_id = ?',
+            'SELECT setup_status, ssid, wireguard_ip, wireguard_public_key, updated_at, last_heartbeat_at FROM mikrotiks WHERE router_id = ?',
             [routerID]
         );
         const router = rows[0] || null;
@@ -413,7 +475,7 @@ async function handleHeartbeat(req, res) {
             if (setupVerified) {
                 const [promotionResult] = await db.execute(
                     `UPDATE mikrotiks SET status = 'online', setup_status = 'configured', setup_step = 3,
-                        setup_completed_at = NOW(), wireguard_configured = 1, last_seen = NOW()
+                        setup_completed_at = NOW(), wireguard_configured = 1, last_seen = NOW(), last_heartbeat_at = NOW()
                      WHERE router_id = ? AND setup_status = 'configuring'`,
                     [routerID]
                 );
@@ -427,7 +489,7 @@ async function handleHeartbeat(req, res) {
         }
 
         await db.execute(
-            `UPDATE mikrotiks SET last_seen = NOW(),
+            `UPDATE mikrotiks SET last_seen = NOW(), last_heartbeat_at = NOW(),
                 status = CASE WHEN setup_status = 'configured' THEN 'online' ELSE status END
              WHERE router_id = ?`,
             [routerID]

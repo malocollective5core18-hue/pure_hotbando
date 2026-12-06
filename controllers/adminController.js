@@ -1376,7 +1376,7 @@ async getAdViewsForAnalytics(req, res) {
   async getAllRoutersStatus(req, res) {
     try {
       const [routers] = await db.execute(`
-        SELECT m.router_id, m.router_name, m.setup_status, m.wireguard_configured,
+        SELECT m.router_id, m.router_name, m.setup_status, m.wireguard_configured, m.last_seen,
                (SELECT COUNT(*) FROM users u WHERE u.last_router_id = m.router_id AND u.role = 'customer') AS total_users,
                (SELECT COUNT(*) FROM users u WHERE u.last_router_id = m.router_id
                  AND u.usage_until > NOW() AND u.role = 'customer') AS active_users
@@ -1393,6 +1393,8 @@ async getAdViewsForAnalytics(req, res) {
           return {
             routerId: router.router_id,
             routerName: router.router_name,
+            lastHeartbeatAt: router.last_seen || null,
+            lastHandshakeAt: wgPeers.get(String(router.router_id))?.lastHandshakeAt || null,
             isOnline,
             apiReachable: health.status === 'online',
             totalUsers: Number(router.total_users) || 0,
@@ -1406,6 +1408,8 @@ async getAdViewsForAnalytics(req, res) {
           return {
             routerId: router.router_id,
             routerName: router.router_name,
+            lastHeartbeatAt: router.last_seen || null,
+            lastHandshakeAt: wgPeers.get(String(router.router_id))?.lastHandshakeAt || null,
             isOnline: tunnelOnline,
             apiReachable: false,
             totalUsers: Number(router.total_users) || 0,
