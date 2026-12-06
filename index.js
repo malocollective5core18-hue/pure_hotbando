@@ -494,8 +494,12 @@ app.use((req, res) => {
 // Error handler — never render an EJS template.
 app.use((err, req, res, next) => {
     const logger = require('./utils/logger');
-    const errorId = 'HB-API-UNHANDLED';
-    logger.error('Server Error', { errorId, requestId: req.requestId, message: err.message, stack: err.stack });
+    const errorId = `HB-ERR-${require('crypto').randomUUID()}`;
+    logger.error('Server Error', {
+        errorId, requestId: req.requestId, method: req.method, path: req.path,
+        message: err.message, code: err.code, detail: err.detail, hint: err.hint,
+        table: err.table, column: err.column, constraint: err.constraint, stack: err.stack
+    });
     res.status(500).json({
         success: false,
         message: 'Server error. Please try again.',

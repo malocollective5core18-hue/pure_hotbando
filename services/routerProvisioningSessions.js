@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const db = require('../config/database');
 const { normalizeSerial } = require('../utils/routerIdentity');
+const logger = require('../utils/logger');
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const GENERIC_INVALID_SESSION = 'Provisioning credential is invalid, expired, revoked, or already used';
@@ -21,17 +22,21 @@ function validateTargetSerial(serial) {
     return normalized;
 }
 
-async function createSession({ ownerId, serialNumber, routerId = null }) {
+async function createSession({ ownerId, serialNumber, routerId = null, requestId = null }) {
     const owner = validOwnerId(ownerId);
     const serial = validateTargetSerial(serialNumber);
     const sessionId = crypto.randomUUID();
     const secret = crypto.randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
-    const connection = await db.getConnection();
+    let connection;
+    let operation = 'acquire_database_connection';
     try {
+        connection = await db.getConnection();
+        operation = 'begin_transaction';
         await connection.beginTransaction();
         let targetRouterId = routerId;
         if (routerId) {
+            operation = 'lookup_target_router';
             const [matches] = await connection.execute(
                 'SELECT router_id, serial_number, setup_status FROM mikrotiks WHERE router_id = ? FOR UPDATE', [routerId]
             );
@@ -41,6 +46,7 @@ async function createSession({ ownerId, serialNumber, routerId = null }) {
             if (!['pending', 'failed'].includes(matches[0].setup_status)) {
                 throw new Error('This router already has an active enrollment; use credential rotation instead');
             }
+            operation = 'lookup_router_credentials';
             const [credentialRows] = await connection.execute(
                 'SELECT revoked_at FROM router_credentials WHERE router_id = ? FOR UPDATE', [routerId]
             );
@@ -48,6 +54,7 @@ async function createSession({ ownerId, serialNumber, routerId = null }) {
                 throw new Error('This router already has active credentials; use credential rotation instead');
             }
         } else {
+            operation = 'lookup_router_by_serial';
             const [matches] = await connection.execute(
                 `SELECT m.router_id, m.serial_number, m.setup_status, c.router_id AS credential_router_id, c.revoked_at
                  FROM mikrotiks m LEFT JOIN router_credentials c ON c.router_id = m.router_id
@@ -62,26 +69,49 @@ async function createSession({ ownerId, serialNumber, routerId = null }) {
                 targetRouterId = matches[0].router_id;
             }
         }
+        operation = 'expire_prior_sessions';
         await connection.execute(
             `UPDATE router_provisioning_sessions
              SET state = CASE WHEN expires_at <= NOW() THEN 'expired' ELSE 'revoked' END,
                  revoked_at = CASE WHEN expires_at <= NOW() THEN revoked_at ELSE NOW() END
              WHERE target_serial_normalized = ? AND state = 'issued'`, [serial]
         );
+        operation = 'insert_provisioning_session';
         await connection.execute(
             `INSERT INTO router_provisioning_sessions
              (session_id, owner_user_id, target_router_id, target_serial_normalized, secret_hash, state, expires_at)
-             VALUES (?, ?, ?, ?, ?, 'issued', ?)`,
+             VALUES (?, ?, ?, ?, ?, 'issued', ?) RETURNING session_id`,
             [sessionId, owner, targetRouterId, serial, hashToken(secret), expiresAt]
         );
+        operation = 'commit_transaction';
         await connection.commit();
         return { sessionId, secret, serialNumber: serial, routerId: targetRouterId, createdAt: new Date(), expiresAt };
     } catch (error) {
-        try { await connection.rollback(); } catch (_) {}
+        error.operation = error.operation || operation;
+        logger.error('Router enrollment session service failed', {
+            requestId,
+            operation,
+            message: error.message,
+            code: error.code,
+            detail: error.detail,
+            hint: error.hint,
+            table: error.table,
+            column: error.column,
+            constraint: error.constraint,
+            stack: error.stack
+        });
+        if (connection) {
+            try { await connection.rollback(); } catch (rollbackError) {
+                logger.error('Router enrollment transaction rollback failed', {
+                    requestId, operation: 'rollback_transaction', message: rollbackError.message,
+                    code: rollbackError.code, stack: rollbackError.stack
+                });
+            }
+        }
         if (error.code === '23505') throw new Error('An enrollment for this router was generated concurrently; refresh and try again');
         throw error;
     } finally {
-        connection.release();
+        if (connection) connection.release();
     }
 }
 

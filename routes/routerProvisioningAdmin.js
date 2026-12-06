@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const { adminAuth } = require('../middleware/authMiddleware');
 const sessions = require('../services/routerProvisioningSessions');
@@ -34,6 +35,7 @@ router.post('/sessions', ownerProvisionLimit, async (req, res) => {
         const serialNumber = String(req.body?.serialNumber || req.body?.serial_number || '').trim();
         const result = await sessions.createSession({
             ...ownerContext(req), serialNumber,
+            requestId: req.requestId,
             routerId: req.body?.routerId || req.body?.router_id || null
         });
         const script = generateBootstrapScript({
@@ -56,11 +58,38 @@ router.post('/sessions', ownerProvisionLimit, async (req, res) => {
             bootstrapScript: script
         });
     } catch (error) {
-        logger.warn('Router enrollment session creation failed', { message: error.message, ownerId: req.user?.id });
-        if (error instanceof TypeError) return res.status(400).json({ success: false, message: error.message });
+        const errorId = `HB-ERR-${crypto.randomUUID()}`;
+        const diagnostic = {
+            errorId,
+            requestId: req.requestId || null,
+            code: error.code || (error instanceof TypeError ? 'INVALID_ENROLLMENT_REQUEST' : 'PROVISIONING_SESSION_CREATE_FAILED'),
+            message: error.message,
+            operation: error.operation || null
+        };
+        logger.error('Router enrollment session creation failed', {
+            ...diagnostic,
+            ownerId: req.user?.id,
+            detail: error.detail,
+            hint: error.hint,
+            table: error.table,
+            column: error.column,
+            constraint: error.constraint,
+            stack: error.stack
+        });
+        if (error instanceof TypeError) {
+            return res.status(400).json({ success: false, message: error.message, error_id: errorId, request_id: req.requestId || null });
+        }
         const knownConflict = /already enrolled|already has an active enrollment|ambiguous|generated concurrently|resolve the duplicate/i.test(error.message || '');
-        if (knownConflict) return res.status(409).json({ success: false, message: error.message });
-        res.status(503).json({ success: false, message: 'Unable to create provisioning session right now' });
+        if (knownConflict) {
+            return res.status(409).json({ success: false, message: error.message, error_id: errorId, request_id: req.requestId || null });
+        }
+        res.status(503).json({
+            success: false,
+            message: 'Unable to create provisioning session right now',
+            error_id: errorId,
+            request_id: req.requestId || null,
+            diagnostic
+        });
     }
 });
 
