@@ -292,7 +292,9 @@ function generateBootstrapScript({ registrationSecret, expectedSerial, targetRou
 # Session: ${sessionId}
 # Run only on the router whose serial the owner approved.
 
+:onerror hbEnrollmentError in={
 :local hbVersion [/system resource get version]
+:put ("RouterOS detected: " . $hbVersion)
 :local hbDot [:find $hbVersion "."]
 :if ([:typeof $hbDot] = "nil") do={ :error "Cannot parse RouterOS version; no changes were made" }
 :local hbMajor [:tonum [:pick $hbVersion 0 $hbDot]]
@@ -301,13 +303,12 @@ function generateBootstrapScript({ registrationSecret, expectedSerial, targetRou
 :local hbMinor [:tonum [:pick $hbVersion ($hbDot + 1) $hbMinorEnd]]
 :if (($hbMajor < 7) or ($hbMajor = 7 and $hbMinor < 19)) do={ :error "HotBando secure enrollment requires RouterOS 7.19 or newer; no changes were made" }
 :local hbShaProbe ""
-:do { :set hbShaProbe [:convert "HotBando SHA-512 capability probe" transform=sha512] } on-error={ :error "RouterOS SHA-512 support is required; enrollment stopped before sending the credential" }
+:set hbShaProbe [:convert "HotBando SHA-512 capability probe" transform=sha512]
 :if ([:len $hbShaProbe] != 128) do={ :error "RouterOS SHA-512 output is invalid; enrollment stopped" }
-:set hbShaProbe
-:do { :resolve "${PUBLIC_HOSTNAME}" } on-error={ :error "DNS lookup failed; enrollment stopped" }
+:set hbShaProbe ""
+:local hbResolvedAddress [:resolve "${PUBLIC_HOSTNAME}"]
 
-:local hbSerial ""
-:do { :set hbSerial [/system routerboard get serial-number] } on-error={ :error "Could not read RouterBOARD serial; enrollment stopped" }
+:local hbSerial [/system routerboard get serial-number]
 :if ([:len $hbSerial] = 0) do={ :error "RouterBOARD serial is empty; enrollment stopped" }
 :local hbIdentity [/system identity get name]
 :local hbModel [/system resource get board-name]
@@ -358,8 +359,8 @@ function generateBootstrapScript({ registrationSecret, expectedSerial, targetRou
   :do { /file remove [find name=$hbVerifiedFile] } on-error={}
   :if ($hbAttempt < 3) do={ :delay 3s }
 }
-:set hbEnrollmentSecret
-:set hbPostData
+:set hbEnrollmentSecret ""
+:set hbPostData ""
 :if (!$hbAccepted) do={
   :do { /file remove [find name=$hbResponseFile] } on-error={}
   :do { /file remove [find name=$hbVerifiedFile] } on-error={}
@@ -373,6 +374,7 @@ function generateBootstrapScript({ registrationSecret, expectedSerial, targetRou
 }
 :do { /file remove [find name=$hbVerifiedFile] } on-error={}
 :put "Enrollment accepted. Router remains pending until explicit owner approval."
+} do={ :put ("Enrollment stopped safely: " . $hbEnrollmentError . ". Setup was not confirmed.") }
 `;
 }
 function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
