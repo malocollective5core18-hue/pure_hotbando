@@ -190,7 +190,40 @@ async function verifyPreparation({ sessionId, preparationToken, serialNumber, id
         [serial, safeValue(identity, 255), safeValue(model, 255), safeValue(firmwareVersion, 100),
             version.slice(0, 100), sessionId, hashToken(preparationToken), serial, serial]
     );
-    if (!updated?.length) throw new Error(GENERIC_INVALID_SESSION);
+    if (!updated?.length) {
+        const [diagnosticRows] = await db.execute(
+            `SELECT state, revoked_at,
+                    (expires_at <= NOW()) AS expired,
+                    (preparation_token_hash = ?) AS token_matches,
+                    (target_serial_normalized = ?) AS target_serial_matches,
+                    (preparation_verified_at IS NULL OR preparation_serial_normalized = ?) AS prior_serial_matches
+             FROM router_provisioning_sessions WHERE session_id = ?`,
+            [hashToken(preparationToken), serial, serial, sessionId]
+        );
+        const row = diagnosticRows?.[0];
+        const details = {
+            sessionId,
+            sessionFound: !!row,
+            tokenMatches: row ? row.token_matches === true : false,
+            targetSerialMatches: row ? row.target_serial_matches === true : false,
+            sessionState: row?.state || null,
+            revoked: !!row?.revoked_at,
+            expired: row?.expired === true,
+            priorSerialMatches: row ? row.prior_serial_matches === true : false
+        };
+        let code = 'HB_PREPARATION_STATE_CONFLICT';
+        if (!row) code = 'HB_PREPARATION_SESSION_NOT_FOUND';
+        else if (!details.tokenMatches) code = 'HB_PREPARATION_TOKEN_MISMATCH';
+        else if (!details.targetSerialMatches) code = 'HB_PREPARATION_SERIAL_MISMATCH';
+        else if (details.revoked) code = 'HB_PREPARATION_SESSION_REVOKED';
+        else if (row.state !== 'issued') code = 'HB_PREPARATION_SESSION_NOT_ACTIVE';
+        else if (details.expired) code = 'HB_PREPARATION_SESSION_EXPIRED';
+        else if (!details.priorSerialMatches) code = 'HB_PREPARATION_SERIAL_CHANGED';
+        const error = new Error(GENERIC_INVALID_SESSION);
+        error.code = code;
+        error.diagnosticDetails = details;
+        throw error;
+    }
     logger.info('Router preparation verified', {
         sessionId, routerSerial: serial, routerOsVersion: version.slice(0, 100)
     });

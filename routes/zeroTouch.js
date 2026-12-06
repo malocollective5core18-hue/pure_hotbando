@@ -232,6 +232,7 @@ function sendRouterError(req, res, operation, error, options = {}) {
         table: error.table,
         column: error.column,
         constraint: error.constraint,
+        diagnosticDetails: error.diagnosticDetails,
         stack: error.stack
     };
     try {
@@ -244,6 +245,16 @@ function sendRouterError(req, res, operation, error, options = {}) {
             errorId, requestId, operation, loggingError: loggingError.message
         });
     }
+    if (status === 401) {
+        // RouterOS Fetch rejects a 401 without an authentication challenge.
+        // Use an explicit enrollment challenge (the credential is POST-body
+        // scoped, so do not advertise Basic or Bearer auth here).
+        res.set('WWW-Authenticate', `HotBandoEnrollment realm="router-enrollment", error="${errorCode}", error_id="${errorId}"`);
+    }
+    res.set('Cache-Control', 'no-store, private')
+        .set('X-HotBando-Error-ID', errorId)
+        .set('X-HotBando-Error-Code', errorCode);
+    if (requestId) res.set('X-Request-ID', requestId);
     return res.status(status).json({
         success: false,
         message: options.safeMessage || (isRouterIdentityError(error) ? error.message : 'Router operation could not be completed'),

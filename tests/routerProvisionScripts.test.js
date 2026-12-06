@@ -48,6 +48,9 @@ describe('independent RouterOS enrollment steps', () => {
     test('preparation is a standalone read-only server-verified step', () => {
         expect(prep).toContain('/api/zero-touch/prepare');
         expect(prep).toContain('check-certificate=yes');
+        expect(prep).toContain('as-value');
+        expect(prep).toContain('http-headers');
+        expect(prep).toContain('Server trace headers:');
         expect(prep).toContain('[/system routerboard get serial-number]');
         expect(prep).toContain('routeros_version=');
         expect(prep).toContain('# HOTBANDO-PREPARATION-VERIFIED-V1');

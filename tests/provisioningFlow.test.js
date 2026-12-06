@@ -93,10 +93,28 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(response.body.error_code).toBe('HB_ROUTEROS_VERSION_UNSUPPORTED');
         expect(response.body.error_id).toMatch(/^HB-ERR-[0-9a-f-]{36}$/i);
         expect(response.body.request_id).toBe('test-router-request-id');
+        expect(response.headers['x-hotbando-error-id']).toBe(response.body.error_id);
+        expect(response.headers['x-hotbando-error-code']).toBe('HB_ROUTEROS_VERSION_UNSUPPORTED');
         expect(logger.warn).toHaveBeenCalledWith('Router preparation verification failed', expect.objectContaining({
             requestId: 'test-router-request-id', errorCode: 'HB_ROUTEROS_VERSION_UNSUPPORTED'
         }));
         logger.warn.mockReset();
+    });
+
+    test('401 preparation errors include a valid RouterOS-readable challenge and trace headers', async () => {
+        mockVerifyPreparation.mockRejectedValueOnce(Object.assign(
+            new Error('Provisioning credential is invalid, expired, revoked, or already used'),
+            { code: 'HB_PREPARATION_TOKEN_MISMATCH' }
+        ));
+        const response = await https(request(app).post('/api/zero-touch/prepare')).send({
+            session_id: SESSION_ID, preparation_token: 'p'.repeat(43), serial: 'ABC-123', routeros_version: '7.19.1'
+        });
+
+        expect(response.status).toBe(401);
+        expect(response.headers['www-authenticate']).toContain('HotBandoEnrollment');
+        expect(response.headers['www-authenticate']).toContain(response.body.error_id);
+        expect(response.headers['x-hotbando-error-id']).toBe(response.body.error_id);
+        expect(response.headers['x-hotbando-error-code']).toBe('HB_PREPARATION_TOKEN_MISMATCH');
     });
 
     test('poll status returns only a TLS-authenticated state marker and never a full config while pending', async () => {

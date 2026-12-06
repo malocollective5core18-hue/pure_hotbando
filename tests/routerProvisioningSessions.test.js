@@ -66,11 +66,19 @@ describe('owner-issued provisioning session primitives', () => {
             serialNumber: 'SERIAL123', routerOsVersion: '7.18.2'
         })).rejects.toMatchObject({ code: 'HB_ROUTEROS_VERSION_UNSUPPORTED' });
         db.execute.mockResolvedValueOnce([[]]);
+        db.execute.mockResolvedValueOnce([[{
+            state: 'issued', revoked_at: null, expired: false, token_matches: true,
+            target_serial_matches: false, prior_serial_matches: true
+        }]]);
         await expect(sessions.verifyPreparation({
             sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'p'.repeat(43),
             serialNumber: 'WRONG-SERIAL', routerOsVersion: '7.19.1'
-        })).rejects.toThrow(/invalid, expired, revoked, or already used/);
-        expect(db.execute).toHaveBeenCalledTimes(1);
+        })).rejects.toMatchObject({
+            message: expect.stringMatching(/invalid, expired, revoked, or already used/),
+            code: 'HB_PREPARATION_SERIAL_MISMATCH',
+            diagnosticDetails: expect.objectContaining({ targetSerialMatches: false, tokenMatches: true })
+        });
+        expect(db.execute).toHaveBeenCalledTimes(2);
     });
 
     test('only one of two concurrent consumers succeeds; replay is rejected', async () => {
