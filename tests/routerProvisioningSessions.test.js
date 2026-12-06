@@ -158,6 +158,37 @@ describe('owner-issued provisioning session primitives', () => {
         expect(work).toHaveBeenCalledTimes(1);
     });
 
+    test('registration database failure rolls back session consumption so a safe retry can succeed', async () => {
+        const state = { consumed: false };
+        const connections = [];
+        db.getConnection.mockImplementation(async () => {
+            const connection = connectionFor(state);
+            const rollback = connection.rollback;
+            connection.rollback = jest.fn(async () => {
+                state.consumed = false;
+                await rollback();
+            });
+            connections.push(connection);
+            return connection;
+        });
+        const request = {
+            secret: 'x'.repeat(43), serialNumber: 'SERIAL123',
+            sessionId: '123e4567-e89b-42d3-a456-426614174000'
+        };
+        const failOnce = jest.fn()
+            .mockRejectedValueOnce(Object.assign(new Error('credential insert failed'), { code: '42703' }))
+            .mockResolvedValue({ router: { router_id: 'HB-SERIAL123', setup_status: 'pending' }, created: true });
+
+        await expect(sessions.withConsumedSession(request, failOnce)).rejects.toThrow('credential insert failed');
+        expect(state.consumed).toBe(false);
+        const retried = await sessions.withConsumedSession(request, failOnce);
+
+        expect(retried.router.router_id).toBe('HB-SERIAL123');
+        expect(failOnce).toHaveBeenCalledTimes(2);
+        expect(connections[0].rollback).toHaveBeenCalledTimes(1);
+        expect(connections[1].commit).toHaveBeenCalledTimes(1);
+    });
+
     test('refuses blank identity and weak credential inputs before database access', async () => {
         await expect(sessions.withConsumedSession({ secret: 'short', serialNumber: 'SERIAL123', sessionId: '123e4567-e89b-42d3-a456-426614174000' }, async () => ({})))
             .rejects.toThrow(/invalid, expired, revoked, or already used/);

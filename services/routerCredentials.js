@@ -24,7 +24,7 @@ async function insertCredentialSet(connection, routerId, set) {
         `INSERT INTO router_credentials
          (router_id, heartbeat_token_hash, heartbeat_token_encrypted, poll_token_hash, poll_token_encrypted,
           management_token_hash, management_token_encrypted, config_mac_key_encrypted)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING router_id`,
         [routerId, hashToken(set.heartbeatToken), encrypt(set.heartbeatToken), hashToken(set.pollToken), encrypt(set.pollToken),
             hashToken(set.managementToken), encrypt(set.managementToken), encrypt(set.configMacKey)]
     );

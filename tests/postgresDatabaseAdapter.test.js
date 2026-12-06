@@ -57,6 +57,20 @@ describe('PostgreSQL SQL compatibility adapter', () => {
             .toThrow(/explicit PostgreSQL ON CONFLICT/);
     });
 
+    test('does not append a nonexistent id return column to router credential inserts', () => {
+        const q = rewriteSql(
+            `INSERT INTO router_credentials
+             (router_id, heartbeat_token_hash, heartbeat_token_encrypted, poll_token_hash, poll_token_encrypted,
+              management_token_hash, management_token_encrypted, config_mac_key_encrypted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING router_id`,
+            ['router-1', 'h1', 'e1', 'h2', 'e2', 'h3', 'e3', 'e4']
+        );
+
+        expect(q.text).toMatch(/VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8\) RETURNING router_id$/);
+        expect(q.text).not.toMatch(/RETURNING id\s*$/);
+        expect(q.values[0]).toBe('router-1');
+    });
+
     test('quotes MySQL router credential column named user for PostgreSQL', () => {
         expect(rewriteSql('UPDATE mikrotiks SET user = ? WHERE id = ?', ['router-admin', 3]).text)
             .toMatch(/^UPDATE mikrotiks SET "user"\s*= \$1 WHERE id = \$2$/);

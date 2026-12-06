@@ -156,7 +156,14 @@ async function withConsumedSession({ secret, serialNumber, routerId = null, sess
         });
         return result;
     } catch (error) {
-        try { await connection.rollback(); } catch (_) {}
+        try { await connection.rollback(); } catch (rollbackError) {
+            logger.error('Router enrollment transaction rollback failed', {
+                operation: 'rollback_registration_transaction',
+                message: rollbackError.message,
+                code: rollbackError.code,
+                stack: rollbackError.stack
+            });
+        }
         throw error;
     } finally {
         connection.release();
