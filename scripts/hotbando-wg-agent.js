@@ -55,6 +55,23 @@ function timingSafeEqualHex(left, right) {
 }
 
 function sha256(body) { return crypto.createHash('sha256').update(body).digest('hex'); }
+function normalizeRequestId(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : null;
+}
+
+function safeErrorDiagnostic(error) {
+    let message = String(error?.message || error || 'Unknown host operation error');
+    const secrets = [HMAC_SECRET, process.env.WG_AGENT_TLS_KEY, process.env.WG_PRIVATE_KEY, process.env.WG_PRESHARED_KEY]
+        .filter(value => typeof value === 'string' && value.length >= 16);
+    for (const secret of secrets) message = message.split(secret).join('[REDACTED]');
+    message = message
+        .replace(/(private[_ -]?key|preshared[_ -]?key|hmac[_ -]?secret|authorization|bearer|token)(["']?\s*[:=]\s*["']?)[^"',\s;\]}]+/gi, '$1$2[REDACTED]')
+        .replace(/(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=/g, '[REDACTED_WIREGUARD_KEY]')
+        .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_TOKEN]')
+        .replace(/[\r\n\t]+/g, ' ')
+        .slice(0, 600);
+    return { name: String(error?.name || 'Error').slice(0, 80), code: String(error?.code || 'WG_HOST_OPERATION_FAILED').slice(0, 100), message };
+}
 
 function isValidIpv4(value) {
     if (typeof value !== 'string' || net.isIP(value) !== 4) return false;
@@ -623,6 +640,7 @@ async function perform(operation, payload) {
 function createHandler() {
     return async (req, res) => {
         const send = (status, value) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
+        let traceId = null;
         try {
             if (req.method !== 'POST' || !/^\/v1\/[a-z-]+$/.test(req.url || '')) return send(404, { success: false, code: 'NOT_FOUND', message: 'Not found' });
             const secret = HMAC_SECRET;
@@ -652,6 +670,7 @@ function createHandler() {
             let payload;
             try { payload = JSON.parse(bodyBuffer.toString('utf8') || '{}'); }
             catch (_) { return send(400, { success: false, code: 'INVALID_JSON', message: 'Request body must be valid JSON' }); }
+            traceId = normalizeRequestId(payload?.requestId);
             const operation = req.url.slice('/v1/'.length);
             const mutate = ['sync-peers', 'apply-peer', 'remove-peer'].includes(operation);
             const task = () => perform(operation, payload);
@@ -663,11 +682,12 @@ function createHandler() {
             const status = error.statusCode || 503;
             const errorId = `HB-WG-${crypto.randomUUID()}`;
             const code = error.code || 'WG_HOST_OPERATION_FAILED';
+            const diagnostic = safeErrorDiagnostic(error);
             const safeMessage = error.statusCode && error.statusCode < 500
                 ? error.message
-                : 'Host operation failed. Inspect the host journal using error_id.';
-            process.stderr.write(`${new Date().toISOString()} ${errorId} ${req.method} ${req.url} ${code}\n`);
-            return send(status, { success: false, error_id: errorId, code, message: safeMessage });
+                : diagnostic.message;
+            process.stderr.write(`${new Date().toISOString()} ${errorId} request_id=${traceId || 'none'} ${req.method} ${req.url} ${code} ${JSON.stringify(diagnostic)}\n`);
+            return send(status, { success: false, error_id: errorId, error_code: code, request_id: traceId, message: safeMessage, diagnostic });
         }
     };
 }
@@ -685,5 +705,5 @@ function start() {
 if (require.main === module) start();
 module.exports = { createHandler, perform, verifyDescriptor, writeAndApplyPeer, writeAndApplyPeers, syncPeerDescriptors,
     applyPeerDescriptor, validatePeerAllocations, parseAllowedIpOutput, parseConfigPeerAllocations,
-    parseInterfaceAddressOutput, readManagedDescriptors, isValidKey, isValidIpv4, ipInNetwork,
+    parseInterfaceAddressOutput, readManagedDescriptors, isValidKey, isValidIpv4, ipInNetwork, safeErrorDiagnostic,
     timingSafeEqualHex, DEFAULT_BIND, BIND, NETWORK_CIDR, NETWORK, RESERVED_CIDRS, start };
