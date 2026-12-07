@@ -32,8 +32,8 @@ jest.mock('../utils/logger', () => ({
 }));
 jest.mock('../utils/encryption', () => ({
     encrypt: (v) => `enc:${v}`,
-    decrypt: (v) => v,
-    isEncrypted: () => false
+    decrypt: (v) => String(v || '').startsWith('enc:') ? String(v).slice(4) : v,
+    isEncrypted: (v) => String(v || '').startsWith('enc:')
 }));
 
 const db = require('../config/database');
@@ -88,7 +88,12 @@ beforeEach(() => {
     }
     state.row = baseRow();
     fs.writeFileSync(process.env.WG_STATUS_FILE, JSON.stringify({ running: true, listenPort: 443, allowedIps: ['10.7.0.2'], peerHandshakes: {}, activePeers: 0 }));
-    db.execute.mockImplementation(async (sql) => {
+    db.execute.mockImplementation(async (sql, params = []) => {
+        if (/UPDATE mikrotiks SET wireguard_private_key = \?/.test(sql)) {
+            state.row.wireguard_private_key = params[0];
+            state.row.wireguard_preshared_key = params[1];
+            return [{ affectedRows: 1 }, []];
+        }
         if (/SELECT \* FROM mikrotiks WHERE router_id = \?/.test(sql)) {
             return [[{ ...state.row }], []];
         }

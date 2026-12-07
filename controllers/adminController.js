@@ -1309,26 +1309,64 @@ async getAdViewsForAnalytics(req, res) {
   }
 
   async updateRouter(req, res) {
+    let router = null;
+    let wireguard = null;
+    let peerRemoved = false;
+    let peerAdded = false;
     try {
       const { id } = req.params;
       const { router_name, host, user, password, port, ssid, status } = req.body;
-      const [routers] = await db.execute('SELECT id FROM mikrotiks WHERE id = ?', [id]);
+      const [routers] = await db.execute('SELECT id, router_id, status, setup_status, wireguard_ip, wireguard_public_key FROM mikrotiks WHERE id = ?', [id]);
       if (routers.length === 0) {
         return res.status(404).json({ success: false, message: 'Router hakupatikana' });
       }
+      router = routers[0];
+      wireguard = require('../utils/wireguard');
+      const suspending = status === 'maintenance' && router.status !== 'maintenance';
+      const resuming = router.status === 'maintenance' && status !== 'maintenance' &&
+        ['configuring', 'configured'].includes(router.setup_status);
+
+      if (suspending && router.wireguard_public_key && ['configuring', 'configured'].includes(router.setup_status)) {
+        const removal = await wireguard.removePeerFromServer(router.wireguard_public_key);
+        if (!removal.success) return res.status(503).json({ success: false, message: 'Router suspension could not be synchronized with the WireGuard host', code: 'WG_PEER_REMOVE_FAILED' });
+        if (!removal.removed) return res.status(409).json({ success: false, message: 'The live peer is not verified as HotBando-owned; router status was not changed', code: 'WG_PEER_OWNERSHIP_UNVERIFIED' });
+        peerRemoved = true;
+      }
+
+      if (resuming && router.wireguard_public_key && router.wireguard_ip) {
+        const addition = await wireguard.addPeerToServer(router.router_id, router.wireguard_public_key, router.wireguard_ip);
+        if (!addition.success || addition.applied !== true) {
+          return res.status(503).json({ success: false, message: 'Router resume is blocked because the WireGuard host did not confirm the peer', code: 'WG_PEER_APPLY_FAILED' });
+        }
+        peerAdded = true;
+      }
+
       if (password) {
         await db.execute(
           'UPDATE mikrotiks SET router_name = ?, host = ?, user = ?, password = ?, port = ?, ssid = ?, status = ?, updated_at = NOW() WHERE id = ?',
-          [router_name, host, user, require('../utils/encryption').encrypt(password), port, ssid, status, id]
+          [router_name, host, user, require('../utils/encryption').encrypt(password), port, ssid, resuming ? 'offline' : status, id]
         );
       } else {
         await db.execute(
           'UPDATE mikrotiks SET router_name = ?, host = ?, user = ?, port = ?, ssid = ?, status = ?, updated_at = NOW() WHERE id = ?',
-          [router_name, host, user, port, ssid, status, id]
+          [router_name, host, user, port, ssid, resuming ? 'offline' : status, id]
         );
       }
       return res.json({ success: true, message: 'Router imebadilishwa kikamilifu' });
     } catch (error) {
+      if (router && wireguard && router.wireguard_public_key && router.wireguard_ip) {
+        try {
+          if (peerRemoved) {
+            const restored = await wireguard.addPeerToServer(router.router_id, router.wireguard_public_key, router.wireguard_ip);
+            if (!restored.success || restored.applied !== true) error.message += '; WireGuard peer rollback could not be confirmed';
+          } else if (peerAdded) {
+            const removed = await wireguard.removePeerFromServer(router.wireguard_public_key);
+            if (!removed.success || !removed.removed) error.message += '; WireGuard peer rollback could not be confirmed';
+          }
+        } catch (rollbackError) {
+          error.message += `; WireGuard peer rollback failed: ${rollbackError.message}`;
+        }
+      }
       console.error('Hitilafu katika kubadilisha router:', error);
       return res.status(500).json({ success: false, message: 'Imeshindikana kubadilisha router', error: error.message });
     }
@@ -1522,7 +1560,35 @@ async getAdViewsForAnalytics(req, res) {
   async deleteRouter(req, res) {
     try {
       const { id } = req.params;
-      const [result] = await db.execute('DELETE FROM mikrotiks WHERE id = ? OR router_id = ?', [id, id]);
+      const [routers] = await db.execute(
+        'SELECT id, router_id, setup_status, wireguard_public_key FROM mikrotiks WHERE id = ? OR router_id = ?', [id, id]
+      );
+      const router = routers[0];
+      if (!router) return res.status(404).json({ success: false, message: 'Router hakupatikana' });
+
+      let peerRemoved = false;
+      if (router.wireguard_public_key && ['configuring', 'configured'].includes(router.setup_status)) {
+        const wireguard = require('../utils/wireguard');
+        const removal = await wireguard.removePeerFromServer(router.wireguard_public_key);
+        if (!removal.success) return res.status(503).json({ success: false, message: 'Router cannot be deleted until WireGuard peer removal is confirmed', code: 'WG_PEER_REMOVE_FAILED' });
+        if (!removal.removed) return res.status(409).json({ success: false, message: 'The live peer is not verified as HotBando-owned; router was not deleted', code: 'WG_PEER_OWNERSHIP_UNVERIFIED' });
+        peerRemoved = true;
+      }
+
+      let result;
+      try {
+        [result] = await db.execute('DELETE FROM mikrotiks WHERE id = ? OR router_id = ?', [id, id]);
+      } catch (deleteError) {
+        if (peerRemoved) {
+          const wireguard = require('../utils/wireguard');
+          const [remaining] = await db.execute('SELECT wireguard_ip FROM mikrotiks WHERE router_id = ?', [router.router_id]);
+          if (remaining[0]?.wireguard_ip) {
+            const restored = await wireguard.addPeerToServer(router.router_id, router.wireguard_public_key, remaining[0].wireguard_ip);
+            if (!restored.success || restored.applied !== true) deleteError.message += '; WireGuard peer rollback could not be confirmed';
+          }
+        }
+        throw deleteError;
+      }
       if (result.affectedRows === 0) {
         return res.status(404).json({ success: false, message: 'Router hakupatikana' });
       }

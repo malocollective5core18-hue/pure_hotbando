@@ -2,6 +2,7 @@
 
 const OWNER_PREFIX = 'HotBando:quick-wg:';
 const INTERFACE_NAME = 'wg-hotbando';
+const { encrypt, decrypt } = require('./encryption');
 
 function equals(actual, expected) {
     return String(actual ?? '') === String(expected ?? '');
@@ -115,8 +116,8 @@ async function loadOrCreateRouterKeys({ db, routerId, wireguardService }) {
     if (values.every(Boolean)) {
         return {
             assignedIp: saved.wireguard_ip,
-            routerKeys: { publicKey: saved.wireguard_public_key, privateKey: saved.wireguard_private_key },
-            presharedKey: saved.wireguard_preshared_key || ''
+            routerKeys: { publicKey: saved.wireguard_public_key, privateKey: decrypt(saved.wireguard_private_key) },
+            presharedKey: decrypt(saved.wireguard_preshared_key) || ''
         };
     }
     if (values.some(Boolean)) throw new Error('Saved WireGuard identity is incomplete; refusing to replace a partial router identity');
@@ -134,7 +135,7 @@ async function persistRouterWireGuard({ db, routerId, assignedIp, routerKeys, pr
             wireguard_preshared_key=?, wireguard_configured=0, setup_status='configuring',
             setup_completed_at=NULL, updated_at=NOW()
         WHERE router_id=?
-    `, [assignedIp, routerKeys.publicKey, routerKeys.privateKey, presharedKey || '', routerId]);
+    `, [assignedIp, routerKeys.publicKey, encrypt(routerKeys.privateKey), encrypt(presharedKey || ''), routerId]);
     if (!result?.affectedRows) throw new Error('WireGuard identity could not be saved for the registered router');
 }
 
@@ -168,11 +169,9 @@ async function provisionQuickSetup({ conn, db, wireguardService, routerId, route
             await persistRouterWireGuard({ db, routerId, assignedIp, routerKeys, presharedKey });
             savedIdentity = true;
         } else {
-            const [result] = await db.execute(`
-                UPDATE mikrotiks SET setup_status='configuring', setup_completed_at=NULL,
-                    wireguard_configured=0, updated_at=NOW() WHERE router_id=?
-            `, [routerId]);
-            if (!result?.affectedRows) throw new Error('Router setup state could not be changed to configuring');
+            // Re-save existing keys to migrate any legacy plaintext material
+            // through the encrypted-at-rest path before applying the router.
+            await persistRouterWireGuard({ db, routerId, assignedIp, routerKeys, presharedKey });
         }
         const serverPeer = await wireguardService.addPeerToServer(routerId, routerKeys.publicKey, assignedIp);
         if (!serverPeer?.success || serverPeer.applied !== true) throw new Error(`Server WireGuard peer is not ready: ${serverPeer?.message || 'host did not confirm peer application'}`);

@@ -20,7 +20,7 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { registerRouter, provisionRouter, generateProvisioningPackage } = require('../utils/routerProvision');
+const { registerRouter, connectRouter, provisionRouter, generateProvisioningPackage } = require('../utils/routerProvision');
 const { httpStatusForIdentityError, isRouterIdentityError, normalizeSerial } = require('../utils/routerIdentity');
 const { findRouterCredential } = require('../services/routerCredentials');
 const enrollmentSessions = require('../services/routerProvisioningSessions');
@@ -369,14 +369,40 @@ async function handleRegister(req, res) {
         });
         const result = await registerRouter(payload);
 
+        // The owner-issued, serial-bound enrollment credential is the approval
+        // for this router. Provision the host peer immediately after the
+        // registration transaction commits. If the host is temporarily down,
+        // leave the router pending; its authenticated status poll retries this
+        // same idempotent operation without requiring another terminal command.
+        let setupStatus = 'pending';
+        try {
+            const provisioning = await connectRouter(result.router.router_id, { ssid: payload.ssid || null });
+            setupStatus = provisioning.status || 'configuring';
+            logger.info('Automatic router peer provisioning started', {
+                requestId: req.requestId || null,
+                sessionId: payload.sessionId || null,
+                routerID: result.router.router_id,
+                setupStatus
+            });
+        } catch (provisionError) {
+            logger.warn('Automatic router peer provisioning deferred to authenticated retry', {
+                requestId: req.requestId || null,
+                routerID: result.router.router_id,
+                errorCode: provisionError.code || 'WG_HOST_PROVISIONING_FAILED',
+                errorId: provisionError.errorId || null,
+                message: provisionError.message
+            });
+        }
+
         res.set('Cache-Control', 'no-store, private');
         res.set('Pragma', 'no-cache');
         res.set('Content-Type', 'text/plain; charset=utf-8');
         res.set('X-HotBando-Router-ID', result.router.router_id);
-        res.set('X-HotBando-Status', 'pending');
+        res.set('X-HotBando-Status', setupStatus);
         res.set('Cache-Control', 'no-store, private');
-        logger.info('Router enrollment committed; pending response generated', {
-            requestId: req.requestId || null, sessionId: payload.sessionId || null, routerID: result.router.router_id
+        logger.info('Router enrollment committed; automatic provisioning response generated', {
+            requestId: req.requestId || null, sessionId: payload.sessionId || null,
+            routerID: result.router.router_id, setupStatus
         });
         res.send(`# HOTBANDO-REGISTRATION-VERIFIED-V1\n${result.script}`);
     } catch (error) {
@@ -407,8 +433,24 @@ router.get('/register', (_req, res) => res.status(405).set('Allow', 'POST').json
 async function serveProvisioningStatus(req, res) {
     try {
         const [rows] = await db.execute('SELECT setup_status FROM mikrotiks WHERE router_id = ?', [req.routerID]);
-        const setupStatus = rows[0]?.setup_status;
+        let setupStatus = rows[0]?.setup_status;
         if (!setupStatus) return res.status(404).json({ success: false, message: 'Router not found' });
+        if (setupStatus === 'pending') {
+            try {
+                const provisioning = await connectRouter(req.routerID);
+                setupStatus = provisioning.status || 'configuring';
+            } catch (error) {
+                // Keep the router pending. The next authenticated poll retries;
+                // never send a ready marker before host confirmation.
+                logger.warn('Automatic router provisioning retry deferred', {
+                    requestId: req.requestId || null,
+                    routerID: req.routerID,
+                    errorCode: error.code || 'WG_HOST_PROVISIONING_FAILED',
+                    errorId: error.errorId || null,
+                    message: error.message
+                });
+            }
+        }
         const marker = setupStatus === 'pending'
             ? '# HOTBANDO-PENDING-V1\n'
             : setupStatus === 'configuring'
@@ -517,8 +559,10 @@ async function handleHeartbeat(req, res) {
         }
 
         await db.execute(
-            `UPDATE mikrotiks SET last_seen = NOW(), last_heartbeat_at = NOW(),
-                status = CASE WHEN setup_status = 'configured' THEN 'online' ELSE status END
+            // A router heartbeat proves only that its management script can
+            // reach the API. Online status is promoted only above, after the
+            // host confirms a fresh WireGuard handshake.
+            `UPDATE mikrotiks SET last_seen = NOW(), last_heartbeat_at = NOW()
              WHERE router_id = ?`,
             [routerID]
         );

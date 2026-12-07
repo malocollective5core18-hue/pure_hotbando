@@ -97,13 +97,16 @@ or unconfirmed peer fails closed and does not release the RouterOS config.
 
 ## Provisioning and status guarantees
 
-- Owner approval changes the router to `configuring` only after the host confirms
-  the peer is present on the live interface.
+- The owner-issued, serial-bound enrollment credential authorizes registration.
+  After its transaction commits, the app automatically asks the host to apply
+  the peer. If the agent is temporarily unavailable, the router stays pending
+  and its authenticated status poll retries the idempotent operation.
 - Quick setup applies and verifies the server peer before modifying the router.
 - Provisioning will not return the full configuration when peer application is
   not confirmed.
-- `configured`/operational state still requires a fresh server-observed
-  WireGuard handshake (not merely an HTTP heartbeat or a config file).
+- The dashboard marks a router operational only after authenticated setup
+  completion and a fresh server-observed WireGuard handshake, not merely an
+  HTTP heartbeat or a config file.
 - Peer sync and mutations are serialized by the host agent. Public keys and
   router tunnel IPs are validated against the configured network. Reconciliation
   preserves existing descriptors not in a particular database sync; removal

@@ -1,3 +1,7 @@
+// Test-only key: exercise the production encrypted-at-rest path without
+// relying on or exposing any deployment secret.
+process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+
 const {
     ensureRouterWireGuard,
     provisionQuickSetup,

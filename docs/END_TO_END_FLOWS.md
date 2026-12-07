@@ -85,7 +85,7 @@ At authorization, `hotbando_auth.pl` rejects users with no active entitlement an
 
 ## 9. Router discovery / management
 
-Admin UI → router API routes (`routes/autoDetect.js`, `routes/mikrotikSetup.js`, `routes/routerRoutes.js`, `routes/routerFleet.js`) → direct RouterOS API (`utils/mikrotik.js` / `utils/mikrotik-rest.js`) or collector tunnel (`utils/collectorTunnel.js`, `collector/server.js`) → database router identity/state → setup script generation / owner approval → peer descriptor and WireGuard host apply. Existing Jest tests cover selected identity, approval, detection, script, and peer safety contracts with mocks. They do not prove a particular production router is configured correctly or online.
+Owner-issued, serial-bound enrollment session → `routes/zeroTouch.js` validates router facts and consumes the one-time credential → `utils/routerProvision.js` stores stable identity and credentials → authenticated HTTPS/HMAC request from Render to the Ubuntu host agent → peer-preserving host watcher applies the peer → router polls over certificate-verified HTTPS and imports configuration → authenticated heartbeat plus a fresh host-observed WireGuard handshake marks it online. Agent failures leave the router pending; the next authenticated poll retries. Jest covers local state transitions and failure gates, but does not prove Render-to-host reachability or a physical router handshake.
 
 ## Evidence required for a verified customer session
 

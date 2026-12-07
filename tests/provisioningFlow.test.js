@@ -14,9 +14,11 @@ const mockVerifyPreparation = jest.fn();
 jest.mock('../services/routerProvisioningSessions', () => ({ verifyPreparation: (...args) => mockVerifyPreparation(...args) }));
 
 const mockRegisterRouter = jest.fn();
+const mockConnectRouter = jest.fn();
 const mockProvisionRouter = jest.fn();
 jest.mock('../utils/routerProvision', () => ({
     registerRouter: (...args) => mockRegisterRouter(...args),
+    connectRouter: (...args) => mockConnectRouter(...args),
     provisionRouter: (...args) => mockProvisionRouter(...args),
     generateProvisioningPackage: (payload) => `# HOTBANDO-PROVISION-V1\n${payload}`
 }));
@@ -43,6 +45,7 @@ const routerRow = { setup_status: 'pending', ssid: null, wireguard_ip: '10.7.0.9
 beforeEach(() => {
     jest.clearAllMocks();
     mockRegisterRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, script: '# HOTBANDO-PENDING-ROUTER-V1\n# wait script', pending: true });
+    mockConnectRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, status: 'configuring' });
     mockVerifyPreparation.mockResolvedValue({ sessionId: SESSION_ID, serialNumber: 'ABC-123', verifiedAt: new Date() });
     mockProvisionRouter.mockResolvedValue({ router: { router_id: ROUTER_ID }, script: '# full script', pending: false });
     mockFindCredential.mockImplementation(async (id, scope, token) => token === SECRET ? { routerId: id, scope } : null);
@@ -120,13 +123,15 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(response.headers['x-hotbando-error-code']).toBe('HB_PREPARATION_TOKEN_MISMATCH');
     });
 
-    test('poll status returns only a TLS-authenticated state marker and never a full config while pending', async () => {
+    test('poll status retries peer provisioning and returns READY only after host confirmation', async () => {
         db.execute.mockResolvedValueOnce([[{ setup_status: 'pending' }]]);
+        mockConnectRouter.mockRejectedValueOnce(Object.assign(new Error('host unavailable'), { code: 'WG_HOST_UNAVAILABLE' }));
         const pending = await https(request(app).post('/api/zero-touch/provision/status'))
             .send({ router_id: ROUTER_ID, credential: SECRET });
         expect(pending.status).toBe(200);
         expect(pending.text).toContain('# HOTBANDO-PENDING-V1');
         expect(pending.text).not.toContain('# HOTBANDO-PROVISION-READY-V1');
+        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID);
 
         db.execute.mockResolvedValueOnce([[{ setup_status: 'configuring' }]]);
         const ready = await https(request(app).post('/api/zero-touch/provision/status'))
@@ -136,18 +141,35 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(ready.text).not.toContain('full script');
     });
 
-    test('checks the expected physical serial and registers without auto-approval', async () => {
+    test('checks the expected physical serial and automatically provisions after valid registration', async () => {
         const response = await https(request(app).post('/api/zero-touch/register'))
             .send({ session_id: SESSION_ID, secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
         expect(response.status).toBe(200);
         expect(response.headers['cache-control']).toContain('no-store');
-        expect(response.headers['x-hotbando-status']).toBe('pending');
+        expect(response.headers['x-hotbando-status']).toBe('configuring');
         expect(mockRegisterRouter).toHaveBeenCalledWith(expect.objectContaining({
             sessionId: SESSION_ID, serial: 'ABC-123', expectedSerial: 'ABC-123', provisioningSecret: SECRET
         }));
+        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, { ssid: null });
         expect(response.text).toContain('# HOTBANDO-REGISTRATION-VERIFIED-V1');
         expect(response.text).toContain('# HOTBANDO-PENDING-ROUTER-V1');
         expect(response.text).not.toContain('HB-MAC');
+    });
+
+    test('temporary host failure keeps enrollment pending and a later authenticated poll retries', async () => {
+        mockConnectRouter.mockRejectedValueOnce(Object.assign(new Error('host unavailable'), { code: 'WG_HOST_UNAVAILABLE' }));
+        const registered = await https(request(app).post('/api/zero-touch/register'))
+            .send({ session_id: SESSION_ID, secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
+        expect(registered.status).toBe(200);
+        expect(registered.headers['x-hotbando-status']).toBe('pending');
+        expect(registered.text).toContain('# HOTBANDO-PENDING-ROUTER-V1');
+
+        db.execute.mockResolvedValueOnce([[{ setup_status: 'pending' }]]);
+        const retried = await https(request(app).post('/api/zero-touch/provision/status'))
+            .send({ router_id: ROUTER_ID, credential: SECRET });
+        expect(retried.status).toBe(200);
+        expect(retried.text).toContain('# HOTBANDO-PROVISION-READY-V1');
+        expect(mockConnectRouter).toHaveBeenCalledTimes(2);
     });
 
     test('rejects an invalid one-time secret generically and leaves no registration result', async () => {
@@ -203,6 +225,24 @@ describe('owner-issued zero-touch enrollment API', () => {
             .send({ router_id: ROUTER_ID, credential: SECRET, setup_complete: '1' });
         expect(response.status).toBe(200);
         expect(mockFindCredential).toHaveBeenCalledWith(ROUTER_ID, 'heartbeat', SECRET);
+        expect(mockGetWireguardStatus).not.toHaveBeenCalled();
+    });
+
+    test('a heartbeat updates liveness but cannot promote a router online without a fresh WireGuard handshake', async () => {
+        db.execute.mockResolvedValueOnce([[{
+            setup_status: 'configured', ssid: null, wireguard_ip: '10.7.0.9',
+            wireguard_public_key: 'PUB', updated_at: null, last_heartbeat_at: null
+        }]]).mockResolvedValueOnce([{ rowCount: 1 }]).mockResolvedValueOnce([[
+            { setup_status: 'configured', ssid: null, wireguard_ip: '10.7.0.9', updated_at: null }
+        ]]);
+
+        const response = await https(request(app).post('/api/zero-touch/heartbeat'))
+            .send({ router_id: ROUTER_ID, credential: SECRET });
+
+        expect(response.status).toBe(200);
+        const heartbeatUpdate = db.execute.mock.calls[1][0];
+        expect(heartbeatUpdate).toMatch(/SET last_seen = NOW\(\), last_heartbeat_at = NOW\(\)/);
+        expect(heartbeatUpdate).not.toMatch(/status\s*=|setup_status\s*=/i);
         expect(mockGetWireguardStatus).not.toHaveBeenCalled();
     });
 

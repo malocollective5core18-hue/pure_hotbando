@@ -9,11 +9,10 @@
  *     creates the router as PENDING (no WG peer yet, no full config) and
  *     returns a small wait script. The router polls POST /provision.
  *
- *   PHASE 2 — CONNECT (owner clicks a button from anywhere):
- *     Owner opens the admin panel, sees the PENDING router, clicks "Connect".
- *     Server adds the WG peer, marks the router CONFIGURING, and a later
- *     authenticated poll may download the FULL provisioning script and
- *     imports it → WG tunnel up → heartbeat → router shows ONLINE.
+ *   PHASE 2 — PROVISION (automatic after owner-issued enrollment):
+ *     The app adds the WG peer only after the owner-issued, serial-bound
+ *     enrollment credential is consumed. A later authenticated poll downloads
+ *     the full script; a verified handshake and heartbeat mark it online.
  *
  * After WG is up the server manages the router over the tunnel
  * (host = assigned WG IP), so it can be configured from anywhere in Tanzania,
@@ -24,7 +23,7 @@ const crypto = require('crypto');
 const db = require('../config/database');
 const wireguardService = require('./wireguard');
 const logger = require('./logger');
-const { encrypt } = require('./encryption');
+const { encrypt, decrypt } = require('./encryption');
 const { resolveRouterIdentity, normalizeRouterId, routerIdFromSerial } = require('./routerIdentity');
 const { getPublicBaseUrl } = require('./publicBaseUrl');
 const { withConsumedSession, hashToken } = require('../services/routerProvisioningSessions');
@@ -153,9 +152,10 @@ async function registerRouter(payload = {}) {
         }
 
         const keypair = router.wireguard_public_key && router.wireguard_private_key
-            ? { publicKey: router.wireguard_public_key, privateKey: router.wireguard_private_key }
+            ? { publicKey: router.wireguard_public_key, privateKey: decrypt(router.wireguard_private_key) }
             : wireguardService.generateKeyPair();
-        const presharedKey = router.wireguard_preshared_key || wireguardService.generatePresharedKey();
+        const presharedKey = router.wireguard_preshared_key
+            ? decrypt(router.wireguard_preshared_key) : wireguardService.generatePresharedKey();
         const assignedIp = router.wireguard_ip || await wireguardService.getNextAvailableIp();
         const credentials = createCredentialSet();
         await connection.execute(
@@ -165,7 +165,7 @@ async function registerRouter(payload = {}) {
                 ssid = COALESCE(?, ssid), serial_number = ?, model = COALESCE(?, model),
                 firmware_version = COALESCE(?, firmware_version), last_seen = NOW()
              WHERE router_id = ?`,
-            [assignedIp, keypair.publicKey, keypair.privateKey, presharedKey, ssid || null, serial,
+            [assignedIp, keypair.publicKey, encrypt(keypair.privateKey), encrypt(presharedKey), ssid || null, serial,
                 model || null, firmware || null, router.router_id]
         );
         if (existingCredentials[0]?.[0]) {
@@ -208,9 +208,9 @@ async function registerRouter(payload = {}) {
 }
 
 /**
- * PHASE 2 — Connect/approve a PENDING router.
- * Owner clicked CONNECT: adds the WG peer on the server, marks the router
- * CONFIGURING so the next poll (2–5 min) downloads the full script.
+ * PHASE 2 — Start or retry approved automatic provisioning for a PENDING router.
+ * The peer is applied before the router becomes CONFIGURING; retries reuse the
+ * same persisted identity and are safe for repeated authenticated polls.
  */
 async function connectRouter(routerID, payload = {}) {
     const { ssid } = payload;
@@ -219,9 +219,9 @@ async function connectRouter(routerID, payload = {}) {
     if (!rows.length) throw new Error('Router not found');
     const router = rows[0];
 
-    // Defense in depth: only a router still awaiting owner approval may be
-    // connected. Registration never sets a state other than 'pending', and
-    // this guards against any future caller bypassing the admin route.
+    // The only transition into this function is an owner-authenticated admin
+    // retry or a poll authenticated with credentials minted by the consumed,
+    // serial-bound enrollment session.
     const approvable = router.setup_status === 'pending' || router.setup_status === 'configuring';
     if (!approvable) {
         throw new Error(`Router is not awaiting approval (setup_status=${router.setup_status || 'unknown'})`);
@@ -237,6 +237,7 @@ async function connectRouter(routerID, payload = {}) {
     const [fresh] = await db.execute('SELECT * FROM mikrotiks WHERE router_id = ?', [routerID]);
     const current = fresh[0];
     const assignedIp = current.wireguard_ip;
+    await wireguardService.protectRouterKeyMaterial(routerID, current.wireguard_private_key, current.wireguard_preshared_key || '');
 
     // Add WG peer to the server + apply tunnel config
     const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
@@ -412,7 +413,7 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
   :local hbHeartbeatToken "${sanitize(credentials.heartbeatToken)}"
   :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbHeartbeatToken to=url]) mode=https keep-result=no check-certificate=yes } on-error={ :log warning "HotBando heartbeat failed" }
 } comment="HotBando heartbeat v3"
-:put "Router enrollment is pending owner approval. No HotBando network configuration has been applied."
+:put "Router enrollment is registered. HotBando will apply the approved VPN configuration automatically after the host confirms the peer."
 `;
 }
 
@@ -434,7 +435,7 @@ async function provisionRouter(payload = {}) {
 
     // PENDING routers only get the wait script; approved routers get full config
     if (router.setup_status === 'pending') {
-        return { router, assignedIp: router.wireguard_ip, script: '# HotBando PENDING: awaiting explicit owner approval\n', pending: true };
+        return { router, assignedIp: router.wireguard_ip, script: '# HotBando PENDING: host peer provisioning is retrying automatically\n', pending: true };
     }
     if (router.setup_status === 'configured') {
         return { router, assignedIp: router.wireguard_ip, script: '# HotBando CONFIGURED: no repeated import\n', pending: true, status: 'configured' };
@@ -448,6 +449,7 @@ async function provisionRouter(payload = {}) {
     if (!current) throw new Error('Router not found after resolve');
 
     const assignedIp = current.wireguard_ip || await wireguardService.getNextAvailableIp();
+    await wireguardService.protectRouterKeyMaterial(routerID, current.wireguard_private_key, current.wireguard_preshared_key || '');
 
     const serverKeys = wireguardService.ensureServerKeys();
 
@@ -466,9 +468,9 @@ async function provisionRouter(payload = {}) {
         credentials,
         wireguard: {
             routerPublicKey: current.wireguard_public_key,
-            routerPrivateKey: current.wireguard_private_key,
+            routerPrivateKey: decrypt(current.wireguard_private_key),
             serverPublicKey: serverKeys.publicKey,
-            presharedKey: current.wireguard_preshared_key
+            presharedKey: decrypt(current.wireguard_preshared_key)
         }
     });
 

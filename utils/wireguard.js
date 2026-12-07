@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../config/database');
 const logger = require('./logger');
+const { encrypt, isEncrypted } = require('./encryption');
 const hostAgent = require('./wireguardHostAgentClient');
 const {
     allocateWireGuardIp,
@@ -498,7 +499,7 @@ class WireGuardService {
                     setup_completed_at = NULL,
                     updated_at = NOW()
                 WHERE router_id = ?
-            `, [assignedIp, publicKey, privateKey, presharedKey, routerId]);
+            `, [assignedIp, publicKey, encrypt(privateKey), encrypt(presharedKey), routerId]);
             if (!result?.affectedRows) throw new Error('Router WireGuard identity row was not updated');
             markAllocated(assignedIp);
             return { success: true };
@@ -506,6 +507,28 @@ class WireGuardService {
             releaseAllocation(assignedIp);
             logger.error('Could not save Router WireGuard info: ' + e.message);
             throw e;
+        }
+    }
+
+    async protectRouterKeyMaterial(routerId, privateKey, presharedKey = '') {
+        if (!routerId || !privateKey) throw new Error('Router identity and private key are required for secure storage');
+        const storedPrivate = isEncrypted(privateKey) ? privateKey : encrypt(privateKey);
+        const storedPreshared = isEncrypted(presharedKey) ? presharedKey : encrypt(presharedKey || '');
+        if (storedPrivate === privateKey && storedPreshared === (presharedKey || '')) return;
+        const [result] = await db.execute(
+            `UPDATE mikrotiks SET wireguard_private_key = ?, wireguard_preshared_key = ?
+             WHERE router_id = ? AND wireguard_private_key = ? AND COALESCE(wireguard_preshared_key, '') = ?`,
+            [storedPrivate, storedPreshared, routerId, privateKey, presharedKey || '']
+        );
+        const affected = Number(result?.affectedRows ?? result?.rowCount ?? 0);
+        if (!affected) {
+            const [rows] = await db.execute(
+                'SELECT wireguard_private_key, wireguard_preshared_key FROM mikrotiks WHERE router_id = ?', [routerId]
+            );
+            if (!rows[0] || !isEncrypted(rows[0].wireguard_private_key) ||
+                (rows[0].wireguard_preshared_key && !isEncrypted(rows[0].wireguard_preshared_key))) {
+                throw new Error('Legacy WireGuard key material could not be migrated to encrypted storage');
+            }
         }
     }
 

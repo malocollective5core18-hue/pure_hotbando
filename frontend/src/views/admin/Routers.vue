@@ -30,7 +30,7 @@
       </div>
       <div class="stat-card">
         <div class="flex items-center justify-between">
-          <div><p class="stat-label">Pending Connect</p><p class="stat-value" style="color: #f59e0b">{{ stats.pending }}</p></div>
+          <div><p class="stat-label">Pending Provisioning</p><p class="stat-value" style="color: #f59e0b">{{ stats.pending }}</p></div>
           <div class="stat-icon" style="background: rgba(245,158,11,0.1); color: #f59e0b"><i class="fas fa-hourglass-half"></i></div>
         </div>
       </div>
@@ -313,7 +313,7 @@
       </div>
       <div class="section-card mt-4">
         <div class="section-header">
-          <h3 class="section-title"><i class="fas fa-hourglass-half" style="color: #f59e0b"></i> Waiting for your Connect ({{ pendingRouters.length }})</h3>
+          <h3 class="section-title"><i class="fas fa-hourglass-half" style="color: #f59e0b"></i> Automatic provisioning / retry ({{ pendingRouters.length }})</h3>
           <button @click="refreshAll()" class="btn btn-secondary btn-sm"><i class="fas fa-sync-alt mr-1"></i> Refresh</button>
         </div>
         <div class="section-body">
@@ -363,7 +363,7 @@
             <select v-model="statusFilter" class="form-input" style="max-width: 140px">
               <option value="">All Status</option>
               <option value="online">Online</option>
-              <option value="pending">Pending Connect</option>
+              <option value="pending">Pending Provisioning</option>
               <option value="offline">Offline</option>
             </select>
           </div>
@@ -428,8 +428,8 @@
                 <span v-if="r.wireguard_ip" class="text-xs font-mono" style="color: #6b7280">{{ r.wireguard_ip }}</span>
               </div>
               <div class="flex gap-1.5">
-                <button v-if="r.setup_status === 'pending'" @click.stop="connectRouter(r)" class="px-2 py-1 rounded-lg text-xs font-medium" style="background: rgba(255,122,48,0.15); color: #FF7A30" title="Connect & provision this router">
-                  <i class="fas fa-plug mr-1"></i>Connect
+                <button v-if="r.setup_status === 'pending'" @click.stop="connectRouter(r)" class="px-2 py-1 rounded-lg text-xs font-medium" style="background: rgba(255,122,48,0.15); color: #FF7A30" title="Retry automatic provisioning now">
+                  <i class="fas fa-rotate mr-1"></i>Retry provisioning
                 </button>
                 <button @click.stop="viewRouter(r)" class="p-1.5 rounded-lg transition-colors" style="color: #6b7280" title="View"><i class="fas fa-eye hover:text-[#FF7A30] text-xs"></i></button>
                 <button @click.stop="editRouter(r)" class="p-1.5 rounded-lg transition-colors" style="color: #6b7280" title="Edit"><i class="fas fa-edit hover:text-[#FF7A30] text-xs"></i></button>
@@ -563,7 +563,7 @@
             <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-56 overflow-y-auto" style="background: #111118; border: 1px solid var(--border); color: #9ca3af">{{ rotationScript }}</pre>
           </div>
           <div class="flex gap-2 pt-2">
-            <button v-if="detailRouter.setup_status === 'pending'" @click="connectRouter(detailRouter); closeDetail()" class="btn btn-primary btn-sm"><i class="fas fa-plug mr-1"></i> Connect Router</button>
+            <button v-if="detailRouter.setup_status === 'pending'" @click="connectRouter(detailRouter); closeDetail()" class="btn btn-primary btn-sm"><i class="fas fa-rotate mr-1"></i> Retry Provisioning</button>
             <button v-if="['pending', 'configuring', 'configured'].includes(detailRouter.setup_status)" @click="rotateRouterCredentials(detailRouter)" :disabled="rotatingCredentials" class="btn btn-secondary btn-sm"><i class="fas fa-key mr-1"></i>{{ rotatingCredentials ? 'Generating…' : 'Rotate router credentials' }}</button>
             <button @click="editRouter(detailRouter); closeDetail()" class="btn btn-secondary btn-sm"><i class="fas fa-edit mr-1"></i> Edit</button>
             <button @click="deleteRouter(detailRouter)" class="btn btn-secondary btn-sm" style="color: #f87171"><i class="fas fa-trash mr-1"></i> Delete</button>
@@ -1219,7 +1219,7 @@ async function deleteRouter(r) {
 }
 
 async function connectRouter(r) {
-  if (!confirm('Connect "' + (r.router_name || r.router_id) + '" now? WireGuard peer will be added and the router will pull and apply its full config on its next poll (≤2 min).')) return
+  if (!confirm('Retry provisioning "' + (r.router_name || r.router_id) + '" now? The system also retries automatically on the router’s next authenticated poll.')) return
   try {
     const res = await adminPost('/routers/' + r.router_id + '/connect')
     showToast(res.message || 'Router connected — configuring')
