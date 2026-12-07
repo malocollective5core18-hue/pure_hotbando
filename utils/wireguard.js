@@ -300,7 +300,7 @@ class WireGuardService {
 
     // ── Add a peer to the server (publishes descriptor + triggers watcher) ──
 
-    async addPeerToServer(routerId, routerPublicKey, routerIp) {
+    async addPeerToServer(routerId, routerPublicKey, routerIp, { requestId = null } = {}) {
         try {
             const identity = this.ensureServerKeys();
             if (REMOTE_AGENT_CONFIGURED) {
@@ -309,7 +309,8 @@ class WireGuardService {
                     throw new Error('Configured WG_SERVER_PUBLIC_KEY does not match the live WireGuard host identity');
                 }
                 const response = await hostAgent.request('apply-peer', {
-                    routerId: String(routerId), publicKey: routerPublicKey, ip: routerIp
+                    routerId: String(routerId), publicKey: routerPublicKey, ip: routerIp,
+                    ...(requestId ? { requestId } : {})
                 });
                 const applied = response.result?.peer;
                 if (!applied || applied.publicKey !== routerPublicKey || applied.ip !== routerIp) {
@@ -339,7 +340,9 @@ class WireGuardService {
             }
             throw new Error('Host watcher did not confirm the WireGuard peer was applied');
         } catch (error) {
-            return { success: false, message: error.message };
+            return { success: false, message: error.message, code: error.code || 'WG_HOST_AGENT_FAILED',
+                errorId: error.errorId || null, requestId: error.requestId || requestId,
+                diagnostic: error.diagnostic || null };
         }
     }
 

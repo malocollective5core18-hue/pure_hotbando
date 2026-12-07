@@ -213,7 +213,7 @@ async function registerRouter(payload = {}) {
  * same persisted identity and are safe for repeated authenticated polls.
  */
 async function connectRouter(routerID, payload = {}) {
-    const { ssid } = payload;
+    const { ssid, requestId = null } = payload;
 
     const [rows] = await db.execute('SELECT * FROM mikrotiks WHERE router_id = ?', [routerID]);
     if (!rows.length) throw new Error('Router not found');
@@ -240,10 +240,15 @@ async function connectRouter(routerID, payload = {}) {
     await wireguardService.protectRouterKeyMaterial(routerID, current.wireguard_private_key, current.wireguard_preshared_key || '');
 
     // Add WG peer to the server + apply tunnel config
-    const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
+    const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp, { requestId });
     if (!peerResult.success || peerResult.applied !== true) {
         logger.error('connectRouter: addPeerToServer failed:', peerResult.message);
-        throw new Error('Failed to add WireGuard peer: ' + (peerResult.message || 'unknown'));
+        const error = new Error('Failed to add WireGuard peer: ' + (peerResult.message || 'unknown'));
+        error.code = peerResult.code || 'WG_HOST_PROVISIONING_FAILED';
+        error.errorId = peerResult.errorId || null;
+        error.requestId = peerResult.requestId || requestId;
+        error.diagnostic = peerResult.diagnostic || null;
+        throw error;
     }
 
     // Set management host = WG IP (tunnel management, configurable from anywhere)
@@ -424,7 +429,7 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
  */
 async function provisionRouter(payload = {}) {
     const {
-        serial, identity, model, firmware, publicIp, routerId, locationId, ssid
+        serial, identity, model, firmware, publicIp, routerId, locationId, ssid, requestId = null
     } = payload;
 
     if (!serial && !routerId) {
@@ -455,9 +460,14 @@ async function provisionRouter(payload = {}) {
     const serverKeys = wireguardService.ensureServerKeys();
 
     // Ensure the WG peer is present on the server (re-applying configs can re-trigger)
-    const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp);
+    const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp, { requestId });
     if (!peerResult?.success || peerResult.applied !== true) {
-        throw new Error(`WireGuard host has not confirmed router peer readiness: ${peerResult?.message || 'peer apply was not confirmed'}`);
+        const error = new Error(`WireGuard host has not confirmed router peer readiness: ${peerResult?.message || 'peer apply was not confirmed'}`);
+        error.code = peerResult?.code || 'WG_HOST_PROVISIONING_FAILED';
+        error.errorId = peerResult?.errorId || null;
+        error.requestId = peerResult?.requestId || requestId;
+        error.diagnostic = peerResult?.diagnostic || null;
+        throw error;
     }
 
     const credentials = await require('../services/routerCredentials').getRouterCredentialSet(routerID);

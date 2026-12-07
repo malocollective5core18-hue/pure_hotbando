@@ -1294,7 +1294,7 @@ async getAdViewsForAnalytics(req, res) {
     try {
       const { routerID } = req.params;
       const routerProvision = require('../utils/routerProvision');
-      const result = await routerProvision.connectRouter(routerID, { ssid: req.body?.ssid || null });
+      const result = await routerProvision.connectRouter(routerID, { ssid: req.body?.ssid || null, requestId: req.requestId || null });
       return res.json({
         success: true,
         message: 'Router imeunganishwa — itapakua config kwenye poll ijayo',
@@ -1304,7 +1304,13 @@ async getAdViewsForAnalytics(req, res) {
       });
     } catch (error) {
       console.error('Hitilafu katika kuunganisha router:', error);
-      return res.status(500).json({ success: false, message: error.message || 'Imeshindikana kuunganisha router', error: error.message });
+      const cause = typeof error.diagnostic?.message === 'string' ? error.diagnostic.message : null;
+      const message = cause && !String(error.message || '').includes(cause)
+        ? `${error.message || 'Router provisioning failed'} Cause: ${cause}`
+        : (error.message || 'Imeshindikana kuunganisha router');
+      return res.status(500).json({ success: false, message, error: message,
+        ...(error.code ? { code: error.code } : {}), ...(error.errorId ? { error_id: error.errorId } : {}),
+        ...(error.requestId ? { request_id: error.requestId } : {}), ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) });
     }
   }
 

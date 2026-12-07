@@ -89,8 +89,13 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 // Input sanitization
 app.use(sanitizeBody);
 
-// Static files
-app.use(express.static(path.join(__dirname, 'public')));
+// Serve the current compiled frontend before legacy public assets so old
+// hashed bundles cannot shadow files from the active frontend build.
+const frontendDist = path.join(__dirname, 'frontend', 'dist');
+app.use(express.static(frontendDist, { index: false }));
+// Public contains legacy static files, including an obsolete SPA index.
+// Serve its assets as fallback, never its index.html.
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
 
 // Session configuration
 const PgSession = require('connect-pg-simple')(session);
@@ -217,10 +222,6 @@ const webhookRoutes = require('./routes/webhooks');
 const partnerRoutes = require('./routes/partners');
 const hqRoutes = require('./routes/hq');
 const legacyAdminRoutes = require('./routes/adminLegacy');
-
-// Vue SPA build — served for ALL portals
-const frontendDist = path.join(__dirname, 'frontend', 'dist');
-app.use(express.static(frontendDist, { index: false }));
 
 function serveSPA(req, res) {
     const indexFile = path.join(frontendDist, 'index.html');

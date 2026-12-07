@@ -49,8 +49,10 @@ function request(operation, payload = {}) {
                 catch (_) { return reject(new Error(`WireGuard host agent returned invalid JSON (HTTP ${res.statusCode})`)); }
                 if (res.statusCode < 200 || res.statusCode >= 300 || parsed.success !== true) {
                     const error = new Error(parsed.message || `WireGuard host agent request failed (HTTP ${res.statusCode})`);
-                    error.code = parsed.code || 'WG_HOST_AGENT_REJECTED';
+                    error.code = parsed.error_code || parsed.code || 'WG_HOST_AGENT_REJECTED';
                     error.errorId = parsed.error_id || null;
+                    error.requestId = parsed.request_id || null;
+                    error.diagnostic = parsed.diagnostic && typeof parsed.diagnostic === 'object' ? parsed.diagnostic : null;
                     if (error.errorId) error.message = `${error.errorId}: ${error.message}`;
                     return reject(error);
                 }

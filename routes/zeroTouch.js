@@ -233,6 +233,9 @@ function sendRouterError(req, res, operation, error, options = {}) {
         column: error.column,
         constraint: error.constraint,
         diagnosticDetails: error.diagnosticDetails,
+        hostErrorId: error.errorId || null,
+        hostRequestId: error.requestId || null,
+        hostDiagnostic: error.diagnostic || null,
         stack: error.stack
     };
     try {
@@ -376,7 +379,7 @@ async function handleRegister(req, res) {
         // same idempotent operation without requiring another terminal command.
         let setupStatus = 'pending';
         try {
-            const provisioning = await connectRouter(result.router.router_id, { ssid: payload.ssid || null });
+            const provisioning = await connectRouter(result.router.router_id, { ssid: payload.ssid || null, requestId: req.requestId || null });
             setupStatus = provisioning.status || 'configuring';
             logger.info('Automatic router peer provisioning started', {
                 requestId: req.requestId || null,
@@ -390,6 +393,7 @@ async function handleRegister(req, res) {
                 routerID: result.router.router_id,
                 errorCode: provisionError.code || 'WG_HOST_PROVISIONING_FAILED',
                 errorId: provisionError.errorId || null,
+                diagnostic: provisionError.diagnostic || null,
                 message: provisionError.message
             });
         }
@@ -437,7 +441,7 @@ async function serveProvisioningStatus(req, res) {
         if (!setupStatus) return res.status(404).json({ success: false, message: 'Router not found' });
         if (setupStatus === 'pending') {
             try {
-                const provisioning = await connectRouter(req.routerID);
+                const provisioning = await connectRouter(req.routerID, { requestId: req.requestId || null });
                 setupStatus = provisioning.status || 'configuring';
             } catch (error) {
                 // Keep the router pending. The next authenticated poll retries;
@@ -447,6 +451,7 @@ async function serveProvisioningStatus(req, res) {
                     routerID: req.routerID,
                     errorCode: error.code || 'WG_HOST_PROVISIONING_FAILED',
                     errorId: error.errorId || null,
+                    diagnostic: error.diagnostic || null,
                     message: error.message
                 });
             }
@@ -473,7 +478,8 @@ async function serveScript(req, res) {
     try {
         const routerID = req.routerID;
         const result = await provisionRouter({
-            routerId: routerID
+            routerId: routerID,
+            requestId: req.requestId || null
         });
 
         res.set('Cache-Control', 'no-store, private');
