@@ -6,5 +6,6 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/hotbando/wg-agent.env
 ExecStart=/usr/local/bin/hotbando-wg-apply
 # The script takes flock itself; a second run while one is active exits 0.

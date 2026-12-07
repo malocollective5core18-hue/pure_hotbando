@@ -230,7 +230,7 @@ PORT=3000
 SESSION_SECRET=your-super-secret-key-change-this
 
 # MikroTik Router (Default)
-MIKROTIK_HOST=10.7.0.4
+MIKROTIK_HOST= # Set the actual router management address; do not guess it.
 MIKROTIK_USER=admin
 MIKROTIK_PASSWORD=your_router_password
 MIKROTIK_PORT=8728

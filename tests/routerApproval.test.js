@@ -17,6 +17,10 @@ process.env.WG_PEERS_DIR = sharedDir;
 process.env.WG_STATUS_FILE = path.join(sharedDir, 'status.json');
 process.env.WG_SERVER_PUBLIC_KEY = 'SERVERPUBKEY4444';
 process.env.WG_PORT = '443';
+// Keep this fixture's older tunnel explicit; default production allocation is
+// covered by wireguardAllocation tests and now uses 10.77.0.0/24.
+process.env.WG_NETWORK = '10.7.0.0/16';
+process.env.WG_SERVER_IP = '10.7.0.1';
 process.env.PUBLIC_BASE_URL = 'https://example.test';
 process.env.SERVER_PUBLIC_HOST = 'hotbandowifi.online';
 process.env.RADIUS_SECRET = 'radius-secret-value';

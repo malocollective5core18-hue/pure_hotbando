@@ -5,20 +5,45 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const https = require('https');
+const net = require('net');
 const path = require('path');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.WG_AGENT_PORT || 9443);
-const BIND = process.env.WG_AGENT_BIND || '0.0.0.0';
+const DEFAULT_NETWORK = '10.77.0.0/24';
+const DEFAULT_RESERVED_IPS = '10.77.0.1,10.77.0.2';
+const DEFAULT_BIND = '127.0.0.1';
+const BIND = process.env.WG_AGENT_BIND === undefined ? DEFAULT_BIND : process.env.WG_AGENT_BIND;
 const INTERFACE = process.env.WG_INTERFACE || 'wg0';
 if (!/^[A-Za-z0-9_.-]{1,15}$/.test(INTERFACE)) throw new Error('WG_INTERFACE is invalid');
+if (INTERFACE !== 'wg0') throw new Error('The installed HotBando watcher supports only wg0');
+if (net.isIP(BIND) === 0) throw new Error('WG_AGENT_BIND must be an IP address');
 const PEERS_DIR = process.env.WG_PEERS_DIR || '/etc/wireguard/hotbando-peers';
 const STATE_DIR = process.env.WG_AGENT_STATE_DIR || '/var/lib/hotbando-wg-agent';
 const APPLY_BIN = process.env.WG_APPLY_BIN || '/usr/local/bin/hotbando-wg-apply';
 const STATUS_FILE = process.env.WG_STATUS_FILE || '/etc/wireguard/.wg-status-result';
-const NETWORK = process.env.WG_NETWORK || '10.7.0.0/16';
+const WG_CONFIG_FILE = process.env.WG_CONFIG_FILE || `/etc/wireguard/${INTERFACE}.conf`;
+if (WG_CONFIG_FILE !== '/etc/wireguard/wg0.conf') throw new Error('WG_CONFIG_FILE must match the installed watcher path /etc/wireguard/wg0.conf');
+const APPLY_LOCK_FILE = '/run/hotbando-wg-apply.lock';
+const NETWORK_CIDR = process.env.WG_NETWORK === undefined ? DEFAULT_NETWORK : process.env.WG_NETWORK;
+const NETWORK = parseCidr(NETWORK_CIDR);
+const DEFAULT_CONFIGURED_RESERVATIONS = NETWORK.cidr === DEFAULT_NETWORK
+    ? DEFAULT_RESERVED_IPS
+    : `${intToIp(NETWORK.firstHost)},${intToIp(NETWORK.firstHost + 1)}`;
+const RESERVED_CIDRS = parseReservedCidrs(
+    process.env.WG_RESERVED_IPS === undefined ? DEFAULT_CONFIGURED_RESERVATIONS : process.env.WG_RESERVED_IPS
+);
+if (RESERVED_CIDRS.some(range => range.start < NETWORK.start || range.end > NETWORK.end)) {
+    throw new Error('WG_RESERVED_IPS must remain inside WG_NETWORK');
+}
+const HOST_ADDRESS_RESERVATION = ipRange(`${intToIp(NETWORK.firstHost)}/32`);
+if (!RESERVED_CIDRS.some(range => rangesOverlap(range, HOST_ADDRESS_RESERVATION))) RESERVED_CIDRS.push(HOST_ADDRESS_RESERVATION);
+if (NETWORK.cidr === DEFAULT_NETWORK) {
+    const routerReservation = ipRange('10.77.0.2/32');
+    if (!RESERVED_CIDRS.some(range => rangesOverlap(range, routerReservation))) RESERVED_CIDRS.push(routerReservation);
+}
 const HMAC_SECRET = String(process.env.WG_HOST_AGENT_HMAC_SECRET || '');
 const CLOCK_SKEW_SECONDS = 60;
 const BODY_LIMIT = 256 * 1024;
@@ -32,18 +57,48 @@ function timingSafeEqualHex(left, right) {
 function sha256(body) { return crypto.createHash('sha256').update(body).digest('hex'); }
 
 function isValidIpv4(value) {
-    const parts = String(value || '').split('.');
-    return parts.length === 4 && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+    if (typeof value !== 'string' || net.isIP(value) !== 4) return false;
+    return value.split('.').every(part => String(Number(part)) === part);
 }
 
-function ipToInt(value) { return String(value).split('.').reduce((n, part) => ((n << 8) | Number(part)) >>> 0, 0); }
-function ipInNetwork(ip, cidr) {
-    const [network, prefixText] = String(cidr).split('/');
-    const prefix = Number(prefixText);
-    if (!isValidIpv4(ip) || !isValidIpv4(network) || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
-    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-    return (ipToInt(ip) & mask) === (ipToInt(network) & mask);
+function ipToInt(value) { return value.split('.').reduce((n, part) => (n * 256) + Number(part), 0); }
+function intToIp(value) {
+    return [24, 16, 8, 0].map(shift => Math.floor(value / (2 ** shift)) % 256).join('.');
 }
+
+function ipRange(cidr, { allowHostBits = false } = {}) {
+    if (typeof cidr !== 'string') throw new Error('CIDR must be a string');
+    const match = cidr.match(/^((?:\d{1,3}\.){3}\d{1,3})\/(\d{1,2})$/);
+    if (!match || !isValidIpv4(match[1])) throw new Error('CIDR is malformed');
+    const prefix = Number(match[2]);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) throw new Error('CIDR prefix is out of range');
+    const size = 2 ** (32 - prefix);
+    const address = ipToInt(match[1]);
+    const start = Math.floor(address / size) * size;
+    if (!allowHostBits && start !== address) throw new Error('CIDR must use its canonical network address');
+    return { cidr: `${intToIp(start)}/${prefix}`, prefix, start, end: start + size - 1 };
+}
+
+function parseCidr(cidr) {
+    const parsed = ipRange(cidr);
+    if (parsed.prefix < 8 || parsed.prefix > 30) throw new Error('WireGuard network prefix must be between /8 and /30');
+    return { ...parsed, firstHost: parsed.start + 1, lastHost: parsed.end - 1 };
+}
+
+function parseReservedCidrs(value) {
+    if (typeof value !== 'string') throw new Error('WG_RESERVED_IPS must be a comma separated list');
+    if (!value.trim()) return [];
+    return value.split(/[\s,]+/).filter(Boolean).map(item => ipRange(item.includes('/') ? item : `${item}/32`));
+}
+
+function ipInNetwork(ip, cidr = NETWORK) {
+    if (!isValidIpv4(ip)) return false;
+    const network = typeof cidr === 'string' ? parseCidr(cidr) : cidr;
+    const number = ipToInt(ip);
+    return number >= network.firstHost && number <= network.lastHost;
+}
+
+function rangesOverlap(left, right) { return left.start <= right.end && right.start <= left.end; }
 
 function isValidKey(value) {
     if (typeof value !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(value)) return false;
@@ -56,10 +111,41 @@ async function run(command, args) {
     return stdout.trim();
 }
 
+async function withHostApplyLock(task) {
+    const child = await new Promise((resolve, reject) => {
+        const child = spawn('/usr/bin/flock', ['-x', APPLY_LOCK_FILE, '/usr/bin/node', '-e', 'process.stdout.write("LOCKED\\n");process.stdin.resume()'],
+            { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+        let output = '';
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) { settled = true; child.kill('SIGTERM'); reject(new Error('Timed out waiting for the WireGuard apply lock')); }
+        }, 10000);
+        child.once('error', error => { if (!settled) { settled = true; clearTimeout(timer); reject(error); } });
+        child.stdout.on('data', chunk => {
+            output += chunk.toString();
+            if (!settled && output.includes('LOCKED\n')) { settled = true; clearTimeout(timer); resolve(child); }
+        });
+        child.once('exit', code => {
+            if (!settled) { settled = true; clearTimeout(timer); reject(new Error(`Could not acquire the WireGuard apply lock (exit ${code})`)); }
+        });
+    });
+    try { return await task(); }
+    finally {
+        child.stdin.end();
+        await new Promise(resolve => child.once('exit', resolve));
+    }
+}
+
 async function consumeNonce(nonce, now) {
     if (!/^[a-f0-9]{48}$/.test(nonce)) return false;
-    fs.mkdirSync(path.join(STATE_DIR, 'nonces'), { recursive: true, mode: 0o700 });
-    const file = path.join(STATE_DIR, 'nonces', nonce);
+    fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(STATE_DIR).isSymbolicLink()) throw new Error('Agent state directory must not be a symbolic link');
+    fs.chmodSync(STATE_DIR, 0o700);
+    const nonceDir = path.join(STATE_DIR, 'nonces');
+    fs.mkdirSync(nonceDir, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(nonceDir).isSymbolicLink()) throw new Error('Agent nonce directory must not be a symbolic link');
+    fs.chmodSync(nonceDir, 0o700);
+    const file = path.join(nonceDir, nonce);
     try {
         const fd = fs.openSync(file, 'wx', 0o600);
         fs.writeSync(fd, String(now)); fs.closeSync(fd);
@@ -70,8 +156,8 @@ async function consumeNonce(nonce, now) {
     // Prune old replay markers opportunistically; retain a longer window than
     // the accepted timestamp skew to survive clock-boundary retries safely.
     try {
-        for (const entry of fs.readdirSync(path.join(STATE_DIR, 'nonces'))) {
-            const candidate = path.join(STATE_DIR, 'nonces', entry);
+        for (const entry of fs.readdirSync(nonceDir)) {
+            const candidate = path.join(nonceDir, entry);
             const stat = fs.statSync(candidate);
             if (now - Math.floor(stat.mtimeMs / 1000) > 3600) fs.unlinkSync(candidate);
         }
@@ -95,13 +181,246 @@ function readJson(req) {
     });
 }
 
-function verifyDescriptor(descriptor) {
+function verifyDescriptor(descriptor, { network = NETWORK, reservedCidrs = RESERVED_CIDRS, checkReserved = true } = {}) {
     if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) throw new Error('Peer descriptor must be an object');
     const { routerId, publicKey, ip } = descriptor;
     if (typeof routerId !== 'string' || !/^[A-Za-z0-9_.:-]{1,96}$/.test(routerId)) throw new Error('routerId is invalid');
     if (!isValidKey(publicKey)) throw new Error('publicKey must be a canonical WireGuard key');
-    if (!ipInNetwork(ip, NETWORK)) throw new Error(`ip must be inside configured WireGuard network ${NETWORK}`);
+    if (!ipInNetwork(ip, network)) throw new Error(`ip must be a usable address inside configured WireGuard network ${network.cidr}`);
+    if (checkReserved && reservedCidrs.some(range => rangesOverlap(ipRange(`${ip}/32`), range))) throw new Error('ip is reserved by WireGuard host configuration');
     return { routerId, publicKey, ip };
+}
+
+function parseAllowedIpOutput(output, source) {
+    const records = [];
+    for (const line of String(output || '').split(/\r?\n/).filter(Boolean)) {
+        const [publicKey, ...rawAllowed] = line.trim().split(/\s+/);
+        if (!isValidKey(publicKey) || !rawAllowed.length) throw new Error(`${source} returned malformed peer allocation data`);
+        const values = rawAllowed.join(' ').split(/[\s,]+/).filter(Boolean);
+        if (!values.length) throw new Error(`${source} returned a peer without AllowedIPs`);
+        for (const value of values) {
+            let range;
+            try { range = ipRange(value.includes('/') ? value : `${value}/32`, { allowHostBits: true }); }
+            catch (_) { throw new Error(`${source} returned a malformed AllowedIP`); }
+            records.push({ publicKey, range, source });
+        }
+    }
+    return records;
+}
+
+function parseConfigPeerAllocations(configText) {
+    const records = [];
+    let current = null;
+    const finish = () => {
+        if (!current) return;
+        if (!current.publicKey) throw new Error('WireGuard config contains a peer without a public key');
+        if (!isValidKey(current.publicKey)) throw new Error('WireGuard config contains an invalid peer public key');
+        const values = current.allowedIps.join(',').split(',').map(value => value.trim()).filter(Boolean);
+        if (!values.length) throw new Error('WireGuard config contains a peer without AllowedIPs');
+        for (const value of values) {
+            let range;
+            try { range = ipRange(value, { allowHostBits: true }); }
+            catch (_) { throw new Error('WireGuard config contains a malformed AllowedIP'); }
+            records.push({ publicKey: current.publicKey, range, source: 'config' });
+        }
+        current = null;
+    };
+    for (const line of String(configText || '').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (/^\[Peer\]$/i.test(trimmed)) { finish(); current = { publicKey: '', allowedIps: [] }; continue; }
+        if (/^\[/.test(trimmed)) { finish(); continue; }
+        if (!current || !trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+        const match = trimmed.match(/^(PublicKey|AllowedIPs)\s*=\s*(.*?)\s*$/i);
+        if (!match) continue;
+        if (match[1].toLowerCase() === 'publickey') {
+            if (current.publicKey) throw new Error('WireGuard config contains a peer with duplicate public keys');
+            current.publicKey = match[2];
+        } else current.allowedIps.push(match[2]);
+    }
+    finish();
+    return records;
+}
+
+function parseInterfaceAddressOutput(output) {
+    const records = [];
+    for (const line of String(output || '').split(/\r?\n/).filter(Boolean)) {
+        const match = line.match(/\binet\s+((?:\d{1,3}\.){3}\d{1,3})\/(\d{1,2})\b/);
+        if (!match || !isValidIpv4(match[1])) throw new Error('WireGuard interface returned malformed IPv4 address data');
+        const ip = match[1];
+        records.push({ publicKey: null, ip, range: ipRange(`${ip}/32`), source: 'interface' });
+    }
+    return records;
+}
+
+function readManagedDescriptors(peersDir = PEERS_DIR, network = NETWORK, reservedCidrs = RESERVED_CIDRS) {
+    if (!fs.existsSync(peersDir)) return [];
+    const descriptors = [];
+    for (const name of fs.readdirSync(peersDir).filter(item => item.endsWith('.peer'))) {
+        let text;
+        try { text = fs.readFileSync(path.join(peersDir, name), 'utf8'); }
+        catch (_) { throw new Error('Could not read existing managed WireGuard peer descriptor'); }
+        const firstLine = text.split(/\r?\n/, 1)[0];
+        const parts = firstLine.split('\t');
+        if (parts.length < 3 || parts.length > 4) throw new Error('An existing managed WireGuard peer descriptor is malformed');
+        const [routerId, ip, publicKey] = parts;
+        const peer = verifyDescriptor({ routerId, ip, publicKey }, { network, reservedCidrs, checkReserved: false });
+        if (name !== `${peer.ip}.peer`) throw new Error('An existing managed WireGuard peer filename does not match its IP');
+        descriptors.push(peer);
+    }
+    const routerIds = new Set(); const publicKeys = new Set(); const addresses = new Set();
+    for (const peer of descriptors) {
+        if (routerIds.has(peer.routerId) || publicKeys.has(peer.publicKey) || addresses.has(peer.ip)) {
+            throw new Error('Existing managed WireGuard descriptors contain duplicate router, key, or address identities');
+        }
+        routerIds.add(peer.routerId); publicKeys.add(peer.publicKey); addresses.add(peer.ip);
+    }
+    return descriptors;
+}
+
+function validatePeerAllocations(inputPeers, inventory, { network = NETWORK, reservedCidrs = RESERVED_CIDRS } = {}) {
+    if (!Array.isArray(inputPeers)) throw new Error('Peer list must be an array');
+    const peers = inputPeers.map(peer => verifyDescriptor(peer, { network, reservedCidrs }));
+    const keys = new Set();
+    const ips = new Set();
+    for (const peer of peers) {
+        if (keys.has(peer.publicKey)) throw new Error('Peer list contains duplicate public keys');
+        if (ips.has(peer.ip)) throw new Error('Peer list contains duplicate or overlapping AllowedIPs');
+        keys.add(peer.publicKey); ips.add(peer.ip);
+    }
+
+    const descriptors = inventory.descriptors || [];
+    const baseRecords = [...(inventory.records || [])];
+    // The same key and exact range in multiple sources describes one allocation.
+    const unique = new Map();
+    for (const record of baseRecords) unique.set(`${record.publicKey || 'host'}:${record.range.start}:${record.range.end}`, record);
+    baseRecords.length = 0; baseRecords.push(...unique.values());
+
+    for (let i = 0; i < baseRecords.length; i++) {
+        for (let j = i + 1; j < baseRecords.length; j++) {
+            const left = baseRecords[i]; const right = baseRecords[j];
+            if (rangesOverlap(left.range, right.range)) {
+                throw new Error(`Existing ${left.source} and ${right.source} WireGuard allocations overlap`);
+            }
+        }
+    }
+
+    for (const peer of peers) {
+        const descriptorMatch = descriptors.some(item => item.routerId === peer.routerId && item.ip === peer.ip && item.publicKey === peer.publicKey);
+        const wanted = ipRange(`${peer.ip}/32`);
+        for (const record of baseRecords) {
+            if (!rangesOverlap(wanted, record.range)) continue;
+            if (descriptorMatch && record.publicKey === peer.publicKey && record.range.start === wanted.start && record.range.end === wanted.end) continue;
+            throw new Error(`Router ${peer.routerId} IP conflicts with an existing ${record.source} allocation`);
+        }
+        if (descriptorMatch && baseRecords.some(record => record.publicKey === peer.publicKey &&
+            (record.range.start !== wanted.start || record.range.end !== wanted.end))) {
+            throw new Error(`Router ${peer.routerId} public key has additional configured AllowedIPs; explicit reconciliation is required`);
+        }
+        if (!descriptorMatch && baseRecords.some(record => record.publicKey === peer.publicKey)) {
+            throw new Error(`Router ${peer.routerId} public key already exists outside a matching managed descriptor`);
+        }
+    }
+    return peers;
+}
+
+async function collectAllocationInventory() {
+    const descriptors = readManagedDescriptors();
+    let configText;
+    try { configText = fs.readFileSync(WG_CONFIG_FILE, 'utf8'); }
+    catch (_) { throw new Error('Could not read the active WireGuard config; refusing peer allocation changes'); }
+    const [liveText, addressText] = await Promise.all([
+        run('/usr/bin/wg', ['show', INTERFACE, 'allowed-ips']),
+        run('/usr/bin/ip', ['-o', '-4', 'addr', 'show', 'dev', INTERFACE])
+    ]);
+    const interfaceRecords = parseInterfaceAddressOutput(addressText);
+    if (!interfaceRecords.some(record => record.ip === intToIp(NETWORK.firstHost))) {
+        throw new Error('WireGuard interface is missing the configured host address; refusing peer allocation changes');
+    }
+    const records = [
+        ...descriptors.map(peer => ({ publicKey: peer.publicKey, range: ipRange(`${peer.ip}/32`), source: 'managed descriptor' })),
+        ...parseConfigPeerAllocations(configText),
+        ...parseAllowedIpOutput(liveText, 'live interface'),
+        ...interfaceRecords
+    ];
+    return { descriptors, records };
+}
+
+function mergePreservingDescriptors(desiredPeers, currentDescriptors) {
+    const byRouter = new Map(currentDescriptors.map(peer => [peer.routerId, peer]));
+    for (const peer of desiredPeers) {
+        const old = byRouter.get(peer.routerId);
+        if (old && (old.ip !== peer.ip || old.publicKey !== peer.publicKey)) {
+            throw new Error(`Router ${peer.routerId} conflicts with its existing managed allocation; explicit reconciliation is required`);
+        }
+        byRouter.set(peer.routerId, peer);
+    }
+    return [...byRouter.values()];
+}
+
+async function writeAndApplyPeers(peers, { peersDir = PEERS_DIR, apply = applyDescriptors, verify, withLock = task => task() } = {}) {
+    const snapshots = new Map();
+    const createdTemps = [];
+    let applyStarted = false;
+    try {
+        await withLock(async () => {
+        for (const peer of peers) {
+            const target = path.join(peersDir, `${peer.ip}.peer`);
+            if (!snapshots.has(target)) snapshots.set(target, fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null);
+            const tmp = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+            createdTemps.push(tmp);
+            fs.writeFileSync(tmp, `${peer.routerId}\t${peer.ip}\t${peer.publicKey}\t\n`, { mode: 0o600, flag: 'wx' });
+            fs.renameSync(tmp, target);
+            createdTemps.pop();
+        }
+        writeApplyMarker(peersDir);
+        applyStarted = true;
+        });
+        const status = await apply();
+        if (verify) await verify();
+        return status;
+    } catch (error) {
+        for (const tmp of createdTemps) { try { fs.unlinkSync(tmp); } catch (_) { /* best effort cleanup */ } }
+        try {
+            await withLock(async () => {
+                for (const [target, previous] of snapshots) {
+                    if (previous === null) { try { fs.unlinkSync(target); } catch (_) { /* best effort rollback */ } }
+                    else {
+                        const restore = `${target}.${crypto.randomBytes(8).toString('hex')}.restore`;
+                        try { fs.writeFileSync(restore, previous, { mode: 0o600, flag: 'wx' }); fs.renameSync(restore, target); }
+                        catch (restoreError) { error.message += `; descriptor rollback failed: ${restoreError.message}`; }
+                    }
+                }
+                if (applyStarted) writeApplyMarker(peersDir);
+            });
+        } catch (rollbackError) { error.message += `; descriptor rollback lock failed: ${rollbackError.message}`; }
+        if (applyStarted) {
+            try { await apply(); }
+            catch (rollbackError) { error.message += `; host peer rollback apply also failed: ${rollbackError.message}`; }
+        }
+        throw error;
+    }
+}
+
+async function syncPeerDescriptors(incomingPeers, { peersDir, inventory, apply, verify, withLock } = {}) {
+    const validatedIncoming = incomingPeers.map(peer => verifyDescriptor(peer));
+    const seenRouters = new Set(); const seenKeys = new Set(); const seenIps = new Set();
+    for (const peer of validatedIncoming) {
+        if (seenRouters.has(peer.routerId) || seenKeys.has(peer.publicKey) || seenIps.has(peer.ip)) {
+            throw new Error('Peer list contains duplicate router IDs, public keys, or addresses');
+        }
+        seenRouters.add(peer.routerId); seenKeys.add(peer.publicKey); seenIps.add(peer.ip);
+    }
+    const candidate = mergePreservingDescriptors(validatedIncoming, inventory.descriptors || []);
+    const validated = validatePeerAllocations(candidate, inventory);
+    const status = await writeAndApplyPeers(validated, { peersDir, apply, verify: verify ? () => verify(validated) : undefined, withLock });
+    return { peers: validated, status };
+}
+
+async function applyPeerDescriptor(peerInput, { peersDir, inventory, apply, verify, withLock } = {}) {
+    const peer = verifyDescriptor(peerInput);
+    const validated = validatePeerAllocations([peer], inventory);
+    const status = await writeAndApplyPeers(validated, { peersDir, apply, verify: verify ? () => verify(peer) : undefined, withLock });
+    return { peer, status };
 }
 
 function peerPath(ip) { return path.join(PEERS_DIR, `${ip}.peer`); }
@@ -117,18 +436,31 @@ async function findDescriptorByKey(publicKey) {
 }
 
 async function applyDescriptors() {
+    let beforeMtime = 0;
+    try { beforeMtime = fs.statSync(STATUS_FILE).mtimeMs; } catch (_) { /* first apply may create status */ }
     await run(APPLY_BIN, ['apply']);
-    const raw = fs.readFileSync(STATUS_FILE, 'utf8');
-    const status = JSON.parse(raw);
-    if (status.running !== true || status.applyBlocked === true) throw new Error('Host watcher did not confirm the interface is ready');
-    return status;
+    for (let attempt = 0; attempt < 40; attempt++) {
+        try {
+            const stat = fs.statSync(STATUS_FILE);
+            if (stat.mtimeMs > beforeMtime) {
+                const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+                if (status.running !== true || status.applyBlocked === true) throw new Error('Host watcher did not confirm the interface is ready');
+                return status;
+            }
+        } catch (error) {
+            if (error.message === 'Host watcher did not confirm the interface is ready') throw error;
+            if (error instanceof SyntaxError) throw new Error('Host watcher status is malformed');
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('Host watcher did not publish fresh apply status before timeout');
 }
 
 async function liveAllowedIps() {
     const output = await run('/usr/bin/wg', ['show', INTERFACE, 'allowed-ips']);
     return new Map(output.split('\n').filter(Boolean).map(line => {
         const [key, ...ips] = line.trim().split(/\s+/);
-        return [key, ips];
+        return [key, ips.join(' ').split(/[\s,]+/).filter(Boolean)];
     }));
 }
 
@@ -148,6 +480,7 @@ async function writeAndApplyPeer({ peer, peersDir, apply, verify }) {
     fs.writeFileSync(temp, `${peer.routerId}\t${peer.ip}\t${peer.publicKey}\t\n`, { mode: 0o600, flag: 'wx' });
     fs.renameSync(temp, target);
     try {
+        writeApplyMarker(peersDir);
         const status = await apply();
         await verify();
         return status;
@@ -158,10 +491,18 @@ async function writeAndApplyPeer({ peer, peersDir, apply, verify }) {
             fs.writeFileSync(restore, previous, { mode: 0o600, flag: 'wx' });
             fs.renameSync(restore, target);
         }
+        try { writeApplyMarker(peersDir); } catch (_) { /* preserve primary apply failure */ }
         try { await apply(); }
         catch (rollbackError) { error.message += `; host peer rollback apply also failed: ${rollbackError.message}`; }
         throw error;
     }
+}
+
+function writeApplyMarker(peersDir = PEERS_DIR) {
+    const marker = path.join(peersDir, '.apply');
+    const temp = `${marker}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    fs.writeFileSync(temp, `${Date.now()}\n`, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, marker);
 }
 
 async function perform(operation, payload) {
@@ -197,39 +538,21 @@ async function perform(operation, payload) {
     }
     case 'sync-peers': {
         if (!Array.isArray(payload.peers) || payload.peers.length > 5000) throw new Error('peers must be an array with at most 5000 entries');
-        const validated = payload.peers.map(verifyDescriptor);
-        const keys = new Set(); const ips = new Set();
-        for (const peer of validated) {
-            if (keys.has(peer.publicKey) || ips.has(peer.ip)) throw new Error('Peer list contains duplicate public keys or IP addresses');
-            keys.add(peer.publicKey); ips.add(peer.ip);
-        }
         fs.mkdirSync(PEERS_DIR, { recursive: true, mode: 0o700 });
-        const existing = fs.readdirSync(PEERS_DIR).filter(name => name.endsWith('.peer'));
-        const current = existing.map(name => {
-            const parts = fs.readFileSync(path.join(PEERS_DIR, name), 'utf8').trimEnd().split('\t');
-            return { name, routerId: parts[0], ip: parts[1], publicKey: parts[2] };
+        const inventory = await collectAllocationInventory();
+        const result = await syncPeerDescriptors(payload.peers, {
+            peersDir: PEERS_DIR,
+            inventory,
+            apply: applyDescriptors,
+            verify: async peers => assertPeersApplied(peers, await liveAllowedIps()),
+            withLock: withHostApplyLock
         });
-        for (const peer of validated) {
-            for (const old of current) {
-                if ((old.ip === peer.ip || old.publicKey === peer.publicKey || old.routerId === peer.routerId) &&
-                    (old.ip !== peer.ip || old.publicKey !== peer.publicKey || old.routerId !== peer.routerId)) {
-                    throw new Error('Database peer list conflicts with an existing host-owned peer; refusing automatic replacement');
-                }
-            }
-        }
-        for (const peer of validated) {
-            const body = `${peer.routerId}\t${peer.ip}\t${peer.publicKey}\t\n`;
-            const target = peerPath(peer.ip); const tmp = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`;
-            fs.writeFileSync(tmp, body, { mode: 0o600, flag: 'wx' }); fs.renameSync(tmp, target);
-        }
-        const status = await applyDescriptors();
-        assertPeersApplied(validated, await liveAllowedIps());
-        return { synchronized: validated.length, status };
+        return { synchronized: result.peers.length, preservedExisting: result.peers.length - payload.peers.length, status: result.status };
     }
     case 'apply-peer': {
         const peer = verifyDescriptor(payload);
         fs.mkdirSync(PEERS_DIR, { recursive: true, mode: 0o700 });
-        const byIp = path.join(PEERS_DIR, `${peer.ip}.peer`);
+        const inventory = await collectAllocationInventory();
         for (const name of fs.readdirSync(PEERS_DIR).filter(item => item.endsWith('.peer'))) {
             const file = path.join(PEERS_DIR, name);
             const existing = fs.readFileSync(file, 'utf8').trimEnd().split('\t');
@@ -238,25 +561,28 @@ async function perform(operation, payload) {
                 throw new Error('Peer identity conflicts with an existing host-owned descriptor; explicit reconciliation is required');
             }
         }
-        const status = await writeAndApplyPeer({
-            peer, peersDir: PEERS_DIR,
-            apply: applyDescriptors,
-            verify: async () => assertPeersApplied([peer], await liveAllowedIps())
+        const result = await applyPeerDescriptor(peer, {
+            peersDir: PEERS_DIR, inventory, apply: applyDescriptors,
+            verify: async item => assertPeersApplied([item], await liveAllowedIps()),
+            withLock: withHostApplyLock
         });
-        return { peer: { routerId: peer.routerId, publicKey: peer.publicKey, ip: peer.ip }, status };
+        return { peer: { routerId: peer.routerId, publicKey: peer.publicKey, ip: peer.ip }, status: result.status };
     }
     case 'remove-peer': {
         if (!isValidKey(payload.publicKey)) throw new Error('publicKey must be a canonical WireGuard key');
         const owned = await findDescriptorByKey(payload.publicKey);
         if (!owned) return { removed: false, reason: 'no-hotbando-owned-peer-descriptor' };
-        const config = fs.readFileSync('/etc/wireguard/wg0.conf', 'utf8');
+        const config = fs.readFileSync(WG_CONFIG_FILE, 'utf8');
         const outsideManaged = config.replace(/# BEGIN HOTBANDO MANAGED PEERS[\s\S]*?# END HOTBANDO MANAGED PEERS\n?/g, '');
         const escapedKey = payload.publicKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         if (new RegExp(`^\\s*PublicKey\\s*=\\s*${escapedKey}\\s*$`, 'm').test(outsideManaged)) {
             throw new Error('Peer key also appears outside the HotBando managed config block; refusing removal');
         }
         const saved = fs.readFileSync(owned.file, 'utf8');
-        fs.unlinkSync(owned.file);
+        await withHostApplyLock(async () => {
+            fs.unlinkSync(owned.file);
+            writeApplyMarker(PEERS_DIR);
+        });
         try {
             await run(APPLY_BIN, ['--remove-owned-peer', payload.publicKey]);
             const liveKeys = (await run('/usr/bin/wg', ['show', INTERFACE, 'peers'])).split(/\s+/).filter(Boolean);
@@ -267,8 +593,13 @@ async function perform(operation, payload) {
             return { removed: true, routerId: owned.routerId, status };
         } catch (error) {
             const temp = `${owned.file}.${crypto.randomBytes(8).toString('hex')}.restore`;
-            fs.writeFileSync(temp, saved, { mode: 0o600, flag: 'wx' }); fs.renameSync(temp, owned.file);
-            try { await run(APPLY_BIN, ['apply']); }
+            try {
+                await withHostApplyLock(async () => {
+                    fs.writeFileSync(temp, saved, { mode: 0o600, flag: 'wx' }); fs.renameSync(temp, owned.file);
+                    writeApplyMarker(PEERS_DIR);
+                });
+                await run(APPLY_BIN, ['apply']);
+            }
             catch (rollbackError) {
                 throw new Error(`${error.message}; failed to restore host peer state: ${rollbackError.message}`);
             }
@@ -332,8 +663,11 @@ function createHandler() {
             const status = error.statusCode || 503;
             const errorId = `HB-WG-${crypto.randomUUID()}`;
             const code = error.code || 'WG_HOST_OPERATION_FAILED';
-            process.stderr.write(`${new Date().toISOString()} ${errorId} ${req.method} ${req.url} ${code}: ${error.message}\n`);
-            return send(status, { success: false, error_id: errorId, code, message: error.message });
+            const safeMessage = error.statusCode && error.statusCode < 500
+                ? error.message
+                : 'Host operation failed. Inspect the host journal using error_id.';
+            process.stderr.write(`${new Date().toISOString()} ${errorId} ${req.method} ${req.url} ${code}\n`);
+            return send(status, { success: false, error_id: errorId, code, message: safeMessage });
         }
     };
 }
@@ -349,4 +683,7 @@ function start() {
 }
 
 if (require.main === module) start();
-module.exports = { createHandler, perform, verifyDescriptor, writeAndApplyPeer, isValidKey, isValidIpv4, ipInNetwork, timingSafeEqualHex, start };
+module.exports = { createHandler, perform, verifyDescriptor, writeAndApplyPeer, writeAndApplyPeers, syncPeerDescriptors,
+    applyPeerDescriptor, validatePeerAllocations, parseAllowedIpOutput, parseConfigPeerAllocations,
+    parseInterfaceAddressOutput, readManagedDescriptors, isValidKey, isValidIpv4, ipInNetwork,
+    timingSafeEqualHex, DEFAULT_BIND, BIND, NETWORK_CIDR, NETWORK, RESERVED_CIDRS, start };

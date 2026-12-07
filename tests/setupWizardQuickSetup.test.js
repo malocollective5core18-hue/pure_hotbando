@@ -47,7 +47,7 @@ describe('setup wizard quick-setup verification contract', () => {
 
         const response = await request(app)
             .post('/api/setup-wizard/quick-setup/RT-001')
-            .send({ serverIP: '10.7.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
+            .send({ host: '10.77.0.2', serverIP: '10.77.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
 
         expect(response.status).toBe(200);
         expect(response.body).toMatchObject({ success: false, step: 5 });
@@ -72,9 +72,17 @@ describe('setup wizard quick-setup verification contract', () => {
 
         const response = await request(app)
             .post('/api/setup-wizard/quick-setup/RT-001')
-            .send({ serverIP: '10.7.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
+            .send({ host: '10.77.0.2', serverIP: '10.77.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
 
         expect(response.body.success).toBe(true);
         expect(response.body.verification.configured).toBe(true);
+    });
+
+    test('requires an explicit management host instead of guessing an old subnet address', async () => {
+        const response = await request(app).post('/api/setup-wizard/quick-setup/RT-001')
+            .send({ serverIP: '10.77.0.1', hotspotNet: '10.5.50.0', ssid: 'HotBando' });
+        expect(response.status).toBe(400);
+        expect(response.body.message).toMatch(/management host explicitly/);
+        expect(routerManager.registerVerifiedRouter).not.toHaveBeenCalled();
     });
 });

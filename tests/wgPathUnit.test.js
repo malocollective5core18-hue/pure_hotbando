@@ -37,13 +37,10 @@ describe('hotbando-wg-apply.path — event-based activation only', () => {
         expect(activeUnit).not.toContain(directive);
     });
 
-    test('watches the descriptor directory for additions and removals', () => {
-        expect(unit).toContain('PathChanged=/etc/wireguard/hotbando-peers');
-    });
-
-    test('watches the .apply marker for descriptor-change signals', () => {
+    test('watches only the .apply marker so batches are not observed half-written', () => {
         expect(unit).toContain('PathChanged=/etc/wireguard/hotbando-peers/.apply');
         expect(unit).toContain('PathModified=/etc/wireguard/hotbando-peers/.apply');
+        expect(activeUnit).not.toContain('PathChanged=/etc/wireguard/hotbando-peers\n');
     });
 
     test('MakeDirectory may create the watched dir but does not activate on state', () => {

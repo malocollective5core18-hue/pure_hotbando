@@ -179,7 +179,10 @@ router.post('/quick-setup/:routerID', async (req, res) => {
 
         logger.info(`🚀 Starting quick setup for router ${routerID}...`);
 
-        const host = req.body.host || '10.7.0.4';
+        const host = req.body.host || process.env.MIKROTIK_HOST;
+        if (typeof host !== 'string' || !host.trim()) {
+            return res.status(400).json({ success: false, message: 'Provide the router management host explicitly; HotBando will not guess a router address.', step: 'identity' });
+        }
         const user = req.body.user || 'admin';
         const password = req.body.password || 'admin';
         const physical = await mikrotikDetector.verifyMikrotik(host, 8728, user, password);

@@ -122,7 +122,7 @@ router.get('/detect', async (req, res) => {
 
 // ── GET /scan — Scan ARP table for MikroTik OUIs + WireGuard tunnel network ──
 // On a cloud server the container ARP only sees docker — so this also probes
-// every router's assigned WireGuard IP (10.7.0.0/16). A remote router that
+// every router's assigned WireGuard IP (10.77.0.0/24). A remote router that
 // phoned home appears here exactly as if it were on the local LAN
 // (source: 'tunnel'). Dar team never needs Detect-by-IP.
 router.get('/scan', async (req, res) => {

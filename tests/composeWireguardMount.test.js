@@ -73,7 +73,7 @@ describe('app/host path contract', () => {
         const service = read(path.join('scripts', 'systemd', 'hotbando-wg-apply.service'));
         const pathUnit = read(path.join('scripts', 'systemd', 'hotbando-wg-apply.path'));
         expect(service).toContain('ExecStart=/usr/local/bin/hotbando-wg-apply');
-        expect(pathUnit).toContain('PathChanged=/etc/wireguard/hotbando-peers');
+        expect(pathUnit).toContain('PathChanged=/etc/wireguard/hotbando-peers/.apply');
         const active = pathUnit.split(/\r?\n/).filter((line) => !line.trim().startsWith('#')).join('\n');
         expect(active).not.toContain('DirectoryNotEmpty=');
         expect(active).not.toContain('PathExists=');

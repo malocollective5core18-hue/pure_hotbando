@@ -18,8 +18,8 @@ const {
 
 const WG_INTERFACE = process.env.WG_INTERFACE || 'wg0';
 const WG_PORT = parseInt(process.env.WG_PORT) || 51820;
-const WG_NETWORK = process.env.WG_NETWORK || '10.7.0.0/16';
-const WG_SERVER_IP = process.env.WG_SERVER_IP || '10.7.0.1';
+const WG_NETWORK = process.env.WG_NETWORK || '10.77.0.0/24';
+const WG_SERVER_IP = process.env.WG_SERVER_IP || '10.77.0.1';
 // Public uplink iface for NAT masquerade (GCP=ens4, DigitalOcean=eth0)
 const WG_PUBLIC_IFACE = process.env.WG_PUBLIC_IFACE || 'ens4';
 
@@ -124,7 +124,7 @@ class WireGuardService {
             statusFile: WG_STATUS_FILE,
             network: WG_NETWORK,
             serverIp: WG_SERVER_IP,
-            reservedIps: parseReservedList(process.env.WG_RESERVED_IPS)
+            reservedIps: parseReservedList(process.env.WG_RESERVED_IPS, WG_NETWORK)
         });
     }
 

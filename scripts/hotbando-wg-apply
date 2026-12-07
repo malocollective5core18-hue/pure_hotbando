@@ -31,6 +31,9 @@ PEERS_DIR="${PREFIX}/etc/wireguard/hotbando-peers"
 STATUS="${PREFIX}/etc/wireguard/.wg-status-result"
 APPLIED_AT="${PREFIX}/etc/wireguard/.wg-applied-at"
 LOCK="${PREFIX}/run/hotbando-wg-apply.lock"
+WG_NETWORK="${WG_NETWORK:-10.77.0.0/24}"
+WG_RESERVED_IPS="${WG_RESERVED_IPS:-10.77.0.1,10.77.0.2}"
+export WG_NETWORK WG_RESERVED_IPS
 
 MODE=apply
 ALLOW_REMOVE_KEY=""
@@ -157,22 +160,29 @@ for name in peer_names:
     try:
         with open(path, 'r', encoding='utf-8') as handle:
             parts = handle.readline().rstrip('\n').split('\t')
-    except Exception:
-        continue
-    if len(parts) < 3:
-        continue
+    except Exception as exc:
+        raise SystemExit('ERROR: cannot read managed peer descriptor: ' + name) from exc
+    if len(parts) < 3 or len(parts) > 4:
+        raise SystemExit('ERROR: malformed managed peer descriptor: ' + name)
     _router_id, ip, public_key = parts[0], parts[1], parts[2]
     psk = parts[3] if len(parts) > 3 else ''
     try:
-        octets = [int(part) for part in ip.split('.')]
-        if len(octets) != 4 or any(o < 0 or o > 255 for o in octets):
-            continue
-    except Exception:
-        continue
-    if not public_key or any(ch in public_key for ch in ' \t\r\n'):
-        continue
+        import ipaddress
+        address = ipaddress.IPv4Address(ip)
+        network = ipaddress.IPv4Network(os.environ.get('WG_NETWORK', '10.77.0.0/24'), strict=True)
+        reserved = {ipaddress.ip_address(item.strip().split('/')[0]) for item in os.environ.get('WG_RESERVED_IPS', '10.77.0.1,10.77.0.2').replace(' ', ',').split(',') if item.strip()}
+        if address not in network or address in (network.network_address, network.broadcast_address) or address in reserved:
+            raise ValueError('peer address is outside usable network or reserved')
+        if name != str(address) + '.peer':
+            raise ValueError('descriptor filename does not match peer address')
+    except Exception as exc:
+        raise SystemExit('ERROR: invalid address in managed peer descriptor: ' + name) from exc
+    if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,96}', _router_id):
+        raise SystemExit('ERROR: invalid router ID in managed peer descriptor: ' + name)
+    if not re.fullmatch(r'[A-Za-z0-9+/]{43}=', public_key):
+        raise SystemExit('ERROR: invalid public key in managed peer descriptor: ' + name)
     if psk and any(ch in psk for ch in ' \t\r\n'):
-        continue
+        raise SystemExit('ERROR: invalid preshared key field in managed peer descriptor: ' + name)
     desired.append((public_key, ip, psk))
 
 with open(conf_path, 'r', encoding='utf-8') as handle:
@@ -214,7 +224,7 @@ else:
     os.chmod(candidate_path, 0o600)
     print('1')
 PY
-)
+        ) || { echo "ERROR: descriptor validation/rewrite failed; refusing to apply" >&2; [ "$MODE" = 'preflight' ] && exit 2 || exit 3; }
         [ "${CHANGED:-0}" = '1' ] || CHANGED=0
     else
         PY_OK=0
@@ -229,6 +239,80 @@ if [ "$CHANGED" = '1' ] && [ -f "$CANDIDATE" ]; then
 else
     NEXT_CONF="$CONF"
 fi
+
+# Validate every peer in the complete candidate before touching wg0.conf.
+if [ -f "$NEXT_CONF" ]; then
+    if ! python3 - "$NEXT_CONF" <<'PY'
+import ipaddress
+import re
+import sys
+
+peers = []
+current = None
+def finish():
+    global current
+    if current is None:
+        return
+    key = current['key']
+    if not re.fullmatch(r'[A-Za-z0-9+/]{43}=', key):
+        raise SystemExit('ERROR: candidate contains a peer with missing or malformed PublicKey')
+    if not current['allowed']:
+        raise SystemExit('ERROR: candidate contains a peer with no AllowedIPs')
+    networks = []
+    for raw in current['allowed']:
+        for item in raw.split(','):
+            try:
+                networks.append(ipaddress.ip_network(item.strip(), strict=False))
+            except ValueError as exc:
+                raise SystemExit('ERROR: candidate contains a malformed AllowedIP') from exc
+    peers.append((key, networks))
+    current = None
+
+with open(sys.argv[1], encoding='utf-8') as handle:
+    for line in handle:
+        stripped = line.strip()
+        if stripped.lower() == '[peer]':
+            finish(); current = {'key': '', 'allowed': []}; continue
+        if stripped.startswith('['):
+            finish(); continue
+        if current is None or not stripped or stripped.startswith(('#', ';')):
+            continue
+        match = re.match(r'^(PublicKey|AllowedIPs)\s*=\s*(.*?)\s*$', stripped, re.I)
+        if not match:
+            continue
+        if match.group(1).lower() == 'publickey':
+            if current['key']:
+                raise SystemExit('ERROR: candidate contains duplicate PublicKey fields')
+            current['key'] = match.group(2)
+        else:
+            current['allowed'].append(match.group(2))
+finish()
+
+keys = set()
+allocations = []
+for key, networks in peers:
+    if key in keys:
+        raise SystemExit('ERROR: candidate contains duplicate peer public keys')
+    keys.add(key)
+    for network in networks:
+        for _other_key, other in allocations:
+            if network.version == other.version and network.overlaps(other):
+                raise SystemExit('ERROR: candidate contains overlapping AllowedIPs')
+        allocations.append((key, network))
+PY
+    then
+        echo "ERROR: candidate WireGuard peer allocations failed validation; refusing to apply" >&2
+        [ "$MODE" = 'preflight' ] && exit 2 || exit 3
+    fi
+fi
+
+restore_previous_config() {
+    [ -n "$CONF_BACKUP" ] || return 0
+    cp -p "$CONF_BACKUP" "$CONF" || return 1
+    if ip link show wg0 >/dev/null 2>&1; then
+        wg syncconf wg0 <(wg-quick strip "$CONF") 2>/dev/null || return 1
+    fi
+}
 
 # ── PEER PREFLIGHT ────────────────────────────────────────────────────────
 # Snapshot live peers BEFORE touching wg0.conf, then compare that snapshot
@@ -393,9 +477,13 @@ fi
 # ── APPLY ─────────────────────────────────────────────────────────────────
 # Preflight passed. The rename is atomic (same directory / same filesystem)
 # and happens while holding the same lock as the preflight above.
+CONF_BACKUP=""
 if [ "$CHANGED" = '1' ] && [ -f "$CANDIDATE" ]; then
+    CONF_BACKUP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-config-rollback.XXXXXX") || exit 3
+    cp -p "$CONF" "$CONF_BACKUP" || { rm -f "$CONF_BACKUP"; exit 3; }
     chmod 600 "$CANDIDATE" 2>/dev/null || true
     if ! mv -f "$CANDIDATE" "$CONF"; then
+        rm -f "$CONF_BACKUP"
         echo "ERROR: could not install the new wg0.conf" >&2
         exit 3
     fi
@@ -405,15 +493,69 @@ if [ -f "$CONF" ]; then
     if ip link show wg0 >/dev/null 2>&1; then
         if [ "${CHANGED:-0}" = "1" ] || [ ! -f "$APPLIED_AT" ] || [ -f "$PEERS_DIR/.apply" ]; then
             if ! wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null; then
-                wg syncconf wg0 <(wg-quick strip "$CONF") 2>/dev/null || true
+                if ! wg syncconf wg0 <(wg-quick strip "$CONF") 2>/dev/null; then
+                    restore_previous_config || echo "ERROR: failed to restore prior live WireGuard configuration" >&2
+                    [ -n "$CONF_BACKUP" ] && rm -f "$CONF_BACKUP"
+                    publish_status true "[]"
+                    echo "ERROR: wg syncconf failed; candidate config was rolled back" >&2
+                    exit 3
+                fi
             fi
             date +%s > "$APPLIED_AT"
         fi
     else
-        wg-quick up wg0 >/dev/null 2>&1 || true
+        if ! wg-quick up wg0 >/dev/null 2>&1 || ! ip link show wg0 >/dev/null 2>&1; then
+            restore_previous_config || echo "ERROR: failed to restore prior WireGuard config file" >&2
+            [ -n "$CONF_BACKUP" ] && rm -f "$CONF_BACKUP"
+            publish_status true "[]"
+            echo "ERROR: wg-quick could not bring up the configured interface" >&2
+            exit 3
+        fi
         date +%s > "$APPLIED_AT"
     fi
+    # Confirm the live interface contains exactly the candidate peer keys and
+    # AllowedIPs before publishing a successful status.
+    if ! WG_LIVE_ALLOWED="$(wg show wg0 allowed-ips 2>/dev/null)" python3 - "$CONF" <<'PY'
+import ipaddress
+import os
+import re
+import sys
+
+config_path = sys.argv[1]
+expected = {}
+current = None
+def finish():
+    global current
+    if current:
+        expected[current[0]] = sorted(str(ipaddress.ip_network(x.strip(), strict=False)) for row in current[1] for x in row.split(','))
+    current = None
+with open(config_path, encoding='utf-8') as handle:
+    for line in handle:
+        text = line.strip()
+        if text.lower() == '[peer]': finish(); current = ['', []]; continue
+        if text.startswith('['): finish(); continue
+        if not current: continue
+        match = re.match(r'^(PublicKey|AllowedIPs)\s*=\s*(.*?)\s*$', text, re.I)
+        if match and match.group(1).lower() == 'publickey': current[0] = match.group(2)
+        elif match and match.group(1).lower() == 'allowedips': current[1].append(match.group(2))
+finish()
+actual = {}
+for line in os.environ.get('WG_LIVE_ALLOWED', '').splitlines():
+    parts = line.split()
+    if len(parts) < 2: continue
+    actual[parts[0]] = sorted(str(ipaddress.ip_network(x, strict=False)) for token in parts[1:] for x in token.split(','))
+if actual != expected:
+    raise SystemExit('live WireGuard peer state differs from candidate config')
+PY
+    then
+        restore_previous_config || echo "ERROR: failed to restore prior live WireGuard configuration" >&2
+        [ -n "$CONF_BACKUP" ] && rm -f "$CONF_BACKUP"
+        publish_status true "[]"
+        echo "ERROR: live WireGuard state did not match candidate config" >&2
+        exit 3
+    fi
 fi
+[ -n "$CONF_BACKUP" ] && rm -f "$CONF_BACKUP"
 rm -f "$PEERS_DIR/.apply" 2>/dev/null || true
 
 publish_status false ""

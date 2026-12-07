@@ -32,10 +32,11 @@ const bashCandidates = [
 ];
 const BASH = bashCandidates.find((candidate) => fs.existsSync(candidate));
 
-const KEY2 = 'PUBKEY2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
-const KEY4 = 'PUBKEY4BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=';
-const KEY5 = 'PUBKEY5CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=';
-const REMOVE_KEY = Buffer.alloc(32, 2).toString('base64');
+const KEY2 = Buffer.alloc(32, 2).toString('base64');
+const KEY4 = Buffer.alloc(32, 4).toString('base64');
+const KEY5 = Buffer.alloc(32, 5).toString('base64');
+const KEY6 = Buffer.alloc(32, 6).toString('base64');
+const REMOVE_KEY = Buffer.alloc(32, 3).toString('base64');
 
 const liveAllowedIps = [
     `${KEY2}\t10.7.0.2/32`,
@@ -125,6 +126,8 @@ function setupFixture(opts) {
             HB_FIXTURE_NEXT: candidate.replace(/\\/g, '/'),
             HB_FIXTURE_CHANGED: opts.changed ? '1' : '0',
             HB_FIXTURE_WG0: opts.noInterface ? '0' : '1',
+            WG_NETWORK: opts.network || '10.7.0.0/16',
+            WG_RESERVED_IPS: opts.reservedIps || '10.7.0.1',
             ...(opts.tmpdir ? { TMPDIR: opts.tmpdir.replace(/\\/g, '/') } : {}),
             PATH: `${bin.replace(/\\/g, '/')}:/usr/bin:/bin`
         }
@@ -333,7 +336,7 @@ describe.each(BASH ? ['bash'] : [])('watcher preflight (%s)', () => {
             { key: KEY2, ip: '10.7.0.2' },
             { key: KEY4, ip: '10.7.0.4' },
             { key: KEY5, ip: '10.7.0.5' },
-            { key: 'NEWKEY6DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=', ip: '10.7.0.6' }
+            { key: KEY6, ip: '10.7.0.6' }
         ], false);
         const fx = setupFixture({ conf: productionConf, next, changed: true });
         try {
@@ -369,7 +372,7 @@ describe.each(BASH ? ['bash'] : [])('watcher preflight (%s)', () => {
             { key: KEY2, ip: '10.7.0.2' },
             { key: KEY4, ip: '10.7.0.4' },
             { key: KEY5, ip: '10.7.0.5' },
-            { key: 'NEWKEY6DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=', ip: '10.7.0.6' }
+            { key: KEY6, ip: '10.7.0.6' }
         ], false);
         const fx = setupFixture({ conf: productionConf, next, changed: true });
         try {
@@ -525,7 +528,8 @@ const HAS_PYTHON = (() => {
     return r.status === 0 && /1/.test(r.stdout || '');
 })();
 
-describe.skip(!HAS_PYTHON ? 'real python3 cross-check (unavailable here)' : 'real python3 cross-check', () => {
+const realPythonDescribe = HAS_PYTHON ? describe : describe.skip;
+realPythonDescribe(!HAS_PYTHON ? 'real python3 cross-check (unavailable here)' : 'real python3 cross-check', () => {
     test('the preflight refuses when the real rewrite drops a live peer', () => {
         const fx = setupFixture({ conf: productionConf, descriptors: {
             '10.7.0.5.peer': descriptor(KEY5, '10.7.0.5')
@@ -548,6 +552,26 @@ describe.skip(!HAS_PYTHON ? 'real python3 cross-check (unavailable here)' : 'rea
             expect(r.stderr).toContain(KEY4);
             expect(r.stderr).toContain('10.7.0.2/32');
             expect(r.stderr).toContain('10.7.0.4/32');
+        } finally {
+            fs.rmSync(fx.dir, { recursive: true, force: true });
+        }
+    });
+
+    test('real candidate validation rejects an allocation overlapping an unmanaged subnet peer', () => {
+        const unmanaged = '# WireGuard hub\n[Interface]\nListenPort = 443\nPrivateKey = <NEVER-PRINTED>\n\n' +
+            `[Peer]\nPublicKey = ${KEY2}\nAllowedIPs = 10.7.0.0/24\n`;
+        const fx = setupFixture({
+            conf: unmanaged,
+            descriptors: { '10.7.0.6.peer': descriptor(KEY6, '10.7.0.6') },
+            liveAllowedIps: `${KEY2}\t10.7.0.0/24\n`,
+            livePeers: `${KEY2}\n`
+        });
+        fs.unlinkSync(path.join(fx.bin, 'python3'));
+        try {
+            const result = runPreflight(fx);
+            expect(result.status).toBe(2);
+            expect(result.stderr).toContain('overlapping AllowedIPs');
+            expect(fs.readFileSync(path.join(fx.confDir, 'wg0.conf'), 'utf8')).toBe(unmanaged);
         } finally {
             fs.rmSync(fx.dir, { recursive: true, force: true });
         }

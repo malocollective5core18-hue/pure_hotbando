@@ -21,8 +21,8 @@ class WireGuardAllocationError extends Error {
     }
 }
 
-const DEFAULT_NETWORK = '10.7.0.0/16';
-const DEFAULT_SERVER_IP = '10.7.0.1';
+const DEFAULT_NETWORK = '10.77.0.0/24';
+const DEFAULT_SERVER_IP = '10.77.0.1';
 const PENDING_TTL_MS = 60_000;
 
 const pendingAllocations = new Map(); // ip -> expiresAt
@@ -37,7 +37,7 @@ function isIPv4(value) {
     if (typeof value !== 'string' || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(value)) return false;
     return value.split('.').every(part => {
         const n = Number(part);
-        return n >= 0 && n <= 255 && String(n) === String(parseInt(part, 10));
+        return n >= 0 && n <= 255 && String(n) === part;
     });
 }
 
@@ -60,19 +60,33 @@ function parseNetwork(cidr = DEFAULT_NETWORK) {
         throw new WireGuardAllocationError('WireGuard network prefix must be between /8 and /30', 'INVALID_NETWORK');
     }
     const base = ipToInt(match[1]) & (0xffffffff << (32 - prefix)) >>> 0;
+    if (base !== ipToInt(match[1])) {
+        throw new WireGuardAllocationError('WireGuard CIDR must use its canonical network address', 'INVALID_NETWORK');
+    }
     const size = 2 ** (32 - prefix);
     return { base, prefix, size, first: base + 1, last: base + size - 2 };
 }
 
-function parseReservedList(value) {
-    if (!value) return [];
-    return String(value).split(/[,\s]+/).map(s => s.trim()).filter(isIPv4);
+function parseReservedList(value, network = DEFAULT_NETWORK) {
+    const range = parseNetwork(network);
+    const tokens = String(value || '').split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
+    const addresses = tokens.map(ip => {
+        if (!isIPv4(ip)) throw new WireGuardAllocationError('Invalid reserved WireGuard address', 'INVALID_RESERVED_IP');
+        const number = ipToInt(ip);
+        if (number < range.first || number > range.last) {
+            throw new WireGuardAllocationError('Reserved WireGuard address is outside the configured network', 'INVALID_RESERVED_IP');
+        }
+        return ip;
+    });
+    const defaultRange = parseNetwork(DEFAULT_NETWORK);
+    if (range.base === defaultRange.base && range.prefix === defaultRange.prefix && !addresses.includes('10.77.0.2')) addresses.push('10.77.0.2');
+    return addresses;
 }
 
 /** Pure planner — no I/O. Returns an unused address or throws. */
-function planNextIp({ network = DEFAULT_NETWORK, serverIp = DEFAULT_SERVER_IP, usedIps = [], reservedIps = [], now = Date.now() } = {}) {
+function planNextIp({ network = DEFAULT_NETWORK, serverIp = DEFAULT_SERVER_IP, usedIps = [], reservedIps, now = Date.now() } = {}) {
     const range = parseNetwork(network);
-    if (!isIPv4(serverIp)) {
+    if (!isIPv4(serverIp) || ipToInt(serverIp) < range.first || ipToInt(serverIp) > range.last) {
         throw new WireGuardAllocationError('Invalid WireGuard server address', 'INVALID_SERVER_IP');
     }
 
@@ -82,9 +96,10 @@ function planNextIp({ network = DEFAULT_NETWORK, serverIp = DEFAULT_SERVER_IP, u
         used.add(ipToInt(ip));
     }
     used.add(ipToInt(serverIp));
+    used.add(range.first);               // host-side interface address
     used.add(range.base);                 // network address
     used.add(range.base + range.size - 1); // broadcast address
-    for (const ip of parseReservedList(reservedIps)) used.add(ipToInt(ip));
+    for (const ip of parseReservedList(reservedIps, network)) used.add(ipToInt(ip));
     for (const [ip, expires] of pendingAllocations) {
         if (expires > now) used.add(ipToInt(ip));
         else pendingAllocations.delete(ip);

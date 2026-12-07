@@ -20,13 +20,9 @@ DirectoryMode=0700
 #
 # PathChanged=/PathModified= have no activation-time check, so they only fire
 # on real filesystem events:
-#   - descriptor added / removed / renamed -> change to an entry directly
-#     inside the watched directory (systemd.path(5): directories are not
-#     watched recursively, but changes to entries directly inside are noticed)
-#   - .apply marker written by the app -> PathModified=
+#   - .apply marker written only after a complete descriptor batch -> PathModified=
 #   - an in-place descriptor edit, or a missed event -> hotbando-wg-apply.timer
 #     (60s fallback) converges within one interval
-PathChanged=/etc/wireguard/hotbando-peers
 PathChanged=/etc/wireguard/hotbando-peers/.apply
 PathModified=/etc/wireguard/hotbando-peers/.apply
 

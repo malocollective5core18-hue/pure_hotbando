@@ -32,7 +32,8 @@ agent:
 | `SERVER_PUBLIC_IP` | Optional numeric host IP, used by services such as RADIUS |
 | `WG_PORT` | Host's actual WireGuard UDP listen port; default `51820` |
 | `WG_INTERFACE` | Host interface name; default `wg0` |
-| `WG_NETWORK` | Router tunnel address range; default `10.7.0.0/16` |
+| `WG_NETWORK` | Router tunnel address range; default `10.77.0.0/24` |
+| `WG_RESERVED_IPS` | Addresses unavailable for router peers; production reserves `10.77.0.1,10.77.0.2` |
 
 `WG_HOST_AGENT_TIMEOUT_MS` is optional (1–30 seconds, default 10 seconds).
 Never add `WG_SERVER_PRIVATE_KEY` to Render. Do not copy the host's private key
@@ -40,28 +41,45 @@ into the app, build image, logs, or this repository.
 
 ## Linux host installation
 
-Requirements: Ubuntu/Debian Linux, a working `wg0` configured with a persistent
-server key, `wireguard-tools`, `iproute2`, `python3`, `flock`, Node.js, OpenSSL,
-an HTTPS certificate for the host agent DNS name, and the repository source on
-the host. The host must permit UDP `WG_PORT` from routers and TCP `9443` from
-Render. Restrict TCP access by source IP where the deployment network provides
-stable Render egress; HMAC authentication and HTTPS remain mandatory.
+Requirements: Ubuntu/Debian Linux, a working `wg0` (the installed watcher is
+fixed to `/etc/wireguard/wg0.conf`) configured with a persistent
+server key and address `10.77.0.1/24`, `wireguard-tools`, `iproute2`, `python3`,
+`flock`, Node.js, OpenSSL, an HTTPS certificate and key for the host-agent
+hostname, and the repository source on the host. The host must permit UDP
+`WG_PORT` from routers. Keep the agent on `127.0.0.1:9443`; connect Render to it
+through the configured Cloudflare Tunnel hostname. Do not open TCP 9443 to the
+LAN as part of the default setup. `WG_AGENT_BIND` can be explicitly set to a
+different literal IP when the host firewall and access path are configured for
+it; localhost remains the installer default.
 
 Install the watcher first, then the agent. This preserves the installer's
 read-only check for existing live peers:
 
 ```bash
 sudo bash scripts/install-wg-watcher.sh
-sudo WG_AGENT_TLS_CERT=/etc/letsencrypt/live/wg-host.example.com/fullchain.pem \
-  WG_AGENT_TLS_KEY=/etc/letsencrypt/live/wg-host.example.com/privkey.pem \
+sudo env WG_AGENT_TLS_CERT=/etc/letsencrypt/live/agent.example.com/fullchain.pem \
+  WG_AGENT_TLS_KEY=/etc/letsencrypt/live/agent.example.com/privkey.pem \
+  WG_AGENT_TLS_HOSTNAME=agent.example.com \
   bash scripts/install-wg-host-agent.sh
 ```
 
+Run `bash scripts/install-wg-host-agent.sh --check-only` with the same
+certificate settings before installing. The check validates the running
+interface, configured network, readable certificate and key, key match, TLS
+hostname, and existing env-file permissions without writing or starting a
+service.
+
 The installer creates a random 256-bit HMAC secret once in
 `/etc/hotbando/wg-agent.env` (mode 0600); it does not create or rotate WireGuard
-keys. If that file already exists, it is kept. Copy the secret securely into
-Render's `WG_HOST_AGENT_HMAC_SECRET`; the helper command printed by the installer
-reads it on the host. Do not paste the secret into chat or commit it.
+keys. A new agent binds to `127.0.0.1` and sets the network to
+`10.77.0.0/24`. If the env file already exists, it is kept unchanged and must
+already have mode 0600, a valid HMAC secret, localhost bind, and usable TLS
+settings. Set the matching HMAC value in Render through its secret settings;
+never place it in logs, API responses, chat, or source control.
+To retrieve the host-side value during a secure host session, run
+`sudo sed -n 's/^WG_HOST_AGENT_HMAC_SECRET=//p' /etc/hotbando/wg-agent.env`
+and enter it directly into Render's secret setting. The installer does not
+print the secret.
 
 Check the service and live public key on the host:
 
