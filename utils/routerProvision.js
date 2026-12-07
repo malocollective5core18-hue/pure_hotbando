@@ -686,9 +686,9 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbExistingRadius] > 1) do={ :error "Multiple HotBando RADIUS entries exist" }
 :local hbForeignWatchdog [/system scheduler find where name="hotbando-watchdog" and comment!="HotBando watchdog"]
 :if ([:len $hbForeignWatchdog] > 0) do={ :error "hotbando-watchdog exists without verified HotBando ownership" }
-:local hbForeignHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment!="HotBando heartbeat"]
+:local hbForeignHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment!="HotBando heartbeat v3"]
 :if ([:len $hbForeignHeartbeat] > 0) do={ :error "hotbando-heartbeat exists without verified HotBando ownership" }
-:local hbForeignPoll [/system scheduler find where name="hotbando-poll" and comment!="HotBando poll for approval"]
+:local hbForeignPoll [/system scheduler find where name="hotbando-poll" and comment!="HotBando poll v3"]
 :if ([:len $hbForeignPoll] > 0) do={ :error "hotbando-poll exists without verified HotBando ownership" }
 :local hbExistingPoll [/system scheduler find where name="hotbando-poll"]
 :if ([:len $hbExistingPoll] > 1) do={ :error "Multiple hotbando-poll schedulers exist" }
@@ -974,7 +974,7 @@ ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name
 #    /api/zero-touch/provision endpoint when router settings change.
 # ----------------------------------------------------------------------------
 # Stop the approval poller — config is now applied
-:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll for approval"] } on-error={}
+:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
 :global hbPollUrl ""
 
 # ----------------------------------------------------------------------------
