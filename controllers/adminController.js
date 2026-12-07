@@ -1310,7 +1310,11 @@ async getAdViewsForAnalytics(req, res) {
         : (error.message || 'Imeshindikana kuunganisha router');
       return res.status(500).json({ success: false, message, error: message,
         ...(error.code ? { code: error.code } : {}), ...(error.errorId ? { error_id: error.errorId } : {}),
-        ...(error.requestId ? { request_id: error.requestId } : {}), ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) });
+        ...(error.requestId ? { request_id: error.requestId } : {}),
+        ...(error.operation ? { operation: error.operation } : {}),
+        ...(error.stage ? { failed_stage: error.stage } : {}),
+        ...(error.timestamp ? { timestamp: error.timestamp } : {}),
+        ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) });
     }
   }
 

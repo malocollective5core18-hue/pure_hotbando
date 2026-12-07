@@ -304,17 +304,39 @@ class WireGuardService {
         try {
             const identity = this.ensureServerKeys();
             if (REMOTE_AGENT_CONFIGURED) {
-                const remoteIdentity = await hostAgent.request('server-identity', {});
-                if (remoteIdentity.result?.publicKey !== identity.publicKey) {
-                    throw new Error('Configured WG_SERVER_PUBLIC_KEY does not match the live WireGuard host identity');
+                let remoteIdentity;
+                try {
+                    remoteIdentity = await hostAgent.request('server-identity', requestId ? { requestId } : {});
+                } catch (error) {
+                    error.operation = error.operation || 'server-identity';
+                    error.stage = error.stage || 'read-live-server-identity';
+                    throw error;
                 }
-                const response = await hostAgent.request('apply-peer', {
-                    routerId: String(routerId), publicKey: routerPublicKey, ip: routerIp,
-                    ...(requestId ? { requestId } : {})
-                });
+                if (remoteIdentity.result?.publicKey !== identity.publicKey) {
+                    const error = new Error('Configured WG_SERVER_PUBLIC_KEY does not match the live WireGuard host identity');
+                    error.code = 'WG_SERVER_IDENTITY_MISMATCH';
+                    error.operation = 'server-identity';
+                    error.stage = 'compare-configured-and-live-public-key';
+                    throw error;
+                }
+                let response;
+                try {
+                    response = await hostAgent.request('apply-peer', {
+                        routerId: String(routerId), publicKey: routerPublicKey, ip: routerIp,
+                        ...(requestId ? { requestId } : {})
+                    });
+                } catch (error) {
+                    error.operation = error.operation || 'apply-peer';
+                    error.stage = error.stage || 'host-peer-apply';
+                    throw error;
+                }
                 const applied = response.result?.peer;
                 if (!applied || applied.publicKey !== routerPublicKey || applied.ip !== routerIp) {
-                    throw new Error('Remote WireGuard host did not confirm the requested peer identity');
+                    const error = new Error('Remote WireGuard host did not confirm the requested peer identity');
+                    error.code = 'WG_PEER_APPLY_CONFIRMATION_FAILED';
+                    error.operation = 'apply-peer';
+                    error.stage = 'verify-host-peer-confirmation';
+                    throw error;
                 }
                 return { success: true, applied: true, status: response.result.status };
             }
@@ -342,6 +364,7 @@ class WireGuardService {
         } catch (error) {
             return { success: false, message: error.message, code: error.code || 'WG_HOST_AGENT_FAILED',
                 errorId: error.errorId || null, requestId: error.requestId || requestId,
+                operation: error.operation || null, stage: error.stage || null, timestamp: error.timestamp || null,
                 diagnostic: error.diagnostic || null };
         }
     }

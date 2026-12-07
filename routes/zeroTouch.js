@@ -451,6 +451,9 @@ async function serveProvisioningStatus(req, res) {
                     routerID: req.routerID,
                     errorCode: error.code || 'WG_HOST_PROVISIONING_FAILED',
                     errorId: error.errorId || null,
+                    operation: error.operation || null,
+                    failedStage: error.stage || null,
+                    timestamp: error.timestamp || null,
                     diagnostic: error.diagnostic || null,
                     message: error.message
                 });

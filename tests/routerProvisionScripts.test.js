@@ -45,8 +45,26 @@ describe('independent RouterOS enrollment steps', () => {
         sessionId, registrationSecret: 's'.repeat(43), expectedSerial: 'ABC-123'
     });
 
-    test('preparation trusts built-in certificate anchors before its server-verified HTTPS request', () => {
-        expect(prep).toMatch(/^\/certificate settings set builtin-trust-anchors=trusted\n/);
+    test('fresh-router preparation initializes trust, Tanzania timezone, and NTP before HTTPS', () => {
+        const trust = prep.indexOf('/certificate settings set builtin-trust-anchors=trusted');
+        const timezone = prep.indexOf('/system clock set time-zone-autodetect=no time-zone-name=Africa/Dar_es_Salaam');
+        const cloudflare = prep.indexOf('/system ntp client servers add address=time.cloudflare.com');
+        const google = prep.indexOf('/system ntp client servers add address=time.google.com');
+        const enableNtp = prep.indexOf('/system ntp client set enabled=yes');
+        const waitForNtp = prep.indexOf(':for hbNtpAttempt from=1 to=180 do=');
+        const fetch = prep.indexOf('/tool fetch');
+        expect(trust).toBeGreaterThan(-1);
+        expect(timezone).toBeGreaterThan(trust);
+        expect(cloudflare).toBeGreaterThan(timezone);
+        expect(google).toBeGreaterThan(cloudflare);
+        expect(enableNtp).toBeGreaterThan(google);
+        expect(waitForNtp).toBeGreaterThan(enableNtp);
+        expect(fetch).toBeGreaterThan(waitForNtp);
+        expect(prep).toContain('/system ntp client get status');
+        expect(prep).toContain('/system ntp client get synced-server');
+        expect(prep).toContain('NTP synchronization timed out after 180 seconds');
+        expect(prep).toContain('[:find $hbClockDate "1970"]');
+        expect(prep).toContain('HOTBANDO INITIALIZATION FAILED; HTTPS enrollment was not attempted');
         expect(prep).toContain('/api/zero-touch/prepare');
         expect(prep).toContain('check-certificate=yes');
         expect(prep).toContain(':onerror hbPrepError in={');
@@ -62,10 +80,26 @@ describe('independent RouterOS enrollment steps', () => {
         expect(prep).not.toContain('s'.repeat(43));
     });
 
+    test('existing NTP entries are preserved and rerunning preparation cannot add duplicates', () => {
+        expect(prep).toContain('[:len [/system ntp client servers find where address="time.cloudflare.com"]] = 0');
+        expect(prep).toContain('[:len [/system ntp client servers find where address="time.google.com"]] = 0');
+        expect(routerProvision.generatePreparationScript({ sessionId, preparationToken: 'p'.repeat(43) })).toBe(prep);
+    });
+
+    test('preparation keeps physical-serial validation and the authenticated HTTPS exchange after clock sync', () => {
+        expect(prep).toContain('[/system routerboard get serial-number]');
+        expect(prep).toContain('preparation_token=');
+        expect(prep).toContain('# HOTBANDO-PREPARATION-VERIFIED-V1');
+        expect(prep).toContain('mode=https check-certificate=yes');
+        expect(prep.indexOf('/api/zero-touch/prepare')).toBeGreaterThan(prep.indexOf('NTP synchronization timed out after 180 seconds'));
+    });
+
     test('registration is separately executable and cannot rely on preparation locals', () => {
         expect(registration).toContain('/api/zero-touch/register');
         expect(registration).toContain('session_id=123e4567-e89b-42d3-a456-426614174000');
         expect(registration).toContain('check-certificate=yes');
+        expect(registration.indexOf('/certificate settings set builtin-trust-anchors=trusted')).toBeGreaterThan(-1);
+        expect(registration.indexOf('/certificate settings set builtin-trust-anchors=trusted')).toBeLessThan(registration.indexOf('/tool fetch'));
         expect(registration).toContain('http-method=post');
         expect(registration).toContain('secret=ssss');
         expect(registration).toContain('# HOTBANDO-REGISTRATION-VERIFIED-V1');
@@ -134,6 +168,12 @@ describe('generateProvisionScript secret handling', () => {
             serverPublicKey: 'SERVERPUBKEY',
             presharedKey: 'PSK'
         }
+    });
+
+    test('enables built-in CA trust before any provisioning HTTPS request', () => {
+        const trustCommand = '/certificate settings set builtin-trust-anchors=trusted';
+        expect(script.indexOf(trustCommand)).toBeGreaterThan(-1);
+        expect(script.indexOf(trustCommand)).toBeLessThan(script.indexOf('/tool fetch'));
     });
 
     test('never embeds a hardcoded API password', () => {

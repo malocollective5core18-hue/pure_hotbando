@@ -7,16 +7,17 @@ Pure HotBando uses an owner-approved, two-stage MikroTik enrollment flow. Router
 - Apply `supabase/migrations/20261206100000_router_provisioning_credentials.sql` to an existing database. Fresh databases receive the same tables from `supabase/migrations/20261205000000_initial_schema.sql`.
 - Configure `ENCRYPTION_KEY` so router-scoped heartbeat, poll, management, and configuration-integrity credentials can be encrypted at rest.
 - Set the public HTTPS URL used by routers (`PUBLIC_BASE_URL`) and configure the separate UDP-capable WireGuard server endpoint (`SERVER_PUBLIC_HOST` / `SERVER_PUBLIC_IP`). The web-service hostname is not a WireGuard UDP endpoint.
-- The router must already have working WAN/default routing and DNS. The generated script does not invent WAN configuration. DNS resolution and an HTTPS registration request are used as bootstrap reachability checks.
+- The router must already have working WAN/default routing and DNS, plus outbound NTP access (UDP/123) to `time.cloudflare.com` or `time.google.com` and outbound HTTPS. The generated scripts do not invent WAN configuration.
 
 ## Enroll a router
 
 1. Sign in with an `admin` or `super_admin` account and open **Routers → Site Setup**.
 2. Enter the physical RouterBOARD serial printed on the intended device and choose **Generate one-time secret**.
 3. Copy the secret or the generated bootstrap script immediately. The secret is shown once in the page's memory, expires after 15 minutes, and is not returned by the session-list endpoint. Generating another session for that serial revokes the earlier issued session.
-4. Connect the intended router to the internet. In WebFig/WinBox Terminal on that physical router, run the bootstrap script. The script requires RouterOS 7.19 or newer, reads the physical RouterBOARD serial, checks DNS, uses HTTPS certificate validation, posts enrollment data in the request body, and authenticates the returned package before import.
-5. Confirm the router appears under **Waiting for your Connect**. Review its serial and explicitly press **Connect**. Registration alone leaves it pending.
-6. After approval, the router polls for its configuration. The server does not serve a full configuration to pending routers. The router reports completion with its scoped heartbeat credential; the server verifies a fresh WireGuard handshake before setting `configured`/online.
+4. Connect the intended router to the internet. In WebFig/WinBox Terminal on that physical router, run the preparation script. It requires RouterOS 7.19 or newer; enables built-in certificate anchors; sets the timezone to `Africa/Dar_es_Salaam`; adds the two NTP servers only if absent; enables NTP; and waits up to 180 seconds for synchronization. It sends no HTTPS request if time does not synchronize. This step changes router clock/trust/NTP settings, but does not create a router record or apply HotBando hotspot/VPN configuration.
+5. After the admin page confirms preparation, request and run the separate registration script. It rechecks the physical serial, uses HTTPS with certificate verification, posts the one-time credential in the request body, and imports only the pending polling script after the registration marker is verified.
+6. Confirm the router appears under **Waiting for your Connect**. Review its serial and explicitly press **Connect**. Registration alone leaves it pending.
+7. After approval, the router polls for its configuration. The server does not serve a full configuration to pending routers. The router reports completion with its scoped heartbeat credential; the server verifies a fresh WireGuard handshake before setting `configured`/online.
 
 If the secret expires, is consumed, or is revoked, generate a new session. A device that completed registration but lost its response may already have router-scoped credentials; use the router detail page's **Rotate router credentials** workflow when available rather than reusing the consumed enrollment secret.
 

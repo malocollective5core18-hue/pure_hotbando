@@ -242,11 +242,26 @@ async function connectRouter(routerID, payload = {}) {
     // Add WG peer to the server + apply tunnel config
     const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp, { requestId });
     if (!peerResult.success || peerResult.applied !== true) {
-        logger.error('connectRouter: addPeerToServer failed:', peerResult.message);
-        const error = new Error('Failed to add WireGuard peer: ' + (peerResult.message || 'unknown'));
+        const operation = peerResult.operation || 'apply-peer';
+        const stage = peerResult.stage || 'unknown-stage';
+        logger.error('connectRouter: WireGuard host operation failed:', {
+            operation, stage, errorId: peerResult.errorId || null,
+            requestId: peerResult.requestId || requestId || null,
+            code: peerResult.code || 'WG_HOST_PROVISIONING_FAILED',
+            timestamp: peerResult.timestamp || null,
+            diagnostic: peerResult.diagnostic || null,
+            message: peerResult.message || 'No host-agent message was returned'
+        });
+        const operationLabel = operation === 'server-identity'
+            ? 'WireGuard server identity preflight failed'
+            : 'Failed to add WireGuard peer';
+        const error = new Error(`${operationLabel} at ${stage}: ${peerResult.message || 'host agent returned no error detail'}`);
         error.code = peerResult.code || 'WG_HOST_PROVISIONING_FAILED';
         error.errorId = peerResult.errorId || null;
         error.requestId = peerResult.requestId || requestId;
+        error.operation = operation;
+        error.stage = stage;
+        error.timestamp = peerResult.timestamp || null;
         error.diagnostic = peerResult.diagnostic || null;
         throw error;
     }
@@ -291,15 +306,43 @@ function validateEnrollmentSessionId(sessionId) {
     return String(sessionId);
 }
 
-// Step 1 enables the built-in trusted certificate anchors, then verifies the
-// physical identity and reports RouterOS capabilities to the backend.
+// Step 1 prepares the reset router's certificate trust and clock, waits for
+// verified NTP synchronization, then verifies physical identity with HTTPS.
 function generatePreparationScript({ sessionId, preparationToken } = {}) {
     validateEnrollmentSessionId(sessionId);
     if (typeof preparationToken !== 'string' || preparationToken.length < 32) throw new Error('A preparation token is required');
     const responseFile = `hb-prep-${sessionId}.txt`;
-    return `/certificate settings set builtin-trust-anchors=trusted
-# HOTBANDO PREPARATION V1
-# Run this step on the intended router only.
+    return `# HOTBANDO PREPARATION V1
+# Run this step on the intended router only. It changes trust, timezone and NTP settings.
+:local hbInitError ""
+:onerror hbInitError in={
+  /certificate settings set builtin-trust-anchors=trusted
+  /system clock set time-zone-autodetect=no time-zone-name=Africa/Dar_es_Salaam
+  :if ([:len [/system ntp client servers find where address="time.cloudflare.com"]] = 0) do={ /system ntp client servers add address=time.cloudflare.com }
+  :if ([:len [/system ntp client servers find where address="time.google.com"]] = 0) do={ /system ntp client servers add address=time.google.com }
+  /system ntp client set enabled=yes
+  :local hbNtpSynchronized false
+  :for hbNtpAttempt from=1 to=180 do={
+    :if ($hbNtpSynchronized = false) do={
+      :local hbNtpStatus [/system ntp client get status]
+      :local hbNtpServer [/system ntp client get synced-server]
+      :if (($hbNtpStatus = "synchronized") and ([:len $hbNtpServer] > 0) and ($hbNtpServer != "127.127.1.0")) do={
+        :set hbNtpSynchronized true
+      } else={
+        :delay 1s
+      }
+    }
+  }
+  :if ($hbNtpSynchronized = false) do={ :error ("NTP synchronization timed out after 180 seconds; status=" . [/system ntp client get status]) }
+  :local hbClockDate [/system clock get date]
+  :local hbClockTime [/system clock get time]
+  :if (([:len $hbClockDate] = 0) or ([:len $hbClockTime] = 0) or ([:find $hbClockDate "1970"] != nil)) do={ :error ("NTP reports synchronized but clock is not suitable for TLS validation; date=" . $hbClockDate) }
+} do={
+  :put ("HOTBANDO INITIALIZATION FAILED; HTTPS enrollment was not attempted. RouterOS error: " . $hbInitError)
+}
+:if ([:len $hbInitError] > 0) do={ :error "Router initialization failed; preparation request was not sent" }
+:put ("Router clock synchronized by NTP: " . [/system ntp client get synced-server] . " at " . [/system clock get date] . " " . [/system clock get time])
+# Enrollment begins only after trusted anchors and synchronized time are verified.
 :onerror hbPrepError in={
   :local hbVersion [/system resource get version]
   :local hbSerial [/system routerboard get serial-number]
@@ -322,7 +365,7 @@ function generatePreparationScript({ sessionId, preparationToken } = {}) {
   :put "Preparation verified by HotBando. Return to the admin page for Step 2."
 } do={
   :do { /file remove [find name="${responseFile}"] } on-error={}
-  :put ("Preparation failed. No router configuration was changed. RouterOS error: " . $hbPrepError)
+  :put ("Server preparation failed after clock initialization; enrollment was not verified. RouterOS error: " . $hbPrepError)
 }
 `;
 }
@@ -344,6 +387,7 @@ function generateRegistrationScript({ sessionId, registrationSecret, expectedSer
   :local hbModel [/system resource get board-name]
   :local hbVersion [/system resource get version]
   :local hbResponseFile "${responseFile}"
+  /certificate settings set builtin-trust-anchors=trusted
   :do { /file remove [find name=$hbResponseFile] } on-error={}
   /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/register" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("session_id=${sessionId}&secret=${registrationSecret}&expected_serial=" . [:convert $hbSerial to=url] . "&serial=" . [:convert $hbSerial to=url] . "&identity=" . [:convert $hbIdentity to=url] . "&model=" . [:convert $hbModel to=url] . "&firmware=" . [:convert $hbVersion to=url] . "&routeros_version=" . [:convert $hbVersion to=url]) dst-path=$hbResponseFile mode=https check-certificate=yes
   :local hbResponse [/file get [/file find name=$hbResponseFile] contents as-string]
@@ -462,10 +506,16 @@ async function provisionRouter(payload = {}) {
     // Ensure the WG peer is present on the server (re-applying configs can re-trigger)
     const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp, { requestId });
     if (!peerResult?.success || peerResult.applied !== true) {
-        const error = new Error(`WireGuard host has not confirmed router peer readiness: ${peerResult?.message || 'peer apply was not confirmed'}`);
+        const operation = peerResult?.operation || 'apply-peer';
+        const stage = peerResult?.stage || 'unknown-stage';
+        const label = operation === 'server-identity' ? 'WireGuard server identity preflight failed' : 'WireGuard host has not confirmed router peer readiness';
+        const error = new Error(`${label} at ${stage}: ${peerResult?.message || 'host agent returned no error detail'}`);
         error.code = peerResult?.code || 'WG_HOST_PROVISIONING_FAILED';
         error.errorId = peerResult?.errorId || null;
         error.requestId = peerResult?.requestId || requestId;
+        error.operation = operation;
+        error.stage = stage;
+        error.timestamp = peerResult?.timestamp || null;
         error.diagnostic = peerResult?.diagnostic || null;
         throw error;
     }
@@ -551,6 +601,10 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 # The full HotBando tunnel depends on RouterOS WireGuard, available in v7+.
 :local hbRouterOsVersion [/system resource get version]
 :if ([:pick $hbRouterOsVersion 0 1] != "7") do={ :error "HotBando provisioning requires RouterOS 7 or newer; no configuration was changed" }
+
+# Fresh RouterOS installs may ship with built-in CA anchors untrusted. Enable
+# them before any HTTPS fetch in this provisioning script.
+/certificate settings set builtin-trust-anchors=trusted
 
 # HotBando does not guess or overwrite operator WAN addressing. Stop before
 # changing the router unless an IPv4 default route exists and is active.

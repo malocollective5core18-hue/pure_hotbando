@@ -131,7 +131,7 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(pending.status).toBe(200);
         expect(pending.text).toContain('# HOTBANDO-PENDING-V1');
         expect(pending.text).not.toContain('# HOTBANDO-PROVISION-READY-V1');
-        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID);
+        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, { requestId: 'test-router-request-id' });
 
         db.execute.mockResolvedValueOnce([[{ setup_status: 'configuring' }]]);
         const ready = await https(request(app).post('/api/zero-touch/provision/status'))
@@ -150,7 +150,10 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(mockRegisterRouter).toHaveBeenCalledWith(expect.objectContaining({
             sessionId: SESSION_ID, serial: 'ABC-123', expectedSerial: 'ABC-123', provisioningSecret: SECRET
         }));
-        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, { ssid: null });
+        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, {
+            ssid: null,
+            requestId: 'test-router-request-id'
+        });
         expect(response.text).toContain('# HOTBANDO-REGISTRATION-VERIFIED-V1');
         expect(response.text).toContain('# HOTBANDO-PENDING-ROUTER-V1');
         expect(response.text).not.toContain('HB-MAC');

@@ -52,6 +52,9 @@ function request(operation, payload = {}) {
                     error.code = parsed.error_code || parsed.code || 'WG_HOST_AGENT_REJECTED';
                     error.errorId = parsed.error_id || null;
                     error.requestId = parsed.request_id || null;
+                    error.operation = parsed.operation || null;
+                    error.stage = parsed.stage || parsed.failed_stage || null;
+                    error.timestamp = parsed.timestamp || null;
                     error.diagnostic = parsed.diagnostic && typeof parsed.diagnostic === 'object' ? parsed.diagnostic : null;
                     if (error.errorId) error.message = `${error.errorId}: ${error.message}`;
                     return reject(error);
