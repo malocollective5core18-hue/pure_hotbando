@@ -34,8 +34,12 @@ agent:
 | `WG_INTERFACE` | Host interface name; default `wg0` |
 | `WG_NETWORK` | Router tunnel address range; default `10.77.0.0/24` |
 | `WG_RESERVED_IPS` | Addresses unavailable for router peers; production reserves `10.77.0.1,10.77.0.2` |
+| `ENCRYPTION_KEY` | Stable 64-character hex secret for encrypted router credentials and WireGuard key material |
 
 `WG_HOST_AGENT_TIMEOUT_MS` is optional (1–30 seconds, default 10 seconds).
+Generate `ENCRYPTION_KEY` once with `openssl rand -hex 32`, store it only in
+Render's secret environment, and retain the same value across deployments. Do
+not rotate it while encrypted records still need to be read.
 Never add `WG_SERVER_PRIVATE_KEY` to Render. Do not copy the host's private key
 into the app, build image, logs, or this repository.
 
