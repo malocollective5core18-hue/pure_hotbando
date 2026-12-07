@@ -45,7 +45,8 @@ describe('independent RouterOS enrollment steps', () => {
         sessionId, registrationSecret: 's'.repeat(43), expectedSerial: 'ABC-123'
     });
 
-    test('preparation is a standalone read-only server-verified step', () => {
+    test('preparation trusts built-in certificate anchors before its server-verified HTTPS request', () => {
+        expect(prep).toMatch(/^\/certificate settings set builtin-trust-anchors=trusted\n/);
         expect(prep).toContain('/api/zero-touch/prepare');
         expect(prep).toContain('check-certificate=yes');
         expect(prep).toContain(':onerror hbPrepError in={');
@@ -77,8 +78,9 @@ describe('independent RouterOS enrollment steps', () => {
     });
 
     test('each script declares its own variables and stops its own execution on errors', () => {
+        expect(prep).toContain('# HOTBANDO PREPARATION V1');
+        expect(registration).toMatch(/^# HOTBANDO REGISTRATION V1/);
         for (const script of [prep, registration]) {
-            expect(script).toMatch(/^# HOTBANDO [A-Z]+ V1/);
             expect(script).toContain(':onerror ');
             expect(script).toContain('} do={');
             expect(script).toContain('check-certificate=yes');

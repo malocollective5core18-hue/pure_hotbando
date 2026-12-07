@@ -2,7 +2,7 @@
 
 ## Transport and integrity
 
-All router-to-server enrollment and provisioning requests use HTTPS with RouterOS `check-certificate=yes`. The authenticated mechanism is standard TLS server certificate validation and TLS record integrity, not an application-level hash or MAC. A fetch/TLS failure stops the current independent script before it imports or applies a response. The hostname must match the production certificate, the router clock must be valid, and the RouterOS trust store must trust the serving certificate chain.
+All router-to-server enrollment and provisioning requests use HTTPS with RouterOS `check-certificate=yes`. The first preparation script begins by setting `/certificate settings set builtin-trust-anchors=trusted`, enabling RouterOS's built-in trusted certificate anchors before the HTTPS request. The authenticated mechanism is standard TLS server certificate validation and TLS record integrity, not an application-level hash or MAC. A fetch/TLS failure stops the current independent script before it imports or applies a response. The hostname must match the production certificate and the router clock must be valid.
 
 For approved configuration delivery, the poll scheduler first POSTs to `/api/zero-touch/provision/status` and reads a tiny ASCII state marker. Only `HOTBANDO-PROVISION-READY-V1` triggers a second certificate-verified POST to `/api/zero-touch/provision`; the complete script is imported from its file without copying the whole config into a RouterOS string.
 
@@ -20,8 +20,8 @@ Scripts require the expected success marker at byte/string position zero before 
 
 ## Independent steps and transitions
 
-1. Session creation stores hashes of the registration secret and preparation token. Both raw values are encrypted at rest. The UI initially receives only the short read-only preparation script.
-2. The preparation script reads physical serial, identity, model, and RouterOS version, then POSTs those values and the preparation token to `/api/zero-touch/prepare`. The server verifies owner, expiry, token, serial, and RouterOS 7.19+ before recording preparation. This step changes no router configuration and creates no router record.
+1. Session creation stores hashes of the registration secret and preparation token. Both raw values are encrypted at rest. The UI initially receives only the short preparation script.
+2. The preparation script first enables built-in trusted certificate anchors, then reads physical serial, identity, model, and RouterOS version and POSTs those values and the preparation token to `/api/zero-touch/prepare`. The server verifies owner, expiry, token, serial, and RouterOS 7.19+ before recording preparation. The certificate setting is changed; no router record is created.
 3. The owner UI requests the registration script only after reading the server's `preparation_verified_at`. The script reads serial again, submits the session ID and one-time secret in a POST body, and checks the registration marker before importing the returned pending-only poll/heartbeat script. The secret is never placed in the URL, printed, or logged.
 4. Registration consumes the exact session ID and credential atomically in the same database transaction as router/credential creation. The transaction records the router ID and `registration_received_at`. A retry cannot consume the same session again. A lost response can be recovered by the owner as a pending-only script after the backend independently verifies the router record and pending state.
 5. The verification endpoint reports registration verified only if the session is consumed, the router exists, the normalized serial matches, and `setup_status` is `pending`. The owner must explicitly approve it before the router receives full configuration. Operational status is reported separately from registration and uses router API or live WireGuard handshake evidence. Last heartbeat has its own timestamp and is not inferred from registration time.

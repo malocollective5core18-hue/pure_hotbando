@@ -286,14 +286,15 @@ function validateEnrollmentSessionId(sessionId) {
     return String(sessionId);
 }
 
-// Step 1 is read-only: it verifies the physical identity and reports RouterOS
-// capabilities to the backend without changing any router configuration.
+// Step 1 enables the built-in trusted certificate anchors, then verifies the
+// physical identity and reports RouterOS capabilities to the backend.
 function generatePreparationScript({ sessionId, preparationToken } = {}) {
     validateEnrollmentSessionId(sessionId);
     if (typeof preparationToken !== 'string' || preparationToken.length < 32) throw new Error('A preparation token is required');
     const responseFile = `hb-prep-${sessionId}.txt`;
-    return `# HOTBANDO PREPARATION V1
-# Read-only check. Run this step on the intended router only.
+    return `/certificate settings set builtin-trust-anchors=trusted
+# HOTBANDO PREPARATION V1
+# Run this step on the intended router only.
 :onerror hbPrepError in={
   :local hbVersion [/system resource get version]
   :local hbSerial [/system routerboard get serial-number]
