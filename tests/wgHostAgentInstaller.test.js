@@ -39,6 +39,11 @@ function existingEnv({ config, cert, key, network = '10.77.0.0/24', bind = '127.
 }
 
 describe('host-agent installer validation mode', () => {
+    test('systemd allows the Netlink family required by wg while retaining the other socket restrictions', () => {
+        const unit = fs.readFileSync(path.join(root, 'scripts/systemd/hotbando-wg-agent.service'), 'utf8');
+        expect(unit).toContain('RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6');
+    });
+
     test('validates localhost bind, network, interface, certificate, and key without changing files', () => {
         const fixture = setup();
         const contents = existingEnv(fixture);

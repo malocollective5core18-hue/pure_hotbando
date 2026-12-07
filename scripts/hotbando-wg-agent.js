@@ -59,7 +59,7 @@ function normalizeRequestId(value) {
     return typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value) ? value : null;
 }
 
-function safeErrorDiagnostic(error) {
+function safeErrorDiagnostic(error, context = {}) {
     let message = String(error?.message || error || 'Unknown host operation error');
     const secrets = [HMAC_SECRET, process.env.WG_AGENT_TLS_KEY, process.env.WG_PRIVATE_KEY, process.env.WG_PRESHARED_KEY]
         .filter(value => typeof value === 'string' && value.length >= 16);
@@ -70,7 +70,31 @@ function safeErrorDiagnostic(error) {
         .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED_TOKEN]')
         .replace(/[\r\n\t]+/g, ' ')
         .slice(0, 600);
-    return { name: String(error?.name || 'Error').slice(0, 80), code: String(error?.code || 'WG_HOST_OPERATION_FAILED').slice(0, 100), message };
+    const rawCode = error?.code === undefined ? 'WG_HOST_OPERATION_FAILED' : String(error.code);
+    const category = ['EACCES', 'EPERM'].includes(rawCode) ? 'permission-denied'
+        : rawCode === 'ENOENT' ? 'missing-command-or-file'
+            : rawCode === 'ETIMEDOUT' ? 'command-timeout'
+                : /^\d+$/.test(rawCode) ? 'subprocess-nonzero-exit'
+                    : 'host-operation-error';
+    const safeField = value => value === undefined || value === null ? null : String(value).replace(/[\r\n\t]+/g, ' ').slice(0, 240);
+    const originalError = {
+        name: String(error?.name || 'Error').slice(0, 80),
+        code: rawCode.slice(0, 100),
+        errno: safeField(error?.errno),
+        syscall: safeField(error?.syscall),
+        path: safeField(error?.path),
+        message
+    };
+    return {
+        name: originalError.name,
+        code: originalError.code,
+        message,
+        category,
+        operation: String(context.operation || 'unknown').slice(0, 80),
+        failed_stage: String(context.stage || 'unknown').slice(0, 120),
+        timestamp: context.timestamp || new Date().toISOString(),
+        original_error: originalError
+    };
 }
 
 function isValidIpv4(value) {
@@ -374,11 +398,13 @@ function mergePreservingDescriptors(desiredPeers, currentDescriptors) {
     return [...byRouter.values()];
 }
 
-async function writeAndApplyPeers(peers, { peersDir = PEERS_DIR, apply = applyDescriptors, verify, withLock = task => task() } = {}) {
+async function writeAndApplyPeers(peers, { peersDir = PEERS_DIR, apply = applyDescriptors, verify, withLock = task => task(), onStage = () => {} } = {}) {
     const snapshots = new Map();
     const createdTemps = [];
     let applyStarted = false;
+    let stage = 'write-peer-descriptors';
     try {
+        onStage(stage);
         await withLock(async () => {
         for (const peer of peers) {
             const target = path.join(peersDir, `${peer.ip}.peer`);
@@ -392,10 +418,13 @@ async function writeAndApplyPeers(peers, { peersDir = PEERS_DIR, apply = applyDe
         writeApplyMarker(peersDir);
         applyStarted = true;
         });
+        stage = 'apply-host-watcher';
+        onStage(stage);
         const status = await apply();
-        if (verify) await verify();
+        if (verify) { stage = 'verify-live-peer'; onStage(stage); await verify(); }
         return status;
     } catch (error) {
+        error.stage = error.stage || stage;
         for (const tmp of createdTemps) { try { fs.unlinkSync(tmp); } catch (_) { /* best effort cleanup */ } }
         try {
             await withLock(async () => {
@@ -433,10 +462,10 @@ async function syncPeerDescriptors(incomingPeers, { peersDir, inventory, apply, 
     return { peers: validated, status };
 }
 
-async function applyPeerDescriptor(peerInput, { peersDir, inventory, apply, verify, withLock } = {}) {
+async function applyPeerDescriptor(peerInput, { peersDir, inventory, apply, verify, withLock, onStage } = {}) {
     const peer = verifyDescriptor(peerInput);
     const validated = validatePeerAllocations([peer], inventory);
-    const status = await writeAndApplyPeers(validated, { peersDir, apply, verify: verify ? () => verify(peer) : undefined, withLock });
+    const status = await writeAndApplyPeers(validated, { peersDir, apply, verify: verify ? () => verify(peer) : undefined, withLock, onStage });
     return { peer, status };
 }
 
@@ -522,17 +551,18 @@ function writeApplyMarker(peersDir = PEERS_DIR) {
     fs.renameSync(temp, marker);
 }
 
-async function perform(operation, payload) {
+async function perform(operation, payload, { setStage = () => {} } = {}) {
     switch (operation) {
     case 'health': {
         const running = (await run('/usr/bin/ip', ['link', 'show', INTERFACE]).then(() => true).catch(() => false));
         return { service: 'hotbando-wireguard-host-agent', interface: INTERFACE, interfaceRunning: running };
     }
     case 'server-identity': {
-        const [publicKey, listenPort] = await Promise.all([
-            run('/usr/bin/wg', ['show', INTERFACE, 'public-key']),
-            run('/usr/bin/wg', ['show', INTERFACE, 'listen-port'])
-        ]);
+        setStage('read-wireguard-server-public-key');
+        const publicKey = await run('/usr/bin/wg', ['show', INTERFACE, 'public-key']);
+        setStage('read-wireguard-listen-port');
+        const listenPort = await run('/usr/bin/wg', ['show', INTERFACE, 'listen-port']);
+        setStage('validate-wireguard-server-identity');
         if (!isValidKey(publicKey)) throw new Error('Host returned an invalid WireGuard server public key');
         return { publicKey, listenPort: Number(listenPort), interface: INTERFACE };
     }
@@ -567,9 +597,13 @@ async function perform(operation, payload) {
         return { synchronized: result.peers.length, preservedExisting: result.peers.length - payload.peers.length, status: result.status };
     }
     case 'apply-peer': {
+        setStage('validate-peer-request');
         const peer = verifyDescriptor(payload);
+        setStage('prepare-peer-descriptor-directory');
         fs.mkdirSync(PEERS_DIR, { recursive: true, mode: 0o700 });
+        setStage('read-live-peer-allocation-inventory');
         const inventory = await collectAllocationInventory();
+        setStage('check-existing-peer-descriptor-conflicts');
         for (const name of fs.readdirSync(PEERS_DIR).filter(item => item.endsWith('.peer'))) {
             const file = path.join(PEERS_DIR, name);
             const existing = fs.readFileSync(file, 'utf8').trimEnd().split('\t');
@@ -581,7 +615,7 @@ async function perform(operation, payload) {
         const result = await applyPeerDescriptor(peer, {
             peersDir: PEERS_DIR, inventory, apply: applyDescriptors,
             verify: async item => assertPeersApplied([item], await liveAllowedIps()),
-            withLock: withHostApplyLock
+            withLock: withHostApplyLock, onStage: setStage
         });
         return { peer: { routerId: peer.routerId, publicKey: peer.publicKey, ip: peer.ip }, status: result.status };
     }
@@ -641,8 +675,12 @@ function createHandler() {
     return async (req, res) => {
         const send = (status, value) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
         let traceId = null;
+        let operation = 'request-validation';
+        let stage = 'request-validation';
         try {
             if (req.method !== 'POST' || !/^\/v1\/[a-z-]+$/.test(req.url || '')) return send(404, { success: false, code: 'NOT_FOUND', message: 'Not found' });
+            operation = req.url.slice('/v1/'.length);
+            stage = 'read-request-body';
             const secret = HMAC_SECRET;
             if (Buffer.byteLength(secret) < 32) return send(503, { success: false, code: 'AGENT_MISCONFIGURED', message: 'Host agent authentication is not configured' });
             const bodyBuffer = await new Promise((resolve, reject) => {
@@ -671,9 +709,9 @@ function createHandler() {
             try { payload = JSON.parse(bodyBuffer.toString('utf8') || '{}'); }
             catch (_) { return send(400, { success: false, code: 'INVALID_JSON', message: 'Request body must be valid JSON' }); }
             traceId = normalizeRequestId(payload?.requestId);
-            const operation = req.url.slice('/v1/'.length);
             const mutate = ['sync-peers', 'apply-peer', 'remove-peer'].includes(operation);
-            const task = () => perform(operation, payload);
+            stage = 'dispatch-operation';
+            const task = () => perform(operation, payload, { setStage: value => { stage = value; } });
             const result = mutate
                 ? await (mutationQueue = mutationQueue.then(task, task))
                 : await task();
@@ -681,13 +719,32 @@ function createHandler() {
         } catch (error) {
             const status = error.statusCode || 503;
             const errorId = `HB-WG-${crypto.randomUUID()}`;
-            const code = error.code || 'WG_HOST_OPERATION_FAILED';
-            const diagnostic = safeErrorDiagnostic(error);
-            const safeMessage = error.statusCode && error.statusCode < 500
-                ? error.message
-                : diagnostic.message;
-            process.stderr.write(`${new Date().toISOString()} ${errorId} request_id=${traceId || 'none'} ${req.method} ${req.url} ${code} ${JSON.stringify(diagnostic)}\n`);
-            return send(status, { success: false, error_id: errorId, error_code: code, request_id: traceId, message: safeMessage, diagnostic });
+            const timestamp = new Date().toISOString();
+            const diagnostic = safeErrorDiagnostic(error, { operation, stage, timestamp });
+            const report = {
+                error_id: errorId,
+                operation,
+                failed_stage: stage,
+                category: diagnostic.category,
+                timestamp,
+                request_id: traceId,
+                original_error: diagnostic.original_error
+            };
+            process.stderr.write(`${timestamp} ${JSON.stringify(report)}\n`);
+            return send(status, {
+                success: false,
+                error_id: errorId,
+                error_code: diagnostic.code,
+                code: diagnostic.code,
+                operation,
+                failed_stage: stage,
+                diagnostic_category: diagnostic.category,
+                timestamp,
+                request_id: traceId,
+                original_error: diagnostic.original_error,
+                message: diagnostic.message,
+                diagnostic
+            });
         }
     };
 }

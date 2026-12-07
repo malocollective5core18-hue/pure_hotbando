@@ -10,7 +10,7 @@ process.env.WG_PEERS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-agent-peers
 
 const { createHandler, verifyDescriptor, writeAndApplyPeer, syncPeerDescriptors, applyPeerDescriptor,
     validatePeerAllocations, parseAllowedIpOutput, parseConfigPeerAllocations, parseInterfaceAddressOutput,
-    isValidKey, isValidIpv4, ipInNetwork, DEFAULT_BIND, BIND, NETWORK } = require('../scripts/hotbando-wg-agent');
+    isValidKey, isValidIpv4, ipInNetwork, safeErrorDiagnostic, DEFAULT_BIND, BIND, NETWORK } = require('../scripts/hotbando-wg-agent');
 const { signedHeaders } = require('../utils/wireguardHostAgentClient');
 
 async function send(handler, pathname, body, headers) {
@@ -53,7 +53,7 @@ describe('WireGuard host-agent authentication and validation', () => {
     });
 
     test('error diagnostics include an error ID without exposing the HMAC secret', async () => {
-        const body = '{}';
+        const body = JSON.stringify({ requestId: 'request-trace-test-01' });
         const headers = signedHeaders(process.env.WG_HOST_AGENT_HMAC_SECRET, 'POST', '/v1/not-real', body);
         const captured = [];
         const originalWrite = process.stderr.write;
@@ -61,10 +61,32 @@ describe('WireGuard host-agent authentication and validation', () => {
         try {
             const response = await send(handler, '/v1/not-real', body, headers);
             expect(response.json.error_id).toMatch(/^HB-WG-/);
+            expect(response.json.operation).toBe('not-real');
+            expect(response.json.failed_stage).toBe('dispatch-operation');
+            expect(response.json.request_id).toBe('request-trace-test-01');
+            expect(response.json.timestamp).toMatch(/^\d{4}-\d\d-\d\dT/);
+            expect(response.json.original_error.code).toBe('WG_AGENT_OPERATION_UNKNOWN');
             expect(JSON.stringify(response.json)).not.toContain(process.env.WG_HOST_AGENT_HMAC_SECRET);
             expect(captured.join('')).toContain(response.json.error_id);
+            expect(captured.join('')).toContain('request-trace-test-01');
             expect(captured.join('')).not.toContain(process.env.WG_HOST_AGENT_HMAC_SECRET);
         } finally { process.stderr.write = originalWrite; }
+    });
+
+    test('system command diagnostics retain failed stage and OS error while redacting secrets', () => {
+        const systemError = Object.assign(new Error(`Command failed: /usr/bin/wg show wg0 public-key; hmac_secret=${process.env.WG_HOST_AGENT_HMAC_SECRET}`), {
+            code: 1, errno: -13, syscall: 'spawn', path: '/usr/bin/wg'
+        });
+        const diagnostic = safeErrorDiagnostic(systemError, {
+            operation: 'server-identity', stage: 'read-wireguard-server-public-key', timestamp: '2026-12-08T12:00:00.000Z'
+        });
+        expect(diagnostic.category).toBe('subprocess-nonzero-exit');
+        expect(diagnostic.operation).toBe('server-identity');
+        expect(diagnostic.failed_stage).toBe('read-wireguard-server-public-key');
+        expect(diagnostic.original_error.code).toBe('1');
+        expect(diagnostic.original_error.syscall).toBe('spawn');
+        expect(diagnostic.original_error.path).toBe('/usr/bin/wg');
+        expect(diagnostic.original_error.message).not.toContain(process.env.WG_HOST_AGENT_HMAC_SECRET);
     });
 
     test('validates canonical WireGuard keys and addresses within the tunnel network', () => {
