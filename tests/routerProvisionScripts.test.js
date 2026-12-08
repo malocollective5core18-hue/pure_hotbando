@@ -121,11 +121,64 @@ describe('independent RouterOS enrollment steps', () => {
         }
     });
 
-    test('preparation response is marked by standard TLS, without a custom SHA protocol', () => {
-        const packageText = routerProvision.generateProvisioningPackage('# harmless config\n');
-        expect(packageText).toBe('# HOTBANDO-PROVISION-V1\n# harmless config\n');
-        expect(packageText).not.toContain('HB-MAC');
-        expect(packageText).not.toContain('sha512');
+    test('full provisioning package carries source identity, unique package ID, RouterOS trace and exact body digest', () => {
+        const previousCommit = process.env.RENDER_GIT_COMMIT;
+        process.env.RENDER_GIT_COMMIT = '3b9aef2566dabb559087fab971d6348d1bb5521b';
+        try {
+            const pkg = routerProvision.createProvisioningPackage('# harmless config\n');
+            expect(pkg.body).toContain('# HOTBANDO-PROVISION-V1');
+            expect(pkg.body).toContain('# HOTBANDO-SOURCE-COMMIT: 3b9aef2566dabb559087fab971d6348d1bb5521b');
+            expect(pkg.body).toContain(`# HOTBANDO-PACKAGE-ID: ${pkg.packageId}`);
+            expect(pkg.packageId).toMatch(/^[0-9a-f-]{36}$/i);
+            expect(pkg.body).toContain(`:log info "HB_CONFIG_TRACE source_commit=3b9aef2566dabb559087fab971d6348d1bb5521b package_id=${pkg.packageId}"`);
+            expect(pkg.payloadSha256).toBe(require('crypto').createHash('sha256').update(Buffer.from(pkg.body, 'utf8')).digest('hex'));
+            expect(pkg.payloadBytes).toBe(Buffer.byteLength(pkg.body, 'utf8'));
+            expect(pkg.body).not.toContain('HB-MAC');
+            expect(pkg.body).not.toContain('sha512');
+            expect(routerProvision.generateProvisioningPackage('# harmless config\n')).not.toBe(pkg.body);
+        } finally {
+            if (previousCommit === undefined) delete process.env.RENDER_GIT_COMMIT;
+            else process.env.RENDER_GIT_COMMIT = previousCommit;
+        }
+    });
+
+    test('source commit metadata requires a full commit and safely falls back to checked-out Git HEAD', () => {
+        const previousCommit = process.env.RENDER_GIT_COMMIT;
+        const previousGitCommit = process.env.GIT_COMMIT;
+        try {
+            delete process.env.GIT_COMMIT;
+            process.env.RENDER_GIT_COMMIT = 'not-a-commit';
+            expect(routerProvision.getProvisioningSourceCommit()).toMatch(/^[a-f0-9]{40}$/);
+            process.env.RENDER_GIT_COMMIT = 'ABCDEF1';
+            expect(routerProvision.getProvisioningSourceCommit()).toMatch(/^[a-f0-9]{40}$/);
+            process.env.RENDER_GIT_COMMIT = 'ABCDEF1234567890ABCDEF1234567890ABCDEF12';
+            expect(routerProvision.getProvisioningSourceCommit()).toBe('abcdef1234567890abcdef1234567890abcdef12');
+        } finally {
+            if (previousCommit === undefined) delete process.env.RENDER_GIT_COMMIT;
+            else process.env.RENDER_GIT_COMMIT = previousCommit;
+            if (previousGitCommit === undefined) delete process.env.GIT_COMMIT;
+            else process.env.GIT_COMMIT = previousGitCommit;
+        }
+    });
+
+    test('refuses to deliver a package when neither deployment nor Git provides a full commit', () => {
+        const previousCommit = process.env.RENDER_GIT_COMMIT;
+        const previousGitCommit = process.env.GIT_COMMIT;
+        const execFileSync = jest.spyOn(require('child_process'), 'execFileSync').mockImplementation(() => {
+            throw new Error('Git metadata unavailable');
+        });
+        try {
+            process.env.RENDER_GIT_COMMIT = 'short-sha';
+            delete process.env.GIT_COMMIT;
+            expect(routerProvision.getProvisioningSourceCommit()).toBeNull();
+            expect(() => routerProvision.generateProvisioningPackage('# config')).toThrow(/source commit is unavailable/);
+        } finally {
+            execFileSync.mockRestore();
+            if (previousCommit === undefined) delete process.env.RENDER_GIT_COMMIT;
+            else process.env.RENDER_GIT_COMMIT = previousCommit;
+            if (previousGitCommit === undefined) delete process.env.GIT_COMMIT;
+            else process.env.GIT_COMMIT = previousGitCommit;
+        }
     });
 });
 

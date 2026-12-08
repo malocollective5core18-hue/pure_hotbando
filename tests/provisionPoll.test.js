@@ -1,8 +1,10 @@
 const express = require('express');
 const request = require('supertest');
+const crypto = require('crypto');
 
 jest.mock('../config/database', () => ({ execute: jest.fn(async () => [[], []]) }));
 jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
+const logger = require('../utils/logger');
 const mockFindCredential = jest.fn();
 const mockGetCredentialSet = jest.fn();
 jest.mock('../services/routerCredentials', () => ({
@@ -11,9 +13,8 @@ jest.mock('../services/routerCredentials', () => ({
 }));
 const mockProvisionRouter = jest.fn();
 jest.mock('../utils/routerProvision', () => ({
+    ...jest.requireActual('../utils/routerProvision'),
     provisionRouter: (...args) => mockProvisionRouter(...args),
-    registerRouter: jest.fn(),
-    generateProvisioningPackage: (payload) => `# HOTBANDO-PROVISION-V1\n${payload}`
 }));
 
 const zeroTouchRouter = require('../routes/zeroTouch');
@@ -61,6 +62,52 @@ describe('router-scoped configuration polling', () => {
         expect(response.headers['x-hotbando-status']).toBe('pending');
         expect(response.text).not.toContain('# HOTBANDO-PROVISION-V1');
         expect(response.text).toContain('# HOTBANDO-PENDING-V1');
+    });
+
+    test('serves a newly generated no-store payload on every poll and exposes the source revision', async () => {
+        const previousCommit = process.env.RENDER_GIT_COMMIT;
+        process.env.RENDER_GIT_COMMIT = '3b9aef2566dabb559087fab971d6348d1bb5521b';
+        mockProvisionRouter
+            .mockResolvedValueOnce({ router: { router_id: routerId }, script: '# payload revision one', pending: false })
+            .mockResolvedValueOnce({ router: { router_id: routerId }, script: '# payload revision two', pending: false });
+
+        try {
+            const first = await https(request(app).post('/api/zero-touch/provision'))
+                .send({ router_id: routerId, credential: token });
+            const second = await https(request(app).post('/api/zero-touch/provision'))
+                .send({ router_id: routerId, credential: token });
+
+            expect(first.status).toBe(200);
+            expect(second.status).toBe(200);
+            expect(first.headers['cache-control']).toContain('no-store');
+            expect(second.headers['cache-control']).toContain('no-store');
+            expect(first.headers['x-hotbando-source-commit']).toBe('3b9aef2566dabb559087fab971d6348d1bb5521b');
+            expect(second.headers['x-hotbando-source-commit']).toBe('3b9aef2566dabb559087fab971d6348d1bb5521b');
+            expect(first.headers['x-hotbando-package-id']).toMatch(/^[0-9a-f-]{36}$/i);
+            expect(second.headers['x-hotbando-package-id']).toMatch(/^[0-9a-f-]{36}$/i);
+            expect(first.headers['x-hotbando-package-id']).not.toBe(second.headers['x-hotbando-package-id']);
+            expect(first.headers['x-hotbando-payload-sha256']).toBe(
+                crypto.createHash('sha256').update(Buffer.from(first.text, 'utf8')).digest('hex')
+            );
+            expect(second.headers['x-hotbando-payload-sha256']).toBe(
+                crypto.createHash('sha256').update(Buffer.from(second.text, 'utf8')).digest('hex')
+            );
+            expect(first.text).toContain('# payload revision one');
+            expect(first.text).not.toContain('# payload revision two');
+            expect(second.text).toContain('# payload revision two');
+            expect(second.text).not.toContain('# payload revision one');
+            expect(first.text).toContain(`# HOTBANDO-SOURCE-COMMIT: ${first.headers['x-hotbando-source-commit']}`);
+            expect(second.text).toContain(`# HOTBANDO-PACKAGE-ID: ${second.headers['x-hotbando-package-id']}`);
+            expect(first.text).toContain(`HB_CONFIG_TRACE source_commit=${first.headers['x-hotbando-source-commit']} package_id=${first.headers['x-hotbando-package-id']}`);
+            const deliveries = logger.info.mock.calls.filter(([message]) => message === 'Provisioning script delivered to router');
+            expect(deliveries).toHaveLength(2);
+            expect(deliveries[0][1]).toMatchObject({ routerID: routerId, sourceCommit: first.headers['x-hotbando-source-commit'], packageId: first.headers['x-hotbando-package-id'] });
+            expect(JSON.stringify(deliveries)).not.toContain(token);
+            expect(mockProvisionRouter).toHaveBeenCalledTimes(2);
+        } finally {
+            if (previousCommit === undefined) delete process.env.RENDER_GIT_COMMIT;
+            else process.env.RENDER_GIT_COMMIT = previousCommit;
+        }
     });
 
     test('configured routers do not receive a repeated full configuration import', async () => {

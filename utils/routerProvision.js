@@ -1508,8 +1508,45 @@ ${wifiBridgeMigration}
 }
 
 function generateProvisioningPackage(payload) {
+    return createProvisioningPackage(payload).body;
+}
+
+function createProvisioningPackage(payload) {
     if (typeof payload !== 'string') throw new Error('A provisioning script payload is required');
-    return `# HOTBANDO-PROVISION-V1\n${payload}`;
+    const sourceCommit = getProvisioningSourceCommit();
+    if (!sourceCommit) throw new Error('Provisioning source commit is unavailable; refusing to deliver an untraceable package');
+    const packageId = crypto.randomUUID();
+    const body = [
+        '# HOTBANDO-PROVISION-V1',
+        `# HOTBANDO-SOURCE-COMMIT: ${sourceCommit}`,
+        `# HOTBANDO-PACKAGE-ID: ${packageId}`,
+        `:log info "HB_CONFIG_TRACE source_commit=${sourceCommit} package_id=${packageId}"`,
+        payload
+    ].join('\n');
+    const payloadSha256 = crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+    return { body, sourceCommit, packageId, payloadSha256, payloadBytes: Buffer.byteLength(body, 'utf8') };
+}
+
+function getProvisioningSourceCommit() {
+    const envCandidate = String(process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || '').trim();
+    if (/^[a-f0-9]{40}$/i.test(envCandidate)) return envCandidate.toLowerCase();
+
+    // Render normally provides RENDER_GIT_COMMIT. In environments that omit
+    // it, resolve the checked-out source revision without invoking a shell.
+    try {
+        const { execFileSync } = require('child_process');
+        const path = require('path');
+        const checkedOutCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: path.resolve(__dirname, '..'),
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 1000
+        }).trim();
+        if (/^[a-f0-9]{40}$/i.test(checkedOutCommit)) return checkedOutCommit.toLowerCase();
+    } catch (_) {
+        // A source archive may not include Git metadata; do not invent a SHA.
+    }
+    return null;
 }
 
 module.exports = {
@@ -1522,5 +1559,7 @@ module.exports = {
     generateRegistrationScript,
     generateWaitScript,
     generateProvisioningPackage,
+    createProvisioningPackage,
+    getProvisioningSourceCommit,
     isHotspotDnsUdpRedirectReady
 };

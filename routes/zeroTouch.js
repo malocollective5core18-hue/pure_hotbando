@@ -20,7 +20,7 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { registerRouter, connectRouter, provisionRouter, generateProvisioningPackage } = require('../utils/routerProvision');
+const { registerRouter, connectRouter, provisionRouter, createProvisioningPackage } = require('../utils/routerProvision');
 const { httpStatusForIdentityError, isRouterIdentityError, normalizeSerial } = require('../utils/routerIdentity');
 const { findRouterCredential } = require('../services/routerCredentials');
 const enrollmentSessions = require('../services/routerProvisioningSessions');
@@ -497,8 +497,19 @@ async function serveScript(req, res) {
         res.set('X-HotBando-Router-ID', routerID);
         res.set('X-HotBando-Status', result.status || (result.pending ? 'pending' : 'configuring'));
         if (!result.pending) {
-            logger.info('Provisioning script delivered to router', { routerID });
-            res.send(generateProvisioningPackage(result.script));
+            const pkg = createProvisioningPackage(result.script);
+            res.set('X-HotBando-Source-Commit', pkg.sourceCommit);
+            res.set('X-HotBando-Package-ID', pkg.packageId);
+            res.set('X-HotBando-Payload-SHA256', pkg.payloadSha256);
+            logger.info('Provisioning script delivered to router', {
+                requestId: req.requestId || null,
+                routerID,
+                sourceCommit: pkg.sourceCommit,
+                packageId: pkg.packageId,
+                payloadSha256: pkg.payloadSha256,
+                payloadBytes: pkg.payloadBytes
+            });
+            res.send(pkg.body);
             return;
         }
         res.send('# HOTBANDO-PENDING-V1\n');

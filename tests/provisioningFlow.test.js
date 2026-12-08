@@ -17,10 +17,10 @@ const mockRegisterRouter = jest.fn();
 const mockConnectRouter = jest.fn();
 const mockProvisionRouter = jest.fn();
 jest.mock('../utils/routerProvision', () => ({
+    ...jest.requireActual('../utils/routerProvision'),
     registerRouter: (...args) => mockRegisterRouter(...args),
     connectRouter: (...args) => mockConnectRouter(...args),
-    provisionRouter: (...args) => mockProvisionRouter(...args),
-    generateProvisioningPackage: (payload) => `# HOTBANDO-PROVISION-V1\n${payload}`
+    provisionRouter: (...args) => mockProvisionRouter(...args)
 }));
 
 jest.mock('../utils/mikrotik', () => ({ getRouterConnection: jest.fn(), fetchAndImportScript: jest.fn() }));
