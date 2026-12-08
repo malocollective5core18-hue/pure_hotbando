@@ -318,6 +318,12 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('hotbando-pool is shared with another DHCP server');
     });
 
+    test('quotes CIDR filters so existing DHCP networks are found instead of re-added', () => {
+        expect(script).toContain('/ip dhcp-server network find where address=\"10.5.50.0/24\"');
+        expect(script).toContain('and src-address=\"10.5.50.0/24\" and action=masquerade');
+        expect(script).not.toContain('/ip dhcp-server network find where address=10.5.50.0/24');
+    });
+
     test('only normalizes mismatched HotBando user profiles when no users depend on them', () => {
         for (const [profile, token] of [['free', 'hotbando-free'], ['paid', 'hotbando-paid'], ['vip', 'hotbando-vip']]) {
             expect(script).toContain(`/ip hotspot user find where profile=\"${token}\"`);

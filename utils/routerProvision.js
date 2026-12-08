@@ -649,10 +649,10 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbReadyAddress [/ip address find where interface="bridge-hotbando" and address="${HOTSPOT_IP}/${hotspotPrefixLen}" and comment="HotBando hotspot gateway"]
 :local hbReadyPool [/ip pool find where name="hotbando-pool" and comment="HotBando client pool" and ranges="${hotspotNetPrefix}.100-${hotspotNetPrefix}.200"]
 :local hbReadyDhcp [/ip dhcp-server find where name="hotbando-dhcp" and interface="bridge-hotbando" and address-pool="hotbando-pool" and disabled=no and comment="HotBando DHCP"]
-:local hbReadyDhcpNetwork [/ip dhcp-server network find where address=${hotspotCidr} and gateway="${HOTSPOT_IP}" and dns-server="${HOTSPOT_IP}"]
+:local hbReadyDhcpNetwork [/ip dhcp-server network find where address="${hotspotCidr}" and gateway="${HOTSPOT_IP}" and dns-server="${HOTSPOT_IP}"]
 :local hbReadyProfile [/ip hotspot profile find where name="hotbando-profile"]
 :local hbReadyHotspot [/ip hotspot find where name="hotbando-server" and interface="bridge-hotbando" and address-pool="hotbando-pool" and profile="hotbando-profile" and disabled=no]
-:local hbReadyMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain=srcnat and src-address=${hotspotCidr} and action=masquerade]
+:local hbReadyMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain=srcnat and src-address="${hotspotCidr}" and action=masquerade]
 :local hbReadyDnsUdp [/ip firewall nat find where comment="HotBando dns" and chain=dstnat and protocol=udp and dst-port=53 and in-interface="bridge-hotbando" and action=redirect]
 :local hbReadyDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain=dstnat and protocol=tcp and dst-port=53 and in-interface="bridge-hotbando" and action=redirect]
  :local hbReadyRadius [/radius find where comment="HotBando FreeRADIUS" and address=${wireguardService.serverIp} and service=hotspot and authentication-port=1812 and accounting-port=1813]
@@ -788,10 +788,10 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbFinalAddress [/ip address find where interface="bridge-hotbando" and address="${HOTSPOT_IP}/${hotspotPrefixLen}" and comment="HotBando hotspot gateway"]
 :local hbFinalPool [/ip pool find where name="hotbando-pool" and comment="HotBando client pool" and ranges="${hotspotNetPrefix}.100-${hotspotNetPrefix}.200"]
 :local hbFinalDhcp [/ip dhcp-server find where name="hotbando-dhcp" and interface="bridge-hotbando" and address-pool="hotbando-pool" and disabled=no and comment="HotBando DHCP"]
-:local hbFinalDhcpNetwork [/ip dhcp-server network find where address=${hotspotCidr} and gateway="${HOTSPOT_IP}" and dns-server="${HOTSPOT_IP}"]
+:local hbFinalDhcpNetwork [/ip dhcp-server network find where address="${hotspotCidr}" and gateway="${HOTSPOT_IP}" and dns-server="${HOTSPOT_IP}"]
 :local hbFinalProfile [/ip hotspot profile find where name="hotbando-profile"]
 :local hbFinalHotspot [/ip hotspot find where name="hotbando-server" and interface="bridge-hotbando" and address-pool="hotbando-pool" and profile="hotbando-profile" and disabled=no]
-:local hbFinalMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain=srcnat and src-address=${hotspotCidr} and action=masquerade]
+:local hbFinalMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain=srcnat and src-address="${hotspotCidr}" and action=masquerade]
 :local hbFinalDnsUdp [/ip firewall nat find where comment="HotBando dns" and chain=dstnat and protocol=udp and dst-port=53 and in-interface="bridge-hotbando" and action=redirect]
 :local hbFinalDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain=dstnat and protocol=tcp and dst-port=53 and in-interface="bridge-hotbando" and action=redirect]
 :local hbFinalDnsUdpInput [/ip firewall filter find where comment="HotBando DNS" and chain=input and protocol=udp and dst-port=53 and in-interface="bridge-hotbando" and action=accept]
@@ -1002,10 +1002,10 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbExistingPool] = 1) do={ :foreach hbServer in=[/ip dhcp-server find where address-pool="hotbando-pool"] do={
   :if ($hbServer != $hbExistingDhcp) do={ :error "hotbando-pool is shared with another DHCP server; left unchanged" }
 } }
-:local hbExistingDhcpNetwork [/ip dhcp-server network find where address=${hotspotCidr}]
+:local hbExistingDhcpNetwork [/ip dhcp-server network find where address="${hotspotCidr}"]
 :if ([:len $hbExistingDhcpNetwork] > 1) do={ :error "Multiple DHCP networks match the HotBando subnet" }
-:local hbForeignDhcpGateway [/ip dhcp-server network find where address=${hotspotCidr} and gateway!="${HOTSPOT_IP}"]
-:local hbForeignDhcpDns [/ip dhcp-server network find where address=${hotspotCidr} and dns-server!="${HOTSPOT_IP}"]
+:local hbForeignDhcpGateway [/ip dhcp-server network find where address="${hotspotCidr}" and gateway!="${HOTSPOT_IP}"]
+:local hbForeignDhcpDns [/ip dhcp-server network find where address="${hotspotCidr}" and dns-server!="${HOTSPOT_IP}"]
 :if ([:len $hbForeignDhcpGateway] > 0 or [:len $hbForeignDhcpDns] > 0) do={ :error "The existing DHCP network for this subnet conflicts with HotBando; it was left unchanged" }
 :local hbExistingFreeProfile [/ip hotspot user profile find where name="hotbando-free"]
 :local hbExistingPaidProfile [/ip hotspot user profile find where name="hotbando-paid"]
@@ -1202,7 +1202,7 @@ ${wifiPackageSetup}
 :if ([:len $hbDhcp] = 0) do={
   /ip dhcp-server add name="hotbando-dhcp" interface=$hotspotIface address-pool=hotbando-pool lease-time=1h disabled=no comment="HotBando DHCP"
 } else={ /ip dhcp-server set $hbDhcp interface=$hotspotIface address-pool=hotbando-pool lease-time=1h disabled=no comment="HotBando DHCP" }
-:local hbDhcpNetwork [/ip dhcp-server network find where address=${hotspotCidr}]
+:local hbDhcpNetwork [/ip dhcp-server network find where address="${hotspotCidr}"]
 :if ([:len $hbDhcpNetwork] = 0) do={
   /ip dhcp-server network add address=${hotspotCidr} gateway=${HOTSPOT_IP} dns-server=${HOTSPOT_IP} comment="HotBando DHCP network"
 } else={
