@@ -318,6 +318,13 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('hotbando-pool is shared with another DHCP server');
     });
 
+    test('emits non-secret markers before cleanup steps for field diagnosis', () => {
+        expect(script).toContain('HB_PROVISION_DIAG cleanup-trace-v1');
+        expect(script).toContain(':log info "HB_PROVISION_REMOVE dns-static HotBando-captive"');
+        expect(script).toContain(':log info "HB_PROVISION_REMOVE walled-garden-ip HotBando-DNS"');
+        expect(script).toContain(':log info "HB_PROVISION_REMOVE scheduler HotBando-watchdog"');
+    });
+
     test('walled-garden retries remove only static HotBando entries', () => {
         const hostnameCleanup = script.split('\n').filter((line) => line.startsWith('/ip hotspot walled-garden remove [find'));
         expect(hostnameCleanup).toHaveLength(8);
