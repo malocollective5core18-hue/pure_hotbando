@@ -922,10 +922,13 @@ ${wifiPackageSetup}
 # clients during a retry. Same-name unowned resources were rejected in preflight.
 :local hbProfile [/ip hotspot profile find where name="hotbando-profile"]
 :if ([:len $hbProfile] = 0) do={
-  /ip hotspot profile add name="hotbando-profile" login-by=http-pap,http-chap,mac html-directory=hotspot use-radius=yes radius-accounting=yes radius-interim-update=30s radius-mac-format=XX:XX:XX:XX:XX:XX hotspot-address=${HOTSPOT_IP} dns-name="hotspot.hotbando.local" comment="HotBando hotspot profile"
-} else={
-  /ip hotspot profile set $hbProfile login-by=http-pap,http-chap,mac html-directory=hotspot use-radius=yes radius-accounting=yes radius-interim-update=30s radius-mac-format=XX:XX:XX:XX:XX:XX hotspot-address=${HOTSPOT_IP} dns-name="hotspot.hotbando.local" comment="HotBando hotspot profile"
+  /ip hotspot profile add name="hotbando-profile" comment="HotBando hotspot profile"
 }
+:set hbProfile [/ip hotspot profile find where name="hotbando-profile"]
+/ip hotspot profile set $hbProfile login-by=http-pap,http-chap,mac html-directory=hotspot use-radius=yes
+/ip hotspot profile set $hbProfile radius-accounting=yes radius-interim-update=30s
+/ip hotspot profile set $hbProfile radius-mac-format=XX:XX:XX:XX:XX:XX hotspot-address=${HOTSPOT_IP}
+/ip hotspot profile set $hbProfile dns-name="hotspot.hotbando.local" comment="HotBando hotspot profile"
 # mac-auth-mode is unavailable on very old RouterOS builds; set it separately
 # so the profile is still created (and the portal still works) if unsupported.
 :do { /ip hotspot profile set [find name="hotbando-profile"] mac-auth-mode=mac-as-username-and-password } on-error={}

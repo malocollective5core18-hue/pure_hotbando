@@ -236,6 +236,9 @@ describe('generateProvisionScript secret handling', () => {
         expect(rb2011Script).toContain('/interface wireless set $w ssid="HotBando-Free-WiFi"');
         expect(rb2011Script).not.toContain('/interface wifi set');
         expect(rb2011Script).not.toContain('configuration.ssid=');
+        const hotspotProfileCommands = rb2011Script.split('\n').filter((line) => line.includes('/ip hotspot profile'));
+        expect(hotspotProfileCommands.length).toBeGreaterThan(3);
+        expect(hotspotProfileCommands.every((line) => line.length < 200)).toBe(true);
     });
 
     test('preflights conflicting router resources before the first mutation', () => {
