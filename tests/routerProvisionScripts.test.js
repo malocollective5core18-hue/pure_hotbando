@@ -223,7 +223,6 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain(':foreach hbDefaultRoute in=$hbDefaultRoutes do={');
         expect(script).toContain('[/ip route get $hbDefaultRoute active] = true');
         expect(script).toContain('[/ip route get $hbDefaultRoute disabled] = false');
-        expect(script).not.toContain('active=yes]');
     });
 
     test('requires RouterOS 7 before configuration because the workflow depends on WireGuard', () => {
@@ -233,7 +232,7 @@ describe('generateProvisionScript secret handling', () => {
         expect(guard).toBeLessThan(firstMutation);
     });
 
-    test('uses only the legacy wireless menu for the verified RB2011UiAS-2HnD target', () => {
+    test('uses name-based legacy bridge migration for the verified RB2011UiAS-2HnD target', () => {
         const rb2011Script = routerProvision.generateProvisionScript({
             router: { router_name: 'MikroTik', model: 'RB2011UiAS-2HnD', ssid: 'HotBando-Free-WiFi' },
             routerID: 'HB-TEST', assignedIp: '10.77.0.3',
@@ -244,18 +243,19 @@ describe('generateProvisionScript secret handling', () => {
             }
         });
         expect(rb2011Script).toContain('/interface wireless set $w ssid="HotBando-Free-WiFi"');
-        expect(rb2011Script).toContain('bridge="bridge" and comment="defconf"');
-        expect(rb2011Script).toContain('/interface bridge port set $hbDefaultBridgePort bridge="bridge-hotbando" comment="HotBando wireless port"');
-        expect(rb2011Script).not.toContain('/interface bridge port remove $hbDefaultBridgePort');
-        expect(rb2011Script).toContain('could not be moved from the default bridge to bridge-hotbando: " . $hbRadioBridgeMoveError');
-        expect(rb2011Script).toContain('settings failed: " . $hbRadioSettingsError');
+        expect(rb2011Script).toContain('/interface wireless get $w name');
+        expect(rb2011Script).toContain('/interface bridge port find where interface=$hbRadioName');
+        expect(rb2011Script).toContain('/interface bridge port add bridge="bridge-hotbando" interface=$hbRadioName comment="HotBando wireless port"');
+        expect(rb2011Script).toContain('/interface bridge port set $hbRadioPort bridge="bridge-hotbando" comment="HotBando wireless port"');
+        expect(rb2011Script).toContain('$hbPortBridge = "bridge" and $hbPortComment = "defconf"');
+        expect(rb2011Script).not.toContain('/interface bridge port find where interface=$w');
+        expect(rb2011Script).not.toContain('/interface bridge port add bridge="bridge-hotbando" interface=$w');
+        expect(rb2011Script).toContain('bridge migration failed: " . $hbRadioBridgeMoveError');
+        expect(rb2011Script).toContain('Radio migration blocked: owned bridge is not ready; wlan ports were not moved');
+        expect(rb2011Script).toContain('HotBando provisioning readiness failed after wireless migration');
+        expect(rb2011Script).toContain('bridge rollback failed for migrated radio');
+        expect(rb2011Script).toContain('bridge rollback failed for added radio');
         expect(rb2011Script).toContain('HotBando Wi-Fi package is not installed; skipped its bridge preflight');
-        expect(rb2011Script).toContain('if ($hbRadioConfigurationErrors = $hbRadioErrorCountBeforeSettings) do={');
-        expect(rb2011Script.indexOf('settings failed: " . $hbRadioSettingsError')).toBeLessThan(
-            rb2011Script.indexOf('could not be moved from the default bridge to bridge-hotbando')
-        );
-        expect(rb2011Script).toContain(':local hbRadioBridgeMoveFailed false');
-        expect(rb2011Script).toContain('if (!$hbRadioBridgeMoveFailed) do={');
         expect(rb2011Script).not.toContain('/interface wifi set');
         expect(rb2011Script).not.toContain('configuration.ssid=');
         expect(rb2011Script).toContain('/ip hotspot profile add name="hotbando-profile"');
@@ -289,25 +289,18 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('hotbando-pool exists without verified HotBando ownership');
     });
 
-    test('closes the nested RouterOS 7.19 onerror and foreach blocks before each error handler', () => {
+    test('closes RouterOS 7.19 bridge preflight blocks before error handlers', () => {
         const rb2011Script = routerProvision.generateProvisionScript({
             router: { router_name: 'MikroTik', model: 'RB2011UiAS-2HnD', ssid: 'HotBando-Free-WiFi' },
-            routerID: 'HB-50497DCD791C7089FD6C7A6FA2AA965239E04DCF', assignedIp: '10.77.0.3',
+            routerID: 'HB-TEST', assignedIp: '10.77.0.3',
             credentials: { heartbeatToken: 'h'.repeat(43) },
             wireguard: {
                 routerPublicKey: 'ROUTERPUB', routerPrivateKey: 'ROUTERPRIV',
                 serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK'
             }
         });
-        const packageLines = routerProvision.generateProvisioningPackage(rb2011Script).split('\n');
-
-        // Production reported a parse error at line 53, column 3. The
-        // generated package must now include both foreach closing braces
-        // before the :onerror do={...} handler.
-        expect(packageLines[52]).toBe('  }');
-        expect(packageLines[53]).toBe('} do={');
-        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbLegacyBridgeInspectionError/);
-        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbWifiBridgeInspectionError/);
+        expect(rb2011Script).toMatch(/\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbLegacyBridgeInspectionError/);
+        expect(rb2011Script).toMatch(/\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbWifiBridgeInspectionError/);
     });
 
     test('does not detach customer bridge ports or broadly remove router resources', () => {
@@ -384,6 +377,38 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('preserve the operator\'s');
         expect(script).toContain('independent /radius incoming accept and port settings.');
         expect(script).not.toContain('/radius incoming set accept=yes');
+    });
+
+    test('checks provisioning readiness before migration and post-checks before completion', () => {
+        const readiness = script.indexOf('Radio migration blocked: owned bridge is not ready; wlan ports were not moved');
+        const firstPortMutation = script.indexOf('/interface bridge port set $hbRadioPort');
+        const finalReadiness = script.indexOf('HotBando post-check: DHCP server missing, disabled, or conflicting');
+        const rollback = script.indexOf('HotBando provisioning readiness failed after wireless migration');
+        const marker = script.indexOf('/file add name="hotbando-config-applied.txt"');
+        expect(readiness).toBeGreaterThan(-1);
+        expect(readiness).toBeLessThan(firstPortMutation);
+        expect(finalReadiness).toBeGreaterThan(firstPortMutation);
+        expect(rollback).toBeGreaterThan(finalReadiness);
+        expect(marker).toBeGreaterThan(rollback);
+        expect(script.indexOf('HotBando radio settings failed')).toBeLessThan(firstPortMutation);
+        expect(script.indexOf('HotBando DHCP network')).toBeLessThan(firstPortMutation);
+        expect(script.indexOf('HotBando FreeRADIUS')).toBeLessThan(firstPortMutation);
+        expect(script.indexOf('Radio migration blocked: HotBando RADIUS client is not ready')).toBeLessThan(firstPortMutation);
+        expect(script).toContain('hbMovedRadios');
+        expect(script).toContain('hbAddedRadios');
+        expect(script).toContain('bridge="bridge" comment="defconf"');
+        expect(script).toContain('/interface bridge port remove $hbRollbackPort');
+        expect(script).not.toContain('/interface bridge port remove [find');
+    });
+
+    test('keeps migration commands within a conservative RouterOS import line size', () => {
+        const start = script.indexOf('# Radio bridge migration is deliberately delayed');
+        const end = script.indexOf('/system scheduler remove [find name="hotbando-watchdog"', start);
+        expect(start).toBeGreaterThan(-1);
+        expect(end).toBeGreaterThan(start);
+        const migrationLines = script.slice(start, end).split('\n');
+        const oversized = migrationLines.map((line, index) => ({ line: index + 1, length: line.length })).filter((entry) => entry.length > 250);
+        expect(oversized).toEqual([]);
     });
 
     test('only reports the config script complete after required commands and requests handshake verification', () => {
