@@ -338,7 +338,7 @@ describe('generateProvisionScript secret handling', () => {
 
     test('quotes CIDR filters so existing DHCP networks are found instead of re-added', () => {
         expect(script).toContain('/ip dhcp-server network find where address=\"10.5.50.0/24\"');
-        expect(script).toContain('and src-address=\"10.5.50.0/24\" and action=masquerade');
+        expect(script).toContain('and src-address=\"10.5.50.0/24\" and action=\"masquerade\"');
         expect(script).not.toContain('/ip dhcp-server network find where address=10.5.50.0/24');
     });
 
@@ -469,10 +469,30 @@ describe('generateProvisionScript secret handling', () => {
             routerProvision.isHotspotDnsUdpRedirectReady(rule)
         )).toHaveLength(2); // Caller must keep migration blocked on ambiguity.
 
-        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port=53 and in-interface="bridge-hotbando" and action="redirect" and to-ports=53 and disabled=no and dynamic=no and invalid=no');
+        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no');
         expect(script).toContain('static_valid_enabled_candidates=');
         expect(script).toContain('HotBando UDP DNS candidate dst-port=');
         expect(script).toContain('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved');
+    });
+
+    test('RouterOS 7.19 readiness predicates quote protocol and other enum/string values', () => {
+        const predicates = script.split('\n').filter((line) =>
+            line.includes('find where') && /protocol=/.test(line)
+        );
+        expect(predicates.length).toBeGreaterThanOrEqual(8);
+        expect(predicates.every((line) => /protocol="(?:udp|tcp)"/.test(line))).toBe(true);
+        expect(predicates.every((line) => !/\b(?:chain|action|dst-port|to-ports)=[^"\s]+/.test(line))).toBe(true);
+
+        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no');
+        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no');
+        expect(script).toContain('comment="HotBando DNS" and chain="input" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"');
+        expect(script).toContain('comment="HotBando DNS" and chain="input" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"');
+        const radiusPredicate = script.split('\n').find((line) => line.includes(':local hbReadyRadius'));
+        expect(radiusPredicate).toBeDefined();
+        expect(
+            radiusPredicate.includes('service="hotspot"') ||
+            radiusPredicate.includes('service=\\"hotspot\\"')
+        ).toBe(true);
     });
 
     test('repeated DNS rule reconciliation removes only static owned rules and leaves migration guarded', () => {

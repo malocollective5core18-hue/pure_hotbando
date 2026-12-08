@@ -73,8 +73,8 @@ function isHotspotDnsUdpRedirectReady(rule) {
 }
 
 function routerOsWhere(properties) {
-    const unquoted = new Set(['dst-port', 'to-ports', 'disabled', 'dynamic', 'invalid']);
-    return Object.entries(properties).map(([key, value]) => `${key}=${unquoted.has(key) ? value : `"${value}"`}`).join(' and ');
+    const flags = new Set(['disabled', 'dynamic', 'invalid']);
+    return Object.entries(properties).map(([key, value]) => `${key}=${flags.has(key) ? value : `"${value}"`}`).join(' and ');
 }
 
 function sanitize(value) {
@@ -677,16 +677,16 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbReadyDhcpNetwork [/ip dhcp-server network find where address="${hotspotCidr}" and gateway="${HOTSPOT_IP}" and dns-server="${HOTSPOT_IP}"]
 :local hbReadyProfile [/ip hotspot profile find where name="hotbando-profile"]
 :local hbReadyHotspot [/ip hotspot find where name="hotbando-server" and interface="bridge-hotbando" and address-pool="hotbando-pool" and profile="hotbando-profile" and disabled=no]
-:local hbReadyMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain=srcnat and src-address="${hotspotCidr}" and action=masquerade]
+:local hbReadyMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain="srcnat" and src-address="${hotspotCidr}" and action="masquerade"]
 :local hbReadyDnsUdpCandidates [/ip firewall nat find where comment="HotBando dns"]
 :local hbReadyDnsUdpStaticCandidates [/ip firewall nat find where comment="HotBando dns" and dynamic=no and invalid=no and disabled=no]
 :local hbReadyDnsUdp [/ip firewall nat find where ${routerOsWhere(HOTSPOT_DNS_UDP_REDIRECT_MATCH)}]
-:local hbReadyDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain=dstnat and protocol=tcp and dst-port=53 and in-interface="bridge-hotbando" and action=redirect]
- :local hbReadyRadius [/radius find where comment="HotBando FreeRADIUS" and address=${wireguardService.serverIp} and service=hotspot and authentication-port=1812 and accounting-port=1813]
+:local hbReadyDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no]
+:local hbReadyRadius [/radius find where comment="HotBando FreeRADIUS" and address="${wireguardService.serverIp}" and service="hotspot" and authentication-port="1812" and accounting-port="1813"]
 :local hbReadyUsesRadius false
 :if ([:len $hbReadyProfile] = 1) do={ :set hbReadyUsesRadius [/ip hotspot profile get $hbReadyProfile use-radius] }
-:local hbReadyDnsUdpInput [/ip firewall filter find where comment="HotBando DNS" and chain=input and protocol=udp and dst-port=53 and in-interface="bridge-hotbando" and action=accept]
-:local hbReadyDnsTcpInput [/ip firewall filter find where comment="HotBando DNS" and chain=input and protocol=tcp and dst-port=53 and in-interface="bridge-hotbando" and action=accept]
+:local hbReadyDnsUdpInput [/ip firewall filter find where comment="HotBando DNS" and chain="input" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"]
+:local hbReadyDnsTcpInput [/ip firewall filter find where comment="HotBando DNS" and chain="input" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"]
 :if ([:len $hbReadyBridge] != 1) do={ :error "Radio migration blocked: owned bridge is not ready; wlan ports were not moved" }
 :if ([:len $hbReadyAddress] != 1) do={ :error "Radio migration blocked: hotspot gateway address is not ready; wlan ports were not moved" }
 :if ([:len $hbReadyPool] != 1) do={ :error "Radio migration blocked: DHCP pool is not ready; wlan ports were not moved" }
@@ -828,12 +828,12 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbFinalDhcpNetwork [/ip dhcp-server network find where address="${hotspotCidr}" and gateway="${HOTSPOT_IP}" and dns-server="${HOTSPOT_IP}"]
 :local hbFinalProfile [/ip hotspot profile find where name="hotbando-profile"]
 :local hbFinalHotspot [/ip hotspot find where name="hotbando-server" and interface="bridge-hotbando" and address-pool="hotbando-pool" and profile="hotbando-profile" and disabled=no]
-:local hbFinalMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain=srcnat and src-address="${hotspotCidr}" and action=masquerade]
+:local hbFinalMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain="srcnat" and src-address="${hotspotCidr}" and action="masquerade"]
 :local hbFinalDnsUdp [/ip firewall nat find where ${routerOsWhere(HOTSPOT_DNS_UDP_REDIRECT_MATCH)}]
-:local hbFinalDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain=dstnat and protocol=tcp and dst-port=53 and in-interface="bridge-hotbando" and action=redirect]
-:local hbFinalDnsUdpInput [/ip firewall filter find where comment="HotBando DNS" and chain=input and protocol=udp and dst-port=53 and in-interface="bridge-hotbando" and action=accept]
-:local hbFinalDnsTcpInput [/ip firewall filter find where comment="HotBando DNS" and chain=input and protocol=tcp and dst-port=53 and in-interface="bridge-hotbando" and action=accept]
-:local hbFinalRadius [/radius find where comment="HotBando FreeRADIUS" and address=${wireguardService.serverIp} and service=hotspot and authentication-port=1812 and accounting-port=1813]
+:local hbFinalDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no]
+:local hbFinalDnsUdpInput [/ip firewall filter find where comment="HotBando DNS" and chain="input" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"]
+:local hbFinalDnsTcpInput [/ip firewall filter find where comment="HotBando DNS" and chain="input" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"]
+:local hbFinalRadius [/radius find where comment="HotBando FreeRADIUS" and address="${wireguardService.serverIp}" and service="hotspot" and authentication-port="1812" and accounting-port="1813"]
 :if ([:len $hbFinalBridge] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: hotspot bridge missing or conflicting" }
 :if ([:len $hbFinalAddress] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: hotspot gateway address missing or conflicting" }
 :if ([:len $hbFinalPool] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: DHCP pool missing or conflicting" }
