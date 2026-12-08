@@ -241,9 +241,13 @@ describe('generateProvisionScript secret handling', () => {
         expect(rb2011Script).toContain('hotbando-profile exists without the matching HotBando server; left unchanged');
         expect(rb2011Script).not.toMatch(/\/ip hotspot (?:add|set)[^\n]*\bcomment=/);
         expect(rb2011Script).toContain('hotbando-server name exists with conflicting interface, pool, or profile; left unchanged');
+        expect(rb2011Script).not.toMatch(/\/ip hotspot user profile (?:add|set)[^\n]*\bcomment=/);
+        expect(rb2011Script).toContain('hotbando-free rate-limit conflicts; left unchanged');
         const hotspotProfileCommands = rb2011Script.split('\n').filter((line) => line.includes('/ip hotspot profile'));
         expect(hotspotProfileCommands.length).toBeGreaterThan(3);
         expect(hotspotProfileCommands.every((line) => line.length < 200)).toBe(true);
+        const hotspotUserProfileCommands = rb2011Script.split('\n').filter((line) => line.includes('/ip hotspot user profile'));
+        expect(hotspotUserProfileCommands.every((line) => line.length < 200)).toBe(true);
     });
 
     test('preflights conflicting router resources before the first mutation', () => {

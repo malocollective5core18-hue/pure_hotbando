@@ -709,14 +709,25 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbForeignDhcpGateway [/ip dhcp-server network find where address=${hotspotCidr} and gateway!="${HOTSPOT_IP}"]
 :local hbForeignDhcpDns [/ip dhcp-server network find where address=${hotspotCidr} and dns-server!="${HOTSPOT_IP}"]
 :if ([:len $hbForeignDhcpGateway] > 0 or [:len $hbForeignDhcpDns] > 0) do={ :error "The existing DHCP network for this subnet conflicts with HotBando; it was left unchanged" }
-:local hbForeignFreeProfile [/ip hotspot user profile find where name="hotbando-free" and comment!="HotBando free"]
-:local hbForeignPaidProfile [/ip hotspot user profile find where name="hotbando-paid" and comment!="HotBando paid"]
-:local hbForeignVipProfile [/ip hotspot user profile find where name="hotbando-vip" and comment!="HotBando VIP"]
-:if ([:len $hbForeignFreeProfile] > 0 or [:len $hbForeignPaidProfile] > 0 or [:len $hbForeignVipProfile] > 0) do={ :error "A HotBando hotspot profile name is already used by an unowned profile; left unchanged" }
 :local hbExistingFreeProfile [/ip hotspot user profile find where name="hotbando-free"]
 :local hbExistingPaidProfile [/ip hotspot user profile find where name="hotbando-paid"]
 :local hbExistingVipProfile [/ip hotspot user profile find where name="hotbando-vip"]
 :if ([:len $hbExistingFreeProfile] > 1 or [:len $hbExistingPaidProfile] > 1 or [:len $hbExistingVipProfile] > 1) do={ :error "Duplicate HotBando hotspot user profiles exist" }
+:if ([:len $hbExistingFreeProfile] = 1) do={
+  :if ([/ip hotspot user profile get $hbExistingFreeProfile rate-limit] != "3M/3M 512K/512K 2000/2000") do={ :error "hotbando-free rate-limit conflicts; left unchanged" }
+  :if ([/ip hotspot user profile get $hbExistingFreeProfile idle-timeout] != "30m") do={ :error "hotbando-free idle-timeout conflicts; left unchanged" }
+  :if ([/ip hotspot user profile get $hbExistingFreeProfile session-timeout] != "2h") do={ :error "hotbando-free session-timeout conflicts; left unchanged" }
+}
+:if ([:len $hbExistingPaidProfile] = 1) do={
+  :if ([/ip hotspot user profile get $hbExistingPaidProfile rate-limit] != "12M/12M 1M/1M 5000/5000") do={ :error "hotbando-paid rate-limit conflicts; left unchanged" }
+  :if ([/ip hotspot user profile get $hbExistingPaidProfile idle-timeout] != "1h") do={ :error "hotbando-paid idle-timeout conflicts; left unchanged" }
+  :if ([/ip hotspot user profile get $hbExistingPaidProfile session-timeout] != "24h") do={ :error "hotbando-paid session-timeout conflicts; left unchanged" }
+}
+:if ([:len $hbExistingVipProfile] = 1) do={
+  :if ([/ip hotspot user profile get $hbExistingVipProfile rate-limit] != "50M/50M 5M/5M 10000/10000") do={ :error "hotbando-vip rate-limit conflicts; left unchanged" }
+  :if ([/ip hotspot user profile get $hbExistingVipProfile idle-timeout] != "2h") do={ :error "hotbando-vip idle-timeout conflicts; left unchanged" }
+  :if ([/ip hotspot user profile get $hbExistingVipProfile session-timeout] != "168h") do={ :error "hotbando-vip session-timeout conflicts; left unchanged" }
+}
 :local hbExistingHotspotAddress [/ip address find where comment="HotBando hotspot gateway"]
 :if ([:len $hbExistingHotspotAddress] > 1) do={ :error "Multiple HotBando hotspot gateway addresses exist" }
 :local hbExistingWgAddress [/ip address find where comment="HotBando WG address"]
@@ -978,11 +989,20 @@ ${serverWalledGardenRules()}
 /radius incoming set accept=yes
 
 :local hbFreeProfile [/ip hotspot user profile find where name="hotbando-free"]
-:if ([:len $hbFreeProfile] = 0) do={ /ip hotspot user profile add name="hotbando-free" rate-limit="3M/3M 512K/512K 2000/2000" idle-timeout=30m session-timeout=2h comment="HotBando free" } else={ /ip hotspot user profile set $hbFreeProfile rate-limit="3M/3M 512K/512K 2000/2000" idle-timeout=30m session-timeout=2h comment="HotBando free" }
+:if ([:len $hbFreeProfile] = 0) do={ /ip hotspot user profile add name="hotbando-free" }
+:set hbFreeProfile [/ip hotspot user profile find where name="hotbando-free"]
+/ip hotspot user profile set $hbFreeProfile rate-limit="3M/3M 512K/512K 2000/2000"
+/ip hotspot user profile set $hbFreeProfile idle-timeout=30m session-timeout=2h
 :local hbPaidProfile [/ip hotspot user profile find where name="hotbando-paid"]
-:if ([:len $hbPaidProfile] = 0) do={ /ip hotspot user profile add name="hotbando-paid" rate-limit="12M/12M 1M/1M 5000/5000" idle-timeout=1h session-timeout=24h comment="HotBando paid" } else={ /ip hotspot user profile set $hbPaidProfile rate-limit="12M/12M 1M/1M 5000/5000" idle-timeout=1h session-timeout=24h comment="HotBando paid" }
+:if ([:len $hbPaidProfile] = 0) do={ /ip hotspot user profile add name="hotbando-paid" }
+:set hbPaidProfile [/ip hotspot user profile find where name="hotbando-paid"]
+/ip hotspot user profile set $hbPaidProfile rate-limit="12M/12M 1M/1M 5000/5000"
+/ip hotspot user profile set $hbPaidProfile idle-timeout=1h session-timeout=24h
 :local hbVipProfile [/ip hotspot user profile find where name="hotbando-vip"]
-:if ([:len $hbVipProfile] = 0) do={ /ip hotspot user profile add name="hotbando-vip" rate-limit="50M/50M 5M/5M 10000/10000" idle-timeout=2h session-timeout=168h comment="HotBando VIP" } else={ /ip hotspot user profile set $hbVipProfile rate-limit="50M/50M 5M/5M 10000/10000" idle-timeout=2h session-timeout=168h comment="HotBando VIP" }
+:if ([:len $hbVipProfile] = 0) do={ /ip hotspot user profile add name="hotbando-vip" }
+:set hbVipProfile [/ip hotspot user profile find where name="hotbando-vip"]
+/ip hotspot user profile set $hbVipProfile rate-limit="50M/50M 5M/5M 10000/10000"
+/ip hotspot user profile set $hbVipProfile idle-timeout=2h session-timeout=168h
 
 # Only emit the admin hotspot user when a strong password is configured.
 ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name="admin"]
