@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+REPO="${STANWIRE_REPO:-$HOME/Projects/pure_hotbando-wg-host-agent}"
+APP_REPO="${HOTBANDO_APP_REPO:-$HOME/Projects/pure_hotbando}"
+ENV_FILE=/etc/hotbando/wg-agent.env
+REPORT_DIR="$HOME/Downloads/production_fixes"
+PRIVATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/stanwire"
+
+red() { printf '\033[31m%s\033[0m\n' "$*"; }
+green() { printf '\033[32m%s\033[0m\n' "$*"; }
+yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
+section() { printf '\n========== %s ==========\n' "$*"; }
+
+need_repo() {
+  if ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
+    red "Host-agent repository not found: $REPO"
+    exit 1
+  fi
+  cd "$REPO"
+}
+
+repo_state() {
+  section "Repository"
+  printf 'directory=%s\n' "$REPO"
+  printf 'branch=%s\n' "$(git branch --show-current 2>/dev/null || echo unknown)"
+  printf 'commit=%s\n' "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  if [[ -n "$(git status --porcelain)" ]]; then
+    yellow 'working_tree=modified (existing local edits will be preserved)'
+    git status --short
+  else
+    green 'working_tree=clean'
+  fi
+}
+
+run_probe() {
+  local mode="$1" url="$2"
+  # This signed, read-only probe reads the HMAC key in memory only. It prints
+  # public interface identity and status; it never prints the shared secret.
+  STANWIRE_MODE="$mode" STANWIRE_URL="$url" sudo --preserve-env=STANWIRE_MODE,STANWIRE_URL node <<'NODE'
+'use strict';
+const fs = require('fs');
+const https = require('https');
+const crypto = require('crypto');
+const mode = process.env.STANWIRE_MODE;
+const envPath = '/etc/hotbando/wg-agent.env';
+function envValue(name) {
+  const line = fs.readFileSync(envPath, 'utf8').split(/\r?\n/).find(x => x.startsWith(name + '='));
+  return line ? line.slice(name.length + 1).trim() : '';
+}
+const secret = envValue('WG_HOST_AGENT_HMAC_SECRET');
+const tlsHost = envValue('WG_AGENT_TLS_HOSTNAME');
+if (secret.length < 32 || !tlsHost) { console.error('probe=BLOCKED reason=agent_auth_or_tls_settings_missing'); process.exit(2); }
+const target = new URL(process.env.STANWIRE_URL);
+const local = mode === 'local';
+const path = '/v1/server-identity';
+const body = '{}';
+const timestamp = String(Math.floor(Date.now() / 1000));
+const nonce = crypto.randomBytes(24).toString('hex');
+const digest = crypto.createHash('sha256').update(body).digest('hex');
+const signature = crypto.createHmac('sha256', secret).update(`${timestamp}\n${nonce}\nPOST\n${path}\n${digest}`).digest('hex');
+const options = {
+  hostname: local ? '127.0.0.1' : target.hostname,
+  port: local ? 9443 : (target.port || 443),
+  path,
+  method: 'POST',
+  timeout: 10000,
+  headers: {
+    'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+    'x-hotbando-timestamp': timestamp, 'x-hotbando-nonce': nonce, 'x-hotbando-signature': signature
+  }
+};
+if (local) {
+  options.servername = tlsHost;
+  const caPath = '/etc/hotbando/certs/ca.crt';
+  if (fs.existsSync(caPath)) options.ca = fs.readFileSync(caPath);
+}
+const req = https.request(target, options, res => {
+  const chunks = [];
+  res.on('data', chunk => chunks.push(chunk));
+  res.on('end', () => {
+    let response;
+    try { response = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+    catch (_) { console.error(`probe=FAIL http=${res.statusCode} reason=invalid_agent_response`); process.exit(3); }
+    if (res.statusCode !== 200 || response.success !== true || !response.result?.publicKey) {
+      console.error(`probe=FAIL http=${res.statusCode} code=${response.error_code || response.code || 'unknown'}`);
+      process.exit(4);
+    }
+    const r = response.result;
+    console.log(`probe=PASS mode=${mode} interface=${r.interface} listen_port=${r.listenPort} public_key=${r.publicKey}`);
+  });
+});
+req.on('timeout', () => req.destroy(new Error('timeout')));
+req.on('error', error => { console.error(`probe=FAIL reason=${error.code || error.name || 'connection_error'}`); process.exit(5); });
+req.end(body);
+NODE
+}
+
+read_local_identity() {
+  local key port
+  key="$(sudo wg show wg0 public-key 2>/dev/null || true)"
+  port="$(sudo wg show wg0 listen-port 2>/dev/null || true)"
+  printf '%s\n%s\n' "$key" "$port"
+}
+
+show_status() {
+  section "Read-only host status"
+  if ! command -v wg >/dev/null || ! command -v ip >/dev/null; then
+    red 'Required commands missing: wg and/or ip'
+  else
+    local state key port
+    state="$(ip -brief link show wg0 2>/dev/null | awk '{print $2}' || true)"
+    if [[ -n "$state" ]]; then green "wg0=$state"; else red 'wg0=not found'; fi
+    readarray -t ident < <(read_local_identity)
+    key="${ident[0]:-}"
+    port="${ident[1]:-}"
+    [[ -n "$key" ]] && printf 'server_public_key=%s\n' "$key" || red 'server_public_key=unavailable'
+    [[ -n "$port" ]] && printf 'wireguard_udp_port=%s\n' "$port" || red 'wireguard_udp_port=unavailable'
+  fi
+  for unit in hotbando-wg-agent.service hotbando-wg-apply.path hotbando-wg-apply.timer; do
+    local state
+    state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+    printf '%s=%s\n' "$unit" "${state:-unknown}"
+  done
+  if [[ -f "$ENV_FILE" ]]; then
+    printf 'agent_env_file=present mode=%s\n' "$(sudo stat -c '%a' "$ENV_FILE" 2>/dev/null || echo unknown)"
+    for name in WG_HOST_AGENT_HMAC_SECRET WG_AGENT_TLS_CERT WG_AGENT_TLS_KEY WG_AGENT_TLS_HOSTNAME; do
+      if sudo grep -q "^${name}=" "$ENV_FILE"; then printf '%s=present (value hidden)\n' "$name"; else printf '%s=missing\n' "$name"; fi
+    done
+  else
+    red 'agent_env_file=missing'
+  fi
+}
+
+mission_file() {
+  local reason="$1" path
+  mkdir -p "$REPORT_DIR"
+  path="$REPORT_DIR/STANWIRE_MISSION_$(date -u +%Y%m%dT%H%M%SZ).md"
+  {
+    cat <<EOF
+# AI Mission: HotBando WireGuard Setup Follow-up
+
+Generated by `stanwire`. No secrets are included.
+
+## Repositories
+- Host agent: `$REPO`
+- App: `$APP_REPO`
+EOF
+    if git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
+      printf '%s\n' "- Host-agent branch: \`$(git -C "$REPO" branch --show-current)\`" "- Host-agent commit: \`$(git -C "$REPO" rev-parse HEAD)\`"
+      if [[ -n "$(git -C "$REPO" status --porcelain)" ]]; then
+        printf '%s\n' '- Host-agent working tree has local changes; preserve them and inspect before installing.'
+        git -C "$REPO" status --short | sed 's/^/- Local change: /'
+      fi
+    fi
+    cat <<EOF
+
+## Observed issue
+$reason
+
+## Required work
+1. Inspect the real host-agent and HotBando app implementations and current Git state.
+2. Preserve existing WireGuard interface, keys, peers, and uncommitted changes.
+3. Verify the HMAC-signed HTTPS path from the Render app to the host agent using the actual API contract.
+4. Verify Render has the required variables by variable name only; never request or print secret values:
+   - `WG_HOST_AGENT_URL`
+   - `WG_HOST_AGENT_HMAC_SECRET` (must match the host value)
+   - `WG_SERVER_PUBLIC_KEY` (must match the live host public key)
+   - `SERVER_PUBLIC_HOST` (router-facing UDP host, not the Render web URL)
+   - `WG_PORT` (actual host WireGuard UDP port)
+5. Make only necessary source/config changes, add no invented endpoint or credential, and report what requires deployment.
+6. Do not apply peer changes or restart WireGuard without a separate explicit confirmation.
+
+## Verification boundary
+This host-side report cannot read Render's live environment settings or prove Render-to-host access unless a signed probe succeeds. Do not claim production connectivity based on local checks alone.
+EOF
+  } > "$path"
+  chmod 600 "$path"
+  printf '\nAI mission prompt saved (no secrets): %s\n' "$path"
+}
+
+check_only() {
+  repo_state
+  show_status
+  section "Repository installer validation (read-only)"
+  if [[ -x "$REPO/scripts/install-wg-host-agent.sh" ]]; then
+    sudo bash "$REPO/scripts/install-wg-host-agent.sh" --check-only || true
+  else
+    red 'Host-agent installer is missing or not executable.'
+  fi
+  section "Local signed TLS/HMAC check (read-only)"
+  if [[ -f "$ENV_FILE" ]]; then
+    run_probe local 'https://127.0.0.1:9443' || true
+  else
+    red 'Cannot probe agent: /etc/hotbando/wg-agent.env is missing.'
+  fi
+}
+
+render_setup() {
+  local tunnel_url udp_host ident local_key local_port remote_output remote_key remote_port secret out
+  section "Render connection settings"
+  cat <<'EOF'
+I need two public addresses. Do not paste passwords or tunnel tokens here.
+1. Host-agent HTTPS URL: the public HTTPS hostname that Cloudflare routes to this Ubuntu agent.
+2. Router WireGuard UDP host: the public IP or DNS name routers use for wg0. It is NOT the Render app URL.
+EOF
+  read -r -p 'Host-agent HTTPS URL (blank to skip): ' tunnel_url
+  read -r -p 'Router-facing WireGuard public IP/DNS (blank to skip): ' udp_host
+  if [[ -z "$tunnel_url" || -z "$udp_host" ]]; then
+    mission_file 'Render values were not generated: the public host-agent HTTPS URL and/or router-facing UDP hostname/IP was not supplied.'
+    yellow 'No production values were guessed. Find these addresses, then run stanwire again.'
+    return 1
+  fi
+  if ! [[ "$tunnel_url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+    mission_file 'The supplied host-agent URL was not a valid HTTPS origin. No Render values were generated.'
+    red 'Use an HTTPS origin only, such as https://your-tunnel-hostname.trycloudflare.com'
+    return 1
+  fi
+  if [[ ! "$udp_host" =~ ^[A-Za-z0-9.-]{1,253}$ || "$udp_host" == .* || "$udp_host" == *. || "$udp_host" == *..* ]]; then
+    mission_file 'The router-facing UDP host was not a valid hostname/IP input. No Render values were generated.'
+    red 'Enter the public IP address or DNS hostname that routers use for WireGuard UDP.'
+    return 1
+  fi
+  if [[ ! -f "$APP_REPO/utils/wireguardHostAgentClient.js" || ! -f "$APP_REPO/utils/wireguard.js" ]]; then
+    mission_file 'The HotBando app repository or expected host-agent client source is missing. Do not invent Render settings.'
+    red "App source not found at $APP_REPO; no Render values were generated."
+    return 1
+  fi
+  for name in WG_HOST_AGENT_URL WG_HOST_AGENT_HMAC_SECRET WG_SERVER_PUBLIC_KEY SERVER_PUBLIC_HOST WG_PORT; do
+    if ! rg -q --fixed-strings "$name" "$APP_REPO/utils/wireguardHostAgentClient.js" "$APP_REPO/utils/wireguard.js" "$APP_REPO/.env.example" 2>/dev/null; then
+      mission_file "The current app source did not declare required variable $name. No Render values were generated; inspect the actual app version before changing configuration."
+      red "App source does not confirm required variable $name; stopped without guessing."
+      return 1
+    fi
+  done
+  mapfile -t ident < <(read_local_identity)
+  local_key="${ident[0]:-}"; local_port="${ident[1]:-}"
+  if [[ -z "$local_key" || -z "$local_port" ]]; then
+    mission_file 'Could not read the live wg0 public identity and listen port. No Render values were generated.'
+    red 'wg0 identity unavailable; stop and repair the host before configuring Render.'
+    return 1
+  fi
+  section "Signed HTTPS/HMAC tunnel probe"
+  if ! remote_output="$(run_probe remote "$tunnel_url" 2>&1)"; then
+    printf '%s\n' "$remote_output"
+    mission_file "The signed read-only server-identity request through the supplied URL failed: ${remote_output//$'\n'/; }. Render reachability is not verified."
+    return 1
+  fi
+  printf '%s\n' "$remote_output"
+  remote_key="$(sed -n 's/.*public_key=\([^ ]*\).*/\1/p' <<<"$remote_output")"
+  remote_port="$(sed -n 's/.*listen_port=\([^ ]*\).*/\1/p' <<<"$remote_output")"
+  if [[ "$remote_key" != "$local_key" || "$remote_port" != "$local_port" ]]; then
+    mission_file 'Signed remote tunnel probe succeeded but the remote WireGuard public identity/port did not match the local live wg0 identity. Do not update Render with mismatched values.'
+    red 'Remote tunnel identity does not match local wg0; no Render values were written.'
+    return 1
+  fi
+  secret="$(sudo awk -F= '$1=="WG_HOST_AGENT_HMAC_SECRET" {sub(/^[^=]*=/,""); print; exit}' "$ENV_FILE" 2>/dev/null || true)"
+  if [[ ! "$secret" =~ ^[a-fA-F0-9]{64}$ ]]; then
+    unset secret
+    mission_file 'The host environment has no valid 64-hex HMAC secret. It was not displayed or rotated; repair host-agent configuration first.'
+    red 'HMAC configuration is missing/invalid; no Render values were written.'
+    return 1
+  fi
+  mkdir -p "$PRIVATE_DIR"
+  chmod 700 "$PRIVATE_DIR"
+  out="$PRIVATE_DIR/render.env"
+  if [[ -e "$out" ]]; then
+    cp -p "$out" "$out.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    chmod 600 "$out" "$out".bak.*
+  fi
+  umask 077
+  {
+    printf 'WG_HOST_AGENT_URL=%s\n' "$tunnel_url"
+    printf 'WG_HOST_AGENT_HMAC_SECRET=%s\n' "$secret"
+    printf 'WG_SERVER_PUBLIC_KEY=%s\n' "$local_key"
+    printf 'SERVER_PUBLIC_HOST=%s\n' "$udp_host"
+    printf 'WG_PORT=%s\n' "$local_port"
+    printf 'WG_INTERFACE=wg0\nWG_NETWORK=10.77.0.0/24\nWG_RESERVED_IPS=10.77.0.1,10.77.0.2\n'
+  } > "$out"
+  chmod 600 "$out"
+  unset secret
+  green 'Signed HTTPS, TLS and HMAC probe passed; remote WireGuard identity matches live wg0.'
+  printf 'Private Render settings file created: %s (permissions 600; contains the shared HMAC secret).\n' "$out"
+  yellow 'Open it locally and enter its values in Render. Do not paste this file into chat, commit it, or share it.'
+  yellow 'This proves host-to-tunnel connectivity, not that Render is currently configured or can reach the tunnel.'
+  mission_file 'Host-side signed HTTPS/HMAC probe passed and live wg0 identity matched. Render live environment was not queried; compare the private render.env file against the Render service settings by variable name and keep the HMAC value secret.'
+}
+
+install_action() {
+  local action confirmation
+  section "Install or repair"
+  cat <<'EOF'
+The host-agent installer can write systemd/application files. The peer watcher installer can enable automatic peer reconciliation and may change wg0 peer state only after its peer-preservation preflight passes.
+EOF
+  printf '1) Install/update host agent only (does not intentionally alter wg0 peers)\n'
+  printf '2) Install/update peer watcher (enables automatic peer apply after preflight)\n'
+  printf '3) Both, watcher first (recommended only after reviewing the peer preflight)\n'
+  printf '0) Cancel\n'
+  read -r -p 'Choose: ' action
+  case "$action" in
+    1) confirmation='INSTALL AGENT';;
+    2) confirmation='INSTALL WATCHER';;
+    3) confirmation='INSTALL BOTH';;
+    *) printf 'Cancelled; no install run.\n'; return 0;;
+  esac
+  read -r -p "Type exactly '$confirmation' to continue: " answer
+  [[ "$answer" == "$confirmation" ]] || { printf 'Cancelled; no install run.\n'; return 1; }
+  if [[ "$action" == 2 || "$action" == 3 ]]; then
+    [[ -x "$REPO/scripts/install-wg-watcher.sh" ]] || { red 'Watcher installer missing.'; return 1; }
+    sudo bash "$REPO/scripts/install-wg-watcher.sh" || {
+      red 'Watcher install/preflight failed. Stop here; do not enable units manually.'
+      mission_file 'The repository watcher installer/preflight failed. Preserve the exact terminal output and repair the reported conflict before retrying.'
+      return 1
+    }
+  fi
+  if [[ "$action" == 1 || "$action" == 3 ]]; then
+    if [[ -n "$(git status --porcelain -- scripts/hotbando-wg-agent.js)" ]]; then
+      yellow 'Agent source has an uncommitted local change; the installer would install that working copy.'
+      read -r -p 'Type INSTALL CURRENT AGENT SOURCE to approve that exact source: ' answer
+      [[ "$answer" == 'INSTALL CURRENT AGENT SOURCE' ]] || { red 'Stopped before installing agent source.'; return 1; }
+    fi
+    sudo bash "$REPO/scripts/install-wg-host-agent.sh"
+  fi
+  green 'Selected repository installer(s) finished. Re-run stanwire to verify service state.'
+}
+
+main() {
+  need_repo
+  if [[ "${1:-}" == '--help' || "${1:-}" == '-h' ]]; then
+    printf 'Usage: stanwire [--help]\nRuns the guided HotBando WireGuard host setup from %s\n' "$REPO"
+    return 0
+  fi
+  section 'HotBando WireGuard guided setup'
+  printf 'Working directory: %s\n' "$PWD"
+  repo_state
+  printf '\n1) Read-only host/agent diagnosis\n2) Prepare and verify Render settings\n3) Install or repair agent/watcher\n4) Generate an AI mission prompt\n0) Exit\n'
+  local choice
+  read -r -p 'Choose: ' choice
+  case "$choice" in
+    1) check_only;;
+    2) render_setup;;
+    3) install_action;;
+    4) mission_file 'Operator requested a review of the current host and Render configuration. Collect no secret values; diagnose the host, tunnel and production variable names.';;
+    0|'') printf 'No changes made.\n';;
+    *) red 'Unknown choice; no changes made.'; return 2;;
+  esac
+}
+
+main "$@"
