@@ -692,10 +692,11 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbExistingProfile] > 1) do={ :error "Multiple hotbando-profile resources exist" }
 :local hbExistingHotspot [/ip hotspot find where name="hotbando-server"]
 :if ([:len $hbExistingHotspot] > 1) do={ :error "Multiple hotbando-server resources exist" }
-:local hbForeignHotspot [/ip hotspot find where name="hotbando-server" and comment!="HotBando hotspot server"]
-:if ([:len $hbForeignHotspot] > 0) do={ :error "hotbando-server exists without verified HotBando ownership" }
-:if ([:len $hbExistingProfile] = 1) do={
-  :if ([:len $hbExistingHotspot] != 1 or [/ip hotspot get $hbExistingHotspot profile] != "hotbando-profile" or [/ip hotspot get $hbExistingHotspot comment] != "HotBando hotspot server") do={ :error "hotbando-profile exists but no HotBando-owned server proves ownership; left unchanged" }
+:if ([:len $hbExistingHotspot] = 1) do={
+  :if ([/ip hotspot get $hbExistingHotspot interface] != "bridge-hotbando" or [/ip hotspot get $hbExistingHotspot address-pool] != "hotbando-pool" or [/ip hotspot get $hbExistingHotspot profile] != "hotbando-profile") do={ :error "hotbando-server name exists with conflicting interface, pool, or profile; left unchanged" }
+}
+:if ([:len $hbExistingProfile] = 1 and [:len $hbExistingHotspot] != 1) do={
+  :error "hotbando-profile exists without the matching HotBando server; left unchanged"
 }
 :if ([:len $hbExistingProfile] = 1) do={ :foreach hbServer in=[/ip hotspot find where profile="hotbando-profile"] do={
   :if ($hbServer != $hbExistingHotspot) do={ :error "hotbando-profile is shared with another hotspot server; left unchanged" }
@@ -935,8 +936,8 @@ ${wifiPackageSetup}
 :do { /ip hotspot profile set [find name="hotbando-profile"] mac-auth-mode=mac-as-username-and-password } on-error={}
 :local hbHotspotServer [/ip hotspot find where name="hotbando-server"]
 :if ([:len $hbHotspotServer] = 0) do={
-  /ip hotspot add name="hotbando-server" interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no comment="HotBando hotspot server"
-} else={ /ip hotspot set $hbHotspotServer interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no comment="HotBando hotspot server" }
+  /ip hotspot add name="hotbando-server" interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no
+} else={ /ip hotspot set $hbHotspotServer interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no }
 
 /ip hotspot walled-garden remove [find comment="HotBando server"]
 /ip hotspot walled-garden remove [find comment="HotBando server (www)"]
