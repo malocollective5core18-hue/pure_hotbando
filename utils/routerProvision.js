@@ -61,15 +61,15 @@ const HOTSPOT_DNS_UDP_REDIRECT_MATCH = Object.freeze({
     'in-interface': 'bridge-hotbando',
     action: 'redirect',
     'to-ports': '53',
-    disabled: 'no',
     dynamic: 'no',
     invalid: 'no'
 });
 
 function isHotspotDnsUdpRedirectReady(rule) {
-    return Object.entries(HOTSPOT_DNS_UDP_REDIRECT_MATCH).every(([key, expected]) =>
+    const matchesRule = Object.entries(HOTSPOT_DNS_UDP_REDIRECT_MATCH).every(([key, expected]) =>
         String(rule?.[key] ?? '').toLowerCase() === expected.toLowerCase()
     );
+    return matchesRule && String(rule?.disabled ?? '').toLowerCase() === 'no';
 }
 
 function routerOsWhere(properties) {
@@ -679,9 +679,23 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbReadyHotspot [/ip hotspot find where name="hotbando-server" and interface="bridge-hotbando" and address-pool="hotbando-pool" and profile="hotbando-profile" and disabled=no]
 :local hbReadyMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain="srcnat" and src-address="${hotspotCidr}" and action="masquerade"]
 :local hbReadyDnsUdpCandidates [/ip firewall nat find where comment="HotBando dns"]
-:local hbReadyDnsUdpStaticCandidates [/ip firewall nat find where comment="HotBando dns" and dynamic=no and invalid=no and disabled=no]
-:local hbReadyDnsUdp [/ip firewall nat find where ${routerOsWhere(HOTSPOT_DNS_UDP_REDIRECT_MATCH)}]
-:local hbReadyDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no]
+:local hbReadyDnsUdpStaticCandidates [/ip firewall nat find where comment="HotBando dns" and dynamic=no and invalid=no]
+:local hbReadyDnsUdp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no]
+:local hbReadyDnsUdpEnabled false
+:if ([:len $hbReadyDnsUdp] = 1) do={
+  :foreach hbReadyDnsUdpId in=$hbReadyDnsUdp do={
+    :local hbDnsUdpDisabled [/ip firewall nat get $hbReadyDnsUdpId disabled]
+    :if ($hbDnsUdpDisabled = false) do={ :set hbReadyDnsUdpEnabled true }
+  }
+}
+:local hbReadyDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no]
+:local hbReadyDnsTcpEnabled false
+:if ([:len $hbReadyDnsTcp] = 1) do={
+  :foreach hbReadyDnsTcpId in=$hbReadyDnsTcp do={
+    :local hbDnsTcpDisabled [/ip firewall nat get $hbReadyDnsTcpId disabled]
+    :if ($hbDnsTcpDisabled = false) do={ :set hbReadyDnsTcpEnabled true }
+  }
+}
 :local hbReadyRadius [/radius find where comment="HotBando FreeRADIUS" and address="${wireguardService.serverIp}" and service="hotspot" and authentication-port="1812" and accounting-port="1813"]
 :local hbReadyUsesRadius false
 :if ([:len $hbReadyProfile] = 1) do={ :set hbReadyUsesRadius [/ip hotspot profile get $hbReadyProfile use-radius] }
@@ -695,8 +709,9 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbReadyProfile] != 1) do={ :error "Radio migration blocked: HotSpot profile is not ready; wlan ports were not moved" }
 :if ([:len $hbReadyHotspot] != 1) do={ :error "Radio migration blocked: HotSpot server is not ready; wlan ports were not moved" }
 :if ([:len $hbReadyMasquerade] != 1) do={ :error "Radio migration blocked: NAT masquerade is not ready; wlan ports were not moved" }
-:if ([:len $hbReadyDnsUdp] != 1) do={
-  :log error ("HotBando UDP DNS readiness failed: comment_candidates=" . [:len $hbReadyDnsUdpCandidates] . " static_valid_enabled_candidates=" . [:len $hbReadyDnsUdpStaticCandidates] . " exact_matches=" . [:len $hbReadyDnsUdp])
+:if ([:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true) do={
+  :log error ("HotBando UDP DNS candidates=" . [:len $hbReadyDnsUdpCandidates] . " static_valid=" . [:len $hbReadyDnsUdpStaticCandidates])
+  :log error ("HotBando UDP DNS exact_matches=" . [:len $hbReadyDnsUdp] . " enabled=" . $hbReadyDnsUdpEnabled)
   :foreach hbDnsUdpCandidate in=$hbReadyDnsUdpCandidates do={
     :log error ("HotBando UDP DNS candidate id=" . $hbDnsUdpCandidate . " protocol=" . [/ip firewall nat get $hbDnsUdpCandidate protocol] . " chain=" . [/ip firewall nat get $hbDnsUdpCandidate chain])
     :log error ("HotBando UDP DNS candidate dst-port=" . [/ip firewall nat get $hbDnsUdpCandidate dst-port] . " interface=" . [/ip firewall nat get $hbDnsUdpCandidate in-interface])
@@ -706,7 +721,7 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
   }
   :error "Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved"
 }
-:if ([:len $hbReadyDnsTcp] != 1) do={ :error "Radio migration blocked: TCP DNS redirect is not ready; wlan ports were not moved" }
+:if ([:len $hbReadyDnsTcp] != 1 or $hbReadyDnsTcpEnabled != true) do={ :error "Radio migration blocked: TCP DNS redirect is not ready; wlan ports were not moved" }
 :if ([:len $hbReadyRadius] != 1) do={ :error "Radio migration blocked: HotBando RADIUS client is not ready; wlan ports were not moved" }
 :if ($hbReadyUsesRadius != true) do={ :error "Radio migration blocked: HotSpot profile is not using RADIUS; wlan ports were not moved" }
 :if ([:len $hbReadyDnsUdpInput] != 1) do={ :error "Radio migration blocked: UDP DNS input rule is not ready; wlan ports were not moved" }
@@ -830,7 +845,21 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbFinalHotspot [/ip hotspot find where name="hotbando-server" and interface="bridge-hotbando" and address-pool="hotbando-pool" and profile="hotbando-profile" and disabled=no]
 :local hbFinalMasquerade [/ip firewall nat find where comment="HotBando masquerade" and chain="srcnat" and src-address="${hotspotCidr}" and action="masquerade"]
 :local hbFinalDnsUdp [/ip firewall nat find where ${routerOsWhere(HOTSPOT_DNS_UDP_REDIRECT_MATCH)}]
-:local hbFinalDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no]
+:local hbFinalDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no]
+:local hbFinalDnsUdpEnabled false
+:if ([:len $hbFinalDnsUdp] = 1) do={
+  :foreach hbFinalDnsUdpId in=$hbFinalDnsUdp do={
+    :local hbFinalDnsUdpDisabled [/ip firewall nat get $hbFinalDnsUdpId disabled]
+    :if ($hbFinalDnsUdpDisabled = false) do={ :set hbFinalDnsUdpEnabled true }
+  }
+}
+:local hbFinalDnsTcpEnabled false
+:if ([:len $hbFinalDnsTcp] = 1) do={
+  :foreach hbFinalDnsTcpId in=$hbFinalDnsTcp do={
+    :local hbFinalDnsTcpDisabled [/ip firewall nat get $hbFinalDnsTcpId disabled]
+    :if ($hbFinalDnsTcpDisabled = false) do={ :set hbFinalDnsTcpEnabled true }
+  }
+}
 :local hbFinalDnsUdpInput [/ip firewall filter find where comment="HotBando DNS" and chain="input" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"]
 :local hbFinalDnsTcpInput [/ip firewall filter find where comment="HotBando DNS" and chain="input" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"]
 :local hbFinalRadius [/radius find where comment="HotBando FreeRADIUS" and address="${wireguardService.serverIp}" and service="hotspot" and authentication-port="1812" and accounting-port="1813"]
@@ -842,7 +871,14 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbFinalProfile] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: HotSpot profile missing" }
 :if ([:len $hbFinalHotspot] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: HotSpot server missing, disabled, or conflicting" }
 :if ([:len $hbFinalMasquerade] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: client masquerade missing or conflicting" }
-:if ([:len $hbFinalDnsUdp] != 1 or [:len $hbFinalDnsTcp] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: DNS redirect rules missing or conflicting" }
+:if ([:len $hbFinalDnsUdp] != 1 or [:len $hbFinalDnsTcp] != 1) do={
+  :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1)
+  :log error "HotBando post-check: DNS redirect rules missing or conflicting"
+}
+:if ($hbFinalDnsUdpEnabled != true or $hbFinalDnsTcpEnabled != true) do={
+  :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1)
+  :log error "HotBando post-check: DNS redirect rule disabled"
+}
 :if ([:len $hbFinalDnsUdpInput] != 1 or [:len $hbFinalDnsTcpInput] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: DNS input rules missing or conflicting" }
 :if ([:len $hbFinalRadius] != 1) do={ :set hbBridgeMigrationErrors ($hbBridgeMigrationErrors + 1); :log error "HotBando post-check: RADIUS entry missing or conflicting" }
 :local hbFinalUsesRadius false

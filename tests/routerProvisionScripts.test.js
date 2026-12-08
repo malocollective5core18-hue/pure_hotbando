@@ -469,8 +469,13 @@ describe('generateProvisionScript secret handling', () => {
             routerProvision.isHotspotDnsUdpRedirectReady(rule)
         )).toHaveLength(2); // Caller must keep migration blocked on ambiguity.
 
-        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no');
-        expect(script).toContain('static_valid_enabled_candidates=');
+        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no');
+        expect(script).toContain(':local hbReadyDnsUdp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no]');
+        expect(script).toContain('static_valid=');
+        expect(script).toContain(':local hbReadyDnsUdpEnabled false');
+        expect(script).toContain('[/ip firewall nat get $hbReadyDnsUdpId disabled]');
+        expect(script).toContain(':if ($hbDnsUdpDisabled = false) do={ :set hbReadyDnsUdpEnabled true }');
+        expect(script).toContain('[:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true');
         expect(script).toContain('HotBando UDP DNS candidate dst-port=');
         expect(script).toContain('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved');
     });
@@ -479,12 +484,16 @@ describe('generateProvisionScript secret handling', () => {
         const predicates = script.split('\n').filter((line) =>
             line.includes('find where') && /protocol=/.test(line)
         );
-        expect(predicates.length).toBeGreaterThanOrEqual(8);
+        expect(predicates.length).toBeGreaterThanOrEqual(6);
         expect(predicates.every((line) => /protocol="(?:udp|tcp)"/.test(line))).toBe(true);
         expect(predicates.every((line) => !/\b(?:chain|action|dst-port|to-ports)=[^"\s]+/.test(line))).toBe(true);
 
-        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no');
-        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no and dynamic=no and invalid=no');
+        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no');
+        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no');
+        expect(script).not.toContain('protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and disabled=no');
+        expect(script).toContain('[/ip firewall nat get $hbReadyDnsTcpId disabled]');
+        expect(script).toContain('[/ip firewall nat get $hbFinalDnsUdpId disabled]');
+        expect(script).toContain('[/ip firewall nat get $hbFinalDnsTcpId disabled]');
         expect(script).toContain('comment="HotBando DNS" and chain="input" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"');
         expect(script).toContain('comment="HotBando DNS" and chain="input" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="accept"');
         const radiusPredicate = script.split('\n').find((line) => line.includes(':local hbReadyRadius'));
