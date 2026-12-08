@@ -223,6 +223,21 @@ describe('generateProvisionScript secret handling', () => {
         expect(guard).toBeLessThan(firstMutation);
     });
 
+    test('uses only the legacy wireless menu for the verified RB2011UiAS-2HnD target', () => {
+        const rb2011Script = routerProvision.generateProvisionScript({
+            router: { router_name: 'MikroTik', model: 'RB2011UiAS-2HnD', ssid: 'HotBando-Free-WiFi' },
+            routerID: 'HB-TEST', assignedIp: '10.77.0.3',
+            credentials: { heartbeatToken: 'h'.repeat(43) },
+            wireguard: {
+                routerPublicKey: 'ROUTERPUB', routerPrivateKey: 'ROUTERPRIV',
+                serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK'
+            }
+        });
+        expect(rb2011Script).toContain('/interface wireless set $w ssid="HotBando-Free-WiFi"');
+        expect(rb2011Script).not.toContain('/interface wifi set');
+        expect(rb2011Script).not.toContain('configuration.ssid=');
+    });
+
     test('preflights conflicting router resources before the first mutation', () => {
         const preflight = script.indexOf('Preflight conflicts before the first configuration change');
         const firstMutation = script.indexOf('/system identity set');

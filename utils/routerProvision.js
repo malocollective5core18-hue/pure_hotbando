@@ -611,6 +611,23 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
     const [hotspotNetBase, hotspotPrefixLen = '24'] = hotspotCidr.split('/');
     // First 3 octets for pool ranges (e.g., 10.5.50 from 10.5.50.0)
     const hotspotNetPrefix = hotspotNetBase.replace(/\.\d+$/, '');
+    // RB2011UiAS-2HnD runs the legacy wireless package even on RouterOS 7.19.
+    // Do not emit the newer /interface wifi configuration.ssid command: that
+    // unsupported property causes RouterOS to reject the entire imported file
+    // during parsing, before any provisioning commands can run.
+    const isRb2011LegacyWireless = /\bRB2011UiAS-2HnD\b/i.test(String(router.model || ''));
+    const wifiPackageSetup = isRb2011LegacyWireless ? '' : `
+# RouterOS 7 / wifi package (wifi1, wifi2, ... — hAP ax, cAP ax, etc.)
+:do {
+  :foreach w in=[/interface wifi find] do={
+    :if ([:len [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]] = 0) do={ :do { /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)} }
+    :do { /interface wifi set $w disabled=no ssid="${sanitize(ssid)}" } on-error={
+      :do { /interface wifi set $w disabled=no configuration.ssid="${sanitize(ssid)}" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)}
+    }
+    :set wirelessCount ($wirelessCount + 1)
+  }
+} on-error={}
+`;
 
     return `
 # ============================================================================
@@ -765,16 +782,7 @@ ${MIKROTIK_API_PASSWORD ? `:local hbApiGroup [/user group find where name="hotba
   }
 } on-error={}
 
-# RouterOS 7 / wifi package (wifi1, wifi2, ... — hAP ax, cAP ax, etc.)
-:do {
-  :foreach w in=[/interface wifi find] do={
-    :if ([:len [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]] = 0) do={ :do { /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)} }
-    :do { /interface wifi set $w disabled=no ssid="${sanitize(ssid)}" } on-error={
-      :do { /interface wifi set $w disabled=no configuration.ssid="${sanitize(ssid)}" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)}
-    }
-    :set wirelessCount ($wirelessCount + 1)
-  }
-} on-error={}
+${wifiPackageSetup}
 
 :if ($wirelessCount = 0) do={
   :put "WARNING: no wireless radio found. Connect an AP to bridge-hotbando."
