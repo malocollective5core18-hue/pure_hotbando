@@ -557,7 +557,7 @@ function getStep6Instructions(routerID) {
         expectedResult: 'RADIUS server iko connected, authentication inafanya kazi',
         troubleshooting: [
             'Kama RADIUS haifanyi: check secret',
-            'Kama port imeblock: open ports 1812, 1813, 1700',
+            'Kama RADIUS haifanyi: ruhusu UDP 1812 (authentication) na UDP 1813 (accounting) kati ya router na FreeRADIUS kupitia WireGuard. RADIUS incoming/CoA si sehemu ya provisioning ya sasa.',
             'Kama haikii authenticate: check FreeRADIUS logs'
         ]
     };

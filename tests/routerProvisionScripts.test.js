@@ -293,6 +293,49 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).not.toContain('/radius set [find service=hotspot]');
     });
 
+    test.each([
+        ['incoming disabled on 3799', 'accept: no; port: 3799'],
+        ['incoming enabled on 3799', 'accept: yes; port: 3799'],
+        ['incoming configured on 1700', 'accept: no; port: 1700'],
+        ['incoming settings left at RouterOS defaults', 'accept: no; port: 1700']
+    ])('does not depend on or modify RADIUS incoming settings (%s)', (_label, _routerState) => {
+        // The generator deliberately has no incoming-RADIUS state input: ordinary
+        // HotSpot provisioning must preserve whatever an operator configured.
+        const generated = routerProvision.generateProvisionScript({
+            router: { router_name: 'Site', model: 'RB2011UiAS-2HnD' },
+            routerID: 'RT-RADIUS', assignedIp: '10.7.0.8',
+            credentials: { heartbeatToken: 'h'.repeat(43) },
+            wireguard: {
+                routerPublicKey: 'PUB-RADIUS', routerPrivateKey: 'PRIV-RADIUS',
+                serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK-RADIUS'
+            }
+        });
+        expect(generated).not.toMatch(/^\s*\/radius incoming\b/im);
+        expect(generated).not.toContain('RADIUS incoming is configured on a non-HotBando port');
+        expect(generated).toContain('authentication-port=1812 accounting-port=1813');
+    });
+
+    test('creates or updates one HotBando RADIUS client entry without touching operator entries', () => {
+        const lookup = script.indexOf(':local hbRadius [/radius find where comment="HotBando FreeRADIUS"]');
+        const add = script.indexOf('/radius add address=');
+        const update = script.indexOf('/radius set $hbRadius address=');
+        expect(lookup).toBeGreaterThan(-1);
+        expect(script).toContain(':if ([:len $hbRadius] = 0) do={');
+        expect(add).toBeGreaterThan(lookup);
+        expect(update).toBeGreaterThan(add);
+        expect(script).toContain('Multiple HotBando RADIUS entries exist');
+        expect(script).not.toMatch(/\/radius\s+remove\b/i);
+        expect(script).not.toMatch(/\/radius\s+set\s+\[find\s+service=/i);
+    });
+
+    test('keeps mandatory authentication/accounting distinct from unsupported incoming CoA', () => {
+        expect(script).toContain('service=hotspot authentication-port=1812 accounting-port=1813');
+        expect(script).toContain('does not send');
+        expect(script).toContain('preserve the operator\'s');
+        expect(script).toContain('independent /radius incoming accept and port settings.');
+        expect(script).not.toContain('/radius incoming set accept=yes');
+    });
+
     test('only reports the config script complete after required commands and requests handshake verification', () => {
         expect(script).toContain('&setup_complete=1');
         expect(script).toContain('server will mark online after a fresh WireGuard handshake');

@@ -747,7 +747,6 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbForeignPoll] > 0) do={ :error "hotbando-poll exists without verified HotBando ownership" }
 :local hbExistingPoll [/system scheduler find where name="hotbando-poll"]
 :if ([:len $hbExistingPoll] > 1) do={ :error "Multiple hotbando-poll schedulers exist" }
-:if ([/radius incoming get port] != 1700) do={ :error "RADIUS incoming is configured on a non-HotBando port; reconcile it with the owner before setup" }
 ${MIKROTIK_API_PASSWORD ? `:local hbApiGroupCheck [/user group find where name="hotbando-api"]
 :if ([:len $hbApiGroupCheck] > 1) do={ :error "Multiple hotbando-api groups exist" }
 :if ([:len $hbApiGroupCheck] = 1 and [/user group get $hbApiGroupCheck policy] != "read,api,rest-api") do={ :error "hotbando-api group has unexpected permissions; left unchanged" }
@@ -989,7 +988,10 @@ ${serverWalledGardenRules()}
 } else={
   /radius set $hbRadius address=${wireguardService.serverIp} secret="${sanitize(RADIUS_SECRET)}" service=hotspot authentication-port=1812 accounting-port=1813 timeout=3000ms src-address=${assignedIp}
 }
-/radius incoming set accept=yes
+# HotBando uses the router as a RADIUS client for Access-Request and
+# Accounting-Request traffic to FreeRADIUS (UDP 1812/1813). It does not send
+# CoA or Disconnect-Request packets to the router, so preserve the operator's
+# independent /radius incoming accept and port settings.
 
 :local hbFreeProfile [/ip hotspot user profile find where name="hotbando-free"]
 :if ([:len $hbFreeProfile] = 0) do={ /ip hotspot user profile add name="hotbando-free" }
