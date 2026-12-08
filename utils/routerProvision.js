@@ -422,6 +422,13 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
 :local hbPollSchedulers [/system scheduler find where name="hotbando-poll"]
 :if ([:len $hbPollSchedulers] > 1) do={ :error "Duplicate HotBando poll schedulers; left unchanged" }
 :if ([:len $hbPollSchedulers] = 1 and [/system scheduler get $hbPollSchedulers comment] != "HotBando poll v3") do={ :error "hotbando-poll is not verified as HotBando-owned; left unchanged" }
+:local hbAppliedMarkerFiles [/file find where name="hotbando-config-applied.txt"]
+:if ([:len $hbAppliedMarkerFiles] > 1) do={ :error "Duplicate HotBando applied-config markers; left unchanged" }
+:if ([:len $hbAppliedMarkerFiles] = 1) do={
+  :local hbAppliedMarkerText [/file get $hbAppliedMarkerFiles contents as-string]
+  :local hbAppliedMarkerPosition [:find $hbAppliedMarkerText "# HOTBANDO-CONFIG-APPLIED-V1"]
+  :if (([:typeof $hbAppliedMarkerPosition] = "nil") or ($hbAppliedMarkerPosition != 0)) do={ :error "hotbando-config-applied.txt exists without HotBando ownership; left unchanged" }
+}
 :local hbHeartbeatSchedulers [/system scheduler find where name="hotbando-heartbeat"]
 :if ([:len $hbHeartbeatSchedulers] > 1) do={ :error "Duplicate HotBando heartbeat schedulers; left unchanged" }
 :if ([:len $hbHeartbeatSchedulers] = 1 and [/system scheduler get $hbHeartbeatSchedulers comment] != "HotBando heartbeat v3") do={ :error "hotbando-heartbeat is not verified as HotBando-owned; left unchanged" }
@@ -444,8 +451,23 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
   }
   :if (!$hbStatusFailed) do={
     :local hbStatus [/file get [/file find name=$hbStatusFile] contents as-string]
+    :local hbConfiguredPosition [:find $hbStatus "# HOTBANDO-CONFIGURED-V1"]
     :local hbReadyPosition [:find $hbStatus "# HOTBANDO-PROVISION-READY-V1"]
-    :if (([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) do={
+    :if (([:typeof $hbConfiguredPosition] != "nil") and ($hbConfiguredPosition = 0)) do={
+      # Stop polling only after the server has verified a fresh WireGuard
+      # handshake and confirmed configured state.
+      :do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
+      :do { /file remove [find name="hotbando-config-applied.txt"] } on-error={}
+      :log info "HotBando provisioning confirmed by server; retry poller stopped"
+    } else={ :if (([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) do={
+      :local hbAppliedMarkerFiles [/file find where name="hotbando-config-applied.txt"]
+      :local hbConfigAlreadyApplied false
+      :if ([:len $hbAppliedMarkerFiles] = 1) do={
+        :local hbAppliedMarkerText [/file get $hbAppliedMarkerFiles contents as-string]
+        :local hbAppliedMarkerPosition [:find $hbAppliedMarkerText "# HOTBANDO-CONFIG-APPLIED-V1"]
+        :if (([:typeof $hbAppliedMarkerPosition] != "nil") and ($hbAppliedMarkerPosition = 0)) do={ :set hbConfigAlreadyApplied true }
+      }
+      :if (!$hbConfigAlreadyApplied) do={
       :local hbConfigFetchFailed false
       :onerror hbConfigFetchError in={
         /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbPackageFile mode=https check-certificate=yes
@@ -472,6 +494,10 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
           :log error ("HotBando configuration response rejected: package is missing or too small; bytes=" . $hbPackageSize)
         }
       }
+      } else={
+        :log info "HotBando configuration already applied; waiting for server handshake verification"
+      }
+    }
     }
   }
   :do { /file remove [find name=$hbStatusFile] } on-error={}
@@ -618,15 +644,25 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
     const isRb2011LegacyWireless = /\bRB2011UiAS-2HnD\b/i.test(String(router.model || ''));
     const wifiPackageSetup = isRb2011LegacyWireless ? '' : `
 # RouterOS 7 / wifi package (wifi1, wifi2, ... — hAP ax, cAP ax, etc.)
-:do {
+:if ($hbHasWifiWirelessMenu) do={
+ :onerror hbWifiRadioEnumerationError in={
   :foreach w in=[/interface wifi find] do={
-    :if ([:len [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]] = 0) do={ :do { /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)} }
-    :do { /interface wifi set $w disabled=no ssid="${sanitize(ssid)}" } on-error={
-      :do { /interface wifi set $w disabled=no configuration.ssid="${sanitize(ssid)}" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)}
+    :local hbRadioName [/interface wifi get $w name]
+    :local hbRadioErrorCountBeforeSettings $hbRadioConfigurationErrors
+    :onerror hbWifiSettingsError in={ /interface wifi set $w disabled=no ssid="${sanitize(ssid)}" } do={
+      :onerror hbWifiConfigSsidError in={ /interface wifi set $w disabled=no configuration.ssid="${sanitize(ssid)}" } do={ :set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1); :log error ("HotBando Wi-Fi radio " . $hbRadioName . " settings failed: " . $hbWifiConfigSsidError) }
+    }
+    :if ($hbRadioConfigurationErrors = $hbRadioErrorCountBeforeSettings) do={
+      :local hbWifiBridgePorts [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]
+      :if ([:len $hbWifiBridgePorts] = 0) do={ :onerror hbWifiBridgeAddError in={ /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } do={ :set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1); :log error ("HotBando Wi-Fi radio " . $hbRadioName . " could not be added to bridge-hotbando: " . $hbWifiBridgeAddError) } }
     }
     :set wirelessCount ($wirelessCount + 1)
   }
-} on-error={}
+ } do={
+   :set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)
+   :log error ("HotBando Wi-Fi radio enumeration failed: " . $hbWifiRadioEnumerationError)
+ }
+}
 `;
 
     return `
@@ -656,26 +692,63 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 }
 :if ($hbHasActiveDefaultRoute = false) do={ :error "HotBando setup requires an active WAN/default route" }
 
-# Preflight conflicts before the first configuration change. Existing
-# operator-owned bridge members, addresses, or same-name RouterOS resources
-# are left intact and require an explicit owner decision.
+# Preflight conflicts before the first configuration change. The one supported
+# migration is moving a legacy physical WLAN port from the RouterOS default
+# bridge only when its bridge-port comment is exactly "defconf". Ethernet/LAN
+# ports remain in place. Other operator-owned bridge memberships are untouched.
 :local hbExistingBridge [/interface bridge find where name="bridge-hotbando"]
 :if ([:len $hbExistingBridge] > 1) do={ :error "Multiple bridge-hotbando resources exist" }
 :if ([:len $hbExistingBridge] > 0) do={
   :if ([/interface bridge get $hbExistingBridge comment] != "HotBando hotspot bridge") do={ :error "bridge-hotbando exists without verified HotBando ownership" }
 }
 :local hbOperatorRadioBridgeConflict false
-:do { :foreach w in=[/interface wireless find] do={
+:local hbOperatorRadioBridgeConflictDetails ""
+:local hbHasLegacyWirelessMenu true
+:onerror hbLegacyBridgeInspectionError in={ :foreach w in=[/interface wireless find] do={
   :foreach p in=[/interface bridge port find where interface=$w] do={
-    :if ([/interface bridge port get $p bridge] != "bridge-hotbando") do={ :set hbOperatorRadioBridgeConflict true }
+    :local hbPortBridge [/interface bridge port get $p bridge]
+    :local hbPortComment [/interface bridge port get $p comment]
+    # RouterOS default configurations put legacy WLAN radios in bridge with
+    # the exact "defconf" port comment. The approved HotBando setup may move
+    # only that known default port; all other existing bridge ownership blocks.
+    :if ($hbPortBridge != "bridge-hotbando" and ($hbPortBridge != "bridge" or $hbPortComment != "defconf")) do={
+      :set hbOperatorRadioBridgeConflict true
+      :set hbOperatorRadioBridgeConflictDetails ($hbOperatorRadioBridgeConflictDetails . " " . [/interface wireless get $w name] . "=" . $hbPortBridge)
+    }
   }
-} } on-error={}
-:do { :foreach w in=[/interface wifi find] do={
+} do={
+  :if ([:typeof [:find $hbLegacyBridgeInspectionError "bad command name"]] != "nil") do={
+    :set hbHasLegacyWirelessMenu false
+    :log info "HotBando legacy wireless package is not installed; skipped its bridge preflight"
+  } else={
+    :set hbOperatorRadioBridgeConflict true
+    :set hbOperatorRadioBridgeConflictDetails ($hbOperatorRadioBridgeConflictDetails . " legacy wireless bridge inspection failed: " . $hbLegacyBridgeInspectionError)
+  }
+}
+:local hbHasWifiWirelessMenu true
+:onerror hbWifiBridgeInspectionError in={ :foreach w in=[/interface wifi find] do={
   :foreach p in=[/interface bridge port find where interface=$w] do={
-    :if ([/interface bridge port get $p bridge] != "bridge-hotbando") do={ :set hbOperatorRadioBridgeConflict true }
+    :if ([/interface bridge port get $p bridge] != "bridge-hotbando") do={
+      :set hbOperatorRadioBridgeConflict true
+      :set hbOperatorRadioBridgeConflictDetails ($hbOperatorRadioBridgeConflictDetails . " " . [/interface wifi get $w name] . "=" . [/interface bridge port get $p bridge])
+    }
   }
-} } on-error={}
-:if ($hbOperatorRadioBridgeConflict = true) do={ :error "A wireless interface is attached to an operator bridge; HotBando left it unchanged" }
+} do={
+  :if ([:typeof [:find $hbWifiBridgeInspectionError "bad command name"]] != "nil") do={
+    :set hbHasWifiWirelessMenu false
+    :log info "HotBando Wi-Fi package is not installed; skipped its bridge preflight"
+  } else={
+    :set hbOperatorRadioBridgeConflict true
+    :set hbOperatorRadioBridgeConflictDetails ($hbOperatorRadioBridgeConflictDetails . " wifi bridge inspection failed: " . $hbWifiBridgeInspectionError)
+  }
+}
+:if ($hbOperatorRadioBridgeConflict = true) do={ :error ("Wireless interface bridge ownership conflict:" . $hbOperatorRadioBridgeConflictDetails . "; existing bridge configuration was left unchanged") }
+:if ($hbHasLegacyWirelessMenu) do={ :foreach w in=[/interface wireless find] do={
+  :local hbRadioName [/interface wireless get $w name]
+  :local hbOwnedRadioPorts [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]
+  :if ([:len $hbOwnedRadioPorts] > 1) do={ :error ("Multiple HotBando bridge-port entries exist for radio " . $hbRadioName) }
+  :if ([:len $hbOwnedRadioPorts] = 1 and [/interface bridge port get $hbOwnedRadioPorts comment] != "HotBando wireless port") do={ :error ("Radio " . $hbRadioName . " is attached to bridge-hotbando by an unowned bridge-port entry; left unchanged") }
+} }
 :local hbForeignHotspotAddresses [/ip address find where interface="bridge-hotbando" and comment!="HotBando hotspot gateway"]
 :if ([:len $hbForeignHotspotAddresses] > 0) do={ :error "bridge-hotbando has an address not owned by HotBando; refusing to remove it" }
 :local hbExistingWireGuard [/interface wireguard find where name="wg-hotbando"]
@@ -739,6 +812,13 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbExistingServerPeer] > 1) do={ :error "Multiple HotBando server peers exist" }
 :local hbExistingRadius [/radius find where comment="HotBando FreeRADIUS"]
 :if ([:len $hbExistingRadius] > 1) do={ :error "Multiple HotBando RADIUS entries exist" }
+:local hbAppliedMarkerFiles [/file find where name="hotbando-config-applied.txt"]
+:if ([:len $hbAppliedMarkerFiles] > 1) do={ :error "Duplicate HotBando applied-config markers exist" }
+:if ([:len $hbAppliedMarkerFiles] = 1) do={
+  :local hbAppliedMarkerText [/file get $hbAppliedMarkerFiles contents as-string]
+  :local hbAppliedMarkerPosition [:find $hbAppliedMarkerText "# HOTBANDO-CONFIG-APPLIED-V1"]
+  :if (([:typeof $hbAppliedMarkerPosition] = "nil") or ($hbAppliedMarkerPosition != 0)) do={ :error "hotbando-config-applied.txt exists without verified HotBando ownership; left unchanged" }
+}
 :local hbForeignWatchdog [/system scheduler find where name="hotbando-watchdog" and comment!="HotBando watchdog"]
 :if ([:len $hbForeignWatchdog] > 0) do={ :error "hotbando-watchdog exists without verified HotBando ownership" }
 :local hbForeignHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment!="HotBando heartbeat v3"]
@@ -788,21 +868,46 @@ ${MIKROTIK_API_PASSWORD ? `:local hbApiGroup [/user group find where name="hotba
 
 # Legacy wireless package (wlan1, wlan2, ...) on RouterOS 7 devices
 # that still use it. RouterOS 6 is rejected above because it lacks WireGuard.
-:global hbRadioConfigurationErrors 0
-:do {
+:local hbRadioConfigurationErrors 0
+:if ($hbHasLegacyWirelessMenu) do={
   :foreach w in=[/interface wireless find] do={
-    :if ([:len [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]] = 0) do={ :do { /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)} }
-    :do { /interface wireless set $w ssid="${sanitize(ssid)}" mode=ap-bridge disabled=no } on-error={:set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)}
+    :local hbRadioName [/interface wireless get $w name]
+    :local hbRadioErrorCountBeforeSettings $hbRadioConfigurationErrors
+    :onerror hbRadioSettingsError in={ /interface wireless set $w ssid="${sanitize(ssid)}" mode=ap-bridge disabled=no } do={
+      :set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)
+      :log error ("HotBando radio " . $hbRadioName . " settings failed: " . $hbRadioSettingsError)
+    }
+    :local hbDefaultBridgePorts [/interface bridge port find where interface=$w and bridge="bridge" and comment="defconf"]
+    :if ([:len $hbDefaultBridgePorts] > 1) do={ :error ("Multiple default bridge-port entries exist for radio " . $hbRadioName . "; left unchanged") }
+    :if ($hbRadioConfigurationErrors = $hbRadioErrorCountBeforeSettings) do={
+      :local hbRadioBridgeMoveFailed false
+      :foreach hbDefaultBridgePort in=$hbDefaultBridgePorts do={
+        :onerror hbRadioBridgeMoveError in={ /interface bridge port set $hbDefaultBridgePort bridge="bridge-hotbando" comment="HotBando wireless port" } do={
+          :set hbRadioBridgeMoveFailed true
+          :set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)
+          :log error ("HotBando radio " . $hbRadioName . " could not be moved from the default bridge to bridge-hotbando: " . $hbRadioBridgeMoveError)
+        }
+      }
+      :if (!$hbRadioBridgeMoveFailed) do={
+        :local hbRadioBridgePorts [/interface bridge port find where interface=$w and bridge="bridge-hotbando"]
+        :if ([:len $hbRadioBridgePorts] = 0) do={
+          :onerror hbRadioBridgeAddError in={ /interface bridge port add bridge=bridge-hotbando interface=$w comment="HotBando wireless port" } do={
+            :set hbRadioConfigurationErrors ($hbRadioConfigurationErrors + 1)
+            :log error ("HotBando radio " . $hbRadioName . " could not be added to bridge-hotbando: " . $hbRadioBridgeAddError)
+          }
+        }
+      }
+    }
     :set wirelessCount ($wirelessCount + 1)
   }
-} on-error={}
+}
 
 ${wifiPackageSetup}
 
 :if ($wirelessCount = 0) do={
   :put "WARNING: no wireless radio found. Connect an AP to bridge-hotbando."
 }
-:if ($hbRadioConfigurationErrors > 0) do={ :error "One or more wireless radio settings failed; provisioning stopped before success" }
+:if ($hbRadioConfigurationErrors > 0) do={ :error ("HotBando radio provisioning failed for " . $hbRadioConfigurationErrors . " operation(s); inspect the preceding HotBando radio error log entries; setup did not complete") }
 
 :put ("WAN interface: " . $wanIface)
 :put ("Hotspot interface: " . $hotspotIface)
@@ -1033,8 +1138,6 @@ ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name
 #    Phones home hourly. The server can push updated config via the
 #    /api/zero-touch/provision endpoint when router settings change.
 # ----------------------------------------------------------------------------
-# Stop the approval poller — config is now applied
-:do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
 :global hbPollUrl ""
 
 # ----------------------------------------------------------------------------
@@ -1062,6 +1165,13 @@ ${HOTSPOT_ADMIN_PASSWORD ? `:local hbAdminUser [/ip hotspot user find where name
 :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
 :local hbHeartbeatCredential "${sanitize(credentials.heartbeatToken)}"
 :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("credential=" . [:convert $hbHeartbeatCredential to=url] . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={ :put "Configuration commands completed; server will mark online after a fresh WireGuard handshake." }
+
+# This marker prevents repeated full-config imports while the server waits for
+# a verified WireGuard handshake. The poller removes itself only after the
+# server returns HOTBANDO-CONFIGURED-V1. If any required step above fails, this
+# marker is never written and the next poll retries the idempotent package.
+:do { /file remove [find name="hotbando-config-applied.txt"] } on-error={}
+/file add name="hotbando-config-applied.txt" contents="# HOTBANDO-CONFIG-APPLIED-V1"
 
 :put "============================================="
 :put "HotBando configuration script reached its final step. Online status awaits server handshake verification."

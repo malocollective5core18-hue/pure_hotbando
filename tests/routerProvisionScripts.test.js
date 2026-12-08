@@ -168,6 +168,13 @@ describe('generateWaitScript secure pending state', () => {
         expect(script).not.toContain('HotBando approved config import failed"');
         expect(script).not.toContain('HotBando heartbeat failed"');
     });
+
+    test('retains retry polling after configuration delivery until server confirms the WireGuard handshake', () => {
+        expect(script).toContain('# HOTBANDO-CONFIGURED-V1');
+        expect(script).toContain('HotBando provisioning confirmed by server; retry poller stopped');
+        expect(script).toContain('# HOTBANDO-CONFIG-APPLIED-V1');
+        expect(script).toContain('HotBando configuration already applied; waiting for server handshake verification');
+    });
 });
 
 describe('generateProvisionScript secret handling', () => {
@@ -237,6 +244,18 @@ describe('generateProvisionScript secret handling', () => {
             }
         });
         expect(rb2011Script).toContain('/interface wireless set $w ssid="HotBando-Free-WiFi"');
+        expect(rb2011Script).toContain('bridge="bridge" and comment="defconf"');
+        expect(rb2011Script).toContain('/interface bridge port set $hbDefaultBridgePort bridge="bridge-hotbando" comment="HotBando wireless port"');
+        expect(rb2011Script).not.toContain('/interface bridge port remove $hbDefaultBridgePort');
+        expect(rb2011Script).toContain('could not be moved from the default bridge to bridge-hotbando: " . $hbRadioBridgeMoveError');
+        expect(rb2011Script).toContain('settings failed: " . $hbRadioSettingsError');
+        expect(rb2011Script).toContain('HotBando Wi-Fi package is not installed; skipped its bridge preflight');
+        expect(rb2011Script).toContain('if ($hbRadioConfigurationErrors = $hbRadioErrorCountBeforeSettings) do={');
+        expect(rb2011Script.indexOf('settings failed: " . $hbRadioSettingsError')).toBeLessThan(
+            rb2011Script.indexOf('could not be moved from the default bridge to bridge-hotbando')
+        );
+        expect(rb2011Script).toContain(':local hbRadioBridgeMoveFailed false');
+        expect(rb2011Script).toContain('if (!$hbRadioBridgeMoveFailed) do={');
         expect(rb2011Script).not.toContain('/interface wifi set');
         expect(rb2011Script).not.toContain('configuration.ssid=');
         expect(rb2011Script).toContain('/ip hotspot profile add name="hotbando-profile"');
@@ -258,16 +277,26 @@ describe('generateProvisionScript secret handling', () => {
         const firstMutation = script.indexOf('/system identity set');
         expect(preflight).toBeGreaterThan(-1);
         expect(firstMutation).toBeGreaterThan(preflight);
-        expect(script).toContain('wireless interface is attached to an operator bridge');
+        expect(script).toContain('Wireless interface bridge ownership conflict:');
+        expect(script).toContain('legacy wireless bridge inspection failed: " . $hbLegacyBridgeInspectionError');
+        expect(script).toContain('wifi bridge inspection failed: " . $hbWifiBridgeInspectionError');
+        expect(script).toContain('[:find $hbLegacyBridgeInspectionError "bad command name"]');
+        expect(script).toContain('[:find $hbWifiBridgeInspectionError "bad command name"]');
+        expect(script).toContain('HotBando legacy wireless package is not installed; skipped its bridge preflight');
+        expect(script).toContain('HotBando Wi-Fi package is not installed; skipped its bridge preflight');
+        expect(script).toContain('HotBando Wi-Fi radio enumeration failed: " . $hbWifiRadioEnumerationError');
         expect(script).toContain('bridge-hotbando has an address not owned by HotBando');
         expect(script).toContain('hotbando-pool exists without verified HotBando ownership');
     });
 
     test('does not detach customer bridge ports or broadly remove router resources', () => {
         expect(script).not.toContain('/interface bridge port remove [find interface=$w]');
+        expect(script).toContain('only when its bridge-port comment is exactly "defconf"');
+        expect(script).toContain('Ethernet/LAN\n# ports remain in place');
         expect(script).not.toContain('/ip address remove [find interface=$hotspotIface]');
         expect(script).not.toContain('/ip dhcp-server remove [find interface=$hotspotIface');
         expect(script).toContain('comment="HotBando wireless port"');
+        expect(script).not.toContain('/interface bridge port remove $hbDefaultBridgePort');
         expect(script).toContain('comment="HotBando hotspot gateway"');
         expect(script).toContain('hotbando-profile is shared with another hotspot server');
         expect(script).toContain('hotbando-pool is shared with another DHCP server');
@@ -340,6 +369,9 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('&setup_complete=1');
         expect(script).toContain('server will mark online after a fresh WireGuard handshake');
         expect(script).not.toContain('HotBando router provisioned successfully!');
+        expect(script).toContain('/file add name="hotbando-config-applied.txt" contents="# HOTBANDO-CONFIG-APPLIED-V1"');
+        expect(script).not.toContain('/system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"]');
+        expect(script.indexOf('HotBando radio provisioning failed')).toBeLessThan(script.indexOf('hotbando-config-applied.txt" contents='));
     });
 
     test('escapes RouterOS variable interpolation and rejects control characters', () => {
