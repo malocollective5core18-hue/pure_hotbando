@@ -180,6 +180,39 @@ describe('independent RouterOS enrollment steps', () => {
             else process.env.GIT_COMMIT = previousGitCommit;
         }
     });
+
+    test('RouterOS 7.19 package stays below the safe file-contents limit without changing command line numbers', () => {
+        const previousCommit = process.env.RENDER_GIT_COMMIT;
+        process.env.RENDER_GIT_COMMIT = '3b9aef2566dabb559087fab971d6348d1bb5521b';
+        try {
+            const source = routerProvision.generateProvisionScript({
+                router: { router_name: 'MikroTik', model: 'RB2011UiAS-2HnD', ssid: 'HotBando-Free-WiFi' },
+                routerID: 'HB-50497DCD791C7089FD6C7A6FA2AA965239E04DCF', assignedIp: '10.77.0.3',
+                credentials: { heartbeatToken: 'h'.repeat(43), pollToken: 'p'.repeat(43), configMacKey: 'c'.repeat(64) },
+                wireguard: { routerPublicKey: 'LKEifI/SyNGxU+GLUm0ArJlcsSTHHqTcAp9SxnYU0yA=', routerPrivateKey: 'x'.repeat(44), serverPublicKey: 'y'.repeat(44), presharedKey: 'z'.repeat(44) }
+            });
+            const pkg = routerProvision.createProvisioningPackage(source);
+            expect(pkg.payloadBytes).toBeLessThan(58000);
+            expect(pkg.body.split('\n')).toHaveLength(source.split('\n').length + 4);
+            expect(pkg.body).not.toContain('# Radio bridge migration is deliberately delayed');
+            expect(pkg.body).toContain('Radio migration blocked: UDP DNS redirect is not ready');
+            expect(pkg.body).toContain('HB_CONFIG_TRACE');
+        } finally {
+            if (previousCommit === undefined) delete process.env.RENDER_GIT_COMMIT;
+            else process.env.RENDER_GIT_COMMIT = previousCommit;
+        }
+    });
+
+    test('rejects payloads that cannot be safely inspected on RouterOS 7.19', () => {
+        const previousCommit = process.env.RENDER_GIT_COMMIT;
+        process.env.RENDER_GIT_COMMIT = '3b9aef2566dabb559087fab971d6348d1bb5521b';
+        try {
+            expect(() => routerProvision.createProvisioningPackage('x'.repeat(58000))).toThrow(/safe \/file get limit/);
+        } finally {
+            if (previousCommit === undefined) delete process.env.RENDER_GIT_COMMIT;
+            else process.env.RENDER_GIT_COMMIT = previousCommit;
+        }
+    });
 });
 
 describe('generateWaitScript secure pending state', () => {
@@ -197,6 +230,15 @@ describe('generateWaitScript secure pending state', () => {
         expect(script).not.toContain('HotBando-Provisioning-v1');
         expect(script).not.toContain('configMacKey');
         expect(script).not.toContain('hbPackage [/file get');
+        expect(script).toContain('idle-timeout=30s');
+        expect(script).not.toContain('hbConfigFetchAttrs');
+        expect(script).toContain('HotBando status ERROR bytes=');
+        expect(script).toContain('HotBando package response bytes=');
+        expect(script).toContain('HotBando package state changed to PENDING');
+        expect(script).toContain('HotBando package ERROR bytes=');
+        expect(script).toContain('HotBando package state changed to CONFIGURED');
+        expect(script).toContain('[:find $hbStatus "\\n"');
+        expect(script).not.toContain('[:find $hbStatus "\n"');
     });
 
     test('refuses unrelated or duplicate named schedulers and never imports a pending marker', () => {
@@ -210,9 +252,11 @@ describe('generateWaitScript secure pending state', () => {
 
     test('logs RouterOS fetch, package, import, and heartbeat failures with actionable details', () => {
         expect(script).toContain(':onerror hbStatusError in={');
-        expect(script).toContain('"HotBando poll status request failed: " . $hbStatusError');
+        expect(script).toContain('HotBando status fetch failed: ');
         expect(script).toContain(':onerror hbConfigFetchError in={');
-        expect(script).toContain('"HotBando configuration download failed: " . $hbConfigFetchError');
+        expect(script).toContain('HotBando package fetch failed: ');
+        expect(script).not.toContain('hbStatusAttrs');
+        expect(script).not.toContain('hbConfigFetchAttrs');
         expect(script).toContain('[:find $hbPackageText "# HOTBANDO-PROVISION-V1"]');
         expect(script).toContain(':onerror hbImportError in={ /import file-name=$hbPackageFile }');
         expect(script).toContain('"HotBando approved config import failed: " . $hbImportError');

@@ -129,7 +129,9 @@ describe('owner-issued zero-touch enrollment API', () => {
         const pending = await https(request(app).post('/api/zero-touch/provision/status'))
             .send({ router_id: ROUTER_ID, credential: SECRET });
         expect(pending.status).toBe(200);
-        expect(pending.text).toContain('# HOTBANDO-PENDING-V1');
+        expect(pending.headers['x-hotbando-outcome']).toBe('error');
+        expect(pending.text).toContain('# HOTBANDO-ERROR-V1');
+        expect(pending.text).toContain('error_code=WG_HOST_UNAVAILABLE');
         expect(pending.text).not.toContain('# HOTBANDO-PROVISION-READY-V1');
         expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, { requestId: 'test-router-request-id' });
         expect(db.execute).toHaveBeenCalledWith(
@@ -219,7 +221,9 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(get.status).toBe(405);
         const query = await https(request(app).post(`/api/zero-touch/provision?credential=${SECRET}`))
             .send({ router_id: ROUTER_ID });
-        expect(query.status).toBe(400);
+        expect(query.status).toBe(200);
+        expect(query.headers['x-hotbando-outcome']).toBe('error');
+        expect(query.text).toContain('# HOTBANDO-ERROR-V1');
         const ok = await https(request(app).post('/api/zero-touch/provision'))
             .send({ router_id: ROUTER_ID, credential: SECRET });
         expect(ok.status).toBe(200);

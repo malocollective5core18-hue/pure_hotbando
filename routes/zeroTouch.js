@@ -260,8 +260,10 @@ function sendRouterError(req, res, operation, error, options = {}) {
     if (requestId) res.set('X-Request-ID', requestId);
     if (options.routerProtocol === true) {
         res.set('X-HotBando-Outcome', 'error');
+        const hostErrorId = error.errorId || 'unavailable';
+        const hostRequestId = error.requestId || 'unavailable';
         return res.status(200).type('text/plain').send(
-            `# HOTBANDO-ERROR-V1\nerror_id=${errorId}\nerror_code=${errorCode}\nrequest_id=${requestId || 'unavailable'}\nmessage=${options.safeMessage || 'Preparation could not be verified'}\n`
+            `# HOTBANDO-ERROR-V1\nerror_id=${errorId}\nerror_code=${errorCode}\nrequest_id=${requestId || 'unavailable'}\nhost_error_id=${hostErrorId}\nhost_request_id=${hostRequestId}\nmessage=${options.safeMessage || 'Preparation could not be verified'}\n`
         );
     }
     return res.status(status).json({
@@ -276,23 +278,44 @@ function sendRouterError(req, res, operation, error, options = {}) {
 const enrollRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 60 });
 const routerApiRateLimit = rateLimit({ windowMs: 60 * 1000, max: 60 });
 
-function authRouterScope(scope) {
+function authRouterScope(scope, { routerProtocol = false } = {}) {
     return async (req, res, next) => {
-        if (!req.secure) return res.status(426).json({ success: false, message: 'HTTPS is required' });
+        if (!req.secure) {
+            if (routerProtocol) return sendRouterError(req, res, 'Router authentication rejected', new Error('HTTPS is required'), {
+                routerProtocol: true, status: 426, errorCode: 'HB_ROUTER_HTTPS_REQUIRED', safeMessage: 'HTTPS is required'
+            });
+            return res.status(426).json({ success: false, message: 'HTTPS is required' });
+        }
         if (req.query?.credential || req.query?.secret) {
+            if (routerProtocol) return sendRouterError(req, res, 'Router authentication rejected', new Error('Credentials are accepted only in POST bodies'), {
+                routerProtocol: true, status: 400, errorCode: 'HB_ROUTER_CREDENTIAL_LOCATION_REJECTED', safeMessage: 'Credentials must be sent in the POST body'
+            });
             return res.status(400).json({ success: false, message: 'Credentials are accepted only in POST bodies' });
         }
         const routerID = req.body?.router_id || req.params.routerID;
         const token = req.body?.credential;
-        if (!routerID || !token) return res.status(401).json({ success: false, message: 'Router authentication failed' });
+        if (!routerID || !token) {
+            if (routerProtocol) return sendRouterError(req, res, 'Router authentication rejected', new Error('Router authentication failed'), {
+                routerProtocol: true, status: 401, level: 'warn', errorCode: 'HB_ROUTER_AUTH_REJECTED', safeMessage: 'Router authentication failed'
+            });
+            return res.status(401).json({ success: false, message: 'Router authentication failed' });
+        }
         try {
             const credential = await findRouterCredential(routerID, scope, String(token));
-            if (!credential) return res.status(401).json({ success: false, message: 'Router authentication failed' });
+            if (!credential) {
+                if (routerProtocol) return sendRouterError(req, res, 'Router authentication rejected', new Error('Router authentication failed'), {
+                    routerProtocol: true, status: 401, level: 'warn', errorCode: 'HB_ROUTER_AUTH_REJECTED', safeMessage: 'Router authentication failed'
+                });
+                return res.status(401).json({ success: false, message: 'Router authentication failed' });
+            }
             req.routerAuth = credential;
             req.routerID = routerID;
             next();
         } catch (error) {
             logger.error('Router credential validation failed', { routerID, scope, message: error.message });
+            if (routerProtocol) return sendRouterError(req, res, 'Router authentication check failed', error, {
+                routerProtocol: true, status: 503, errorCode: 'HB_ROUTER_AUTH_UNAVAILABLE', safeMessage: 'Router authentication is temporarily unavailable'
+            });
             res.status(503).json({ success: false, message: 'Router authentication temporarily unavailable' });
         }
     };
@@ -438,7 +461,9 @@ async function serveProvisioningStatus(req, res) {
     try {
         const [rows] = await db.execute('SELECT setup_status FROM mikrotiks WHERE router_id = ?', [req.routerID]);
         let setupStatus = rows[0]?.setup_status;
-        if (!setupStatus) return res.status(404).json({ success: false, message: 'Router not found' });
+        if (!setupStatus) return sendRouterError(req, res, 'Router provisioning status lookup failed', new Error('Router not found'), {
+            routerProtocol: true, status: 404, errorCode: 'HB_ROUTER_NOT_FOUND', safeMessage: 'Router was not found'
+        });
         await db.execute('UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [req.routerID]);
         if (setupStatus === 'pending') {
             try {
@@ -447,35 +472,39 @@ async function serveProvisioningStatus(req, res) {
             } catch (error) {
                 // Keep the router pending. The next authenticated poll retries;
                 // never send a ready marker before host confirmation.
-                logger.warn('Automatic router provisioning retry deferred', {
-                    requestId: req.requestId || null,
-                    routerID: req.routerID,
+                return sendRouterError(req, res, 'Automatic router provisioning retry deferred', error, {
+                    routerProtocol: true,
+                    status: 503,
+                    level: 'warn',
                     errorCode: error.code || 'WG_HOST_PROVISIONING_FAILED',
-                    errorId: error.errorId || null,
-                    operation: error.operation || null,
-                    failedStage: error.stage || null,
-                    timestamp: error.timestamp || null,
-                    diagnostic: error.diagnostic || null,
-                    message: error.message
+                    safeMessage: 'Host peer provisioning is not ready; the router will retry'
                 });
             }
         }
-        const marker = setupStatus === 'pending'
+        const state = setupStatus === 'pending' ? 'PENDING'
+            : setupStatus === 'configuring' ? 'PROVISION'
+                : setupStatus === 'configured' ? 'CONFIGURED' : 'ERROR';
+        if (state === 'ERROR') return sendRouterError(req, res, 'Router provisioning status is invalid', new Error(`Unsupported router setup state: ${setupStatus}`), {
+            routerProtocol: true, status: 409, errorCode: 'HB_ROUTER_STATE_INVALID', safeMessage: 'Router state is not ready for provisioning'
+        });
+        const marker = state === 'PENDING'
             ? '# HOTBANDO-PENDING-V1\n'
-            : setupStatus === 'configuring'
+            : state === 'PROVISION'
                 ? '# HOTBANDO-PROVISION-READY-V1\n'
-                : setupStatus === 'configured'
-                    ? '# HOTBANDO-CONFIGURED-V1\n'
-                    : '# HOTBANDO-NOT-READY-V1\n';
+                : '# HOTBANDO-CONFIGURED-V1\n';
         res.set('Cache-Control', 'no-store, private').set('Content-Type', 'text/plain; charset=utf-8')
-            .set('X-HotBando-Status', setupStatus).send(marker);
+            .set('X-HotBando-Status', setupStatus)
+            .set('X-HotBando-Outcome', state.toLowerCase())
+            .set('X-Request-ID', req.requestId || '')
+            .send(marker);
     } catch (error) {
         return sendRouterError(req, res, 'Router provisioning status check failed', error, {
+            routerProtocol: true,
             safeMessage: 'Router provisioning status could not be checked'
         });
     }
 }
-router.post('/provision/status', routerApiRateLimit, authRouterScope('poll'), serveProvisioningStatus);
+router.post('/provision/status', routerApiRateLimit, authRouterScope('poll', { routerProtocol: true }), serveProvisioningStatus);
 
 // ── POST /provision — per-router poll credential, body only ──
 async function serveScript(req, res) {
@@ -496,11 +525,23 @@ async function serveScript(req, res) {
         res.set('Content-Type', 'text/plain; charset=utf-8');
         res.set('X-HotBando-Router-ID', routerID);
         res.set('X-HotBando-Status', result.status || (result.pending ? 'pending' : 'configuring'));
+        res.set('X-Request-ID', req.requestId || '');
+        if (result.status === 'configured') {
+            res.set('X-HotBando-Outcome', 'configured');
+            res.send('# HOTBANDO-CONFIGURED-V1\n');
+            return;
+        }
+        if (result.pending) {
+            res.set('X-HotBando-Outcome', 'pending');
+            res.send('# HOTBANDO-PENDING-V1\n');
+            return;
+        }
         if (!result.pending) {
             const pkg = createProvisioningPackage(result.script);
             res.set('X-HotBando-Source-Commit', pkg.sourceCommit);
             res.set('X-HotBando-Package-ID', pkg.packageId);
             res.set('X-HotBando-Payload-SHA256', pkg.payloadSha256);
+            res.set('X-HotBando-Outcome', 'provision');
             logger.info('Provisioning script delivered to router', {
                 requestId: req.requestId || null,
                 routerID,
@@ -515,11 +556,13 @@ async function serveScript(req, res) {
         res.send('# HOTBANDO-PENDING-V1\n');
     } catch (error) {
         return sendRouterError(req, res, 'Router configuration delivery failed', error, {
+            routerProtocol: true,
+            errorCode: error.code || 'HB_ROUTER_CONFIGURATION_DELIVERY_FAILED',
             safeMessage: 'Router configuration could not be delivered'
         });
     }
 }
-router.post('/provision', routerApiRateLimit, authRouterScope('poll'), serveScript);
+router.post('/provision', routerApiRateLimit, authRouterScope('poll', { routerProtocol: true }), serveScript);
 router.get('/provision/:routerID', (_req, res) => res.status(405).set('Allow', 'POST').json({ success: false, message: 'POST with a router-scoped credential is required' }));
 
 // ── POST /repair-script — one-time repair script download ──

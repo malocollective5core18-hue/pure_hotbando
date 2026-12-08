@@ -469,22 +469,70 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
   :do { /file remove [find name=$hbPackageFile] } on-error={}
   :local hbStatusFailed false
   :onerror hbStatusError in={
-    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision/status" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbStatusFile mode=https check-certificate=yes
+    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision/status" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbStatusFile mode=https check-certificate=yes idle-timeout=30s
   } do={
     :set hbStatusFailed true
-    :log warning ("HotBando poll status request failed: " . $hbStatusError)
+    :log warning ("HotBando status fetch failed: " . $hbStatusError)
   }
   :if (!$hbStatusFailed) do={
+    :local hbStatusSize 0
+    :do { :set hbStatusSize [/file get [/file find name=$hbStatusFile] size] } on-error={ :set hbStatusSize 0 }
     :local hbStatus [/file get [/file find name=$hbStatusFile] contents as-string]
+    :local hbPendingPosition [:find $hbStatus "# HOTBANDO-PENDING-V1"]
+    :local hbErrorPosition [:find $hbStatus "# HOTBANDO-ERROR-V1"]
     :local hbConfiguredPosition [:find $hbStatus "# HOTBANDO-CONFIGURED-V1"]
     :local hbReadyPosition [:find $hbStatus "# HOTBANDO-PROVISION-READY-V1"]
+    :local hbStatusHandled false
     :if (([:typeof $hbConfiguredPosition] != "nil") and ($hbConfiguredPosition = 0)) do={
+      :set hbStatusHandled true
       # Stop polling only after the server has verified a fresh WireGuard
       # handshake and confirmed configured state.
       :do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
       :do { /file remove [find name="hotbando-config-applied.txt"] } on-error={}
       :log info "HotBando provisioning confirmed by server; retry poller stopped"
-    } else={ :if (([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) do={
+    }
+    :if (!$hbStatusHandled and ([:typeof $hbErrorPosition] != "nil") and ($hbErrorPosition = 0)) do={
+      :set hbStatusHandled true
+      :local hbErrorIdPosition [:find $hbStatus "error_id="]
+      :local hbRequestIdPosition [:find $hbStatus "request_id="]
+      :local hbHostErrorIdPosition [:find $hbStatus "host_error_id="]
+      :local hbHostRequestIdPosition [:find $hbStatus "host_request_id="]
+      :local hbErrorId "unavailable"
+      :local hbRequestId "unavailable"
+      :local hbHostErrorId "unavailable"
+      :local hbHostRequestId "unavailable"
+      :if ([:typeof $hbErrorIdPosition] != "nil") do={
+        :local hbErrorIdStart ($hbErrorIdPosition + 9)
+        :local hbErrorIdEnd [:find $hbStatus "\\n" $hbErrorIdStart]
+        :if ([:typeof $hbErrorIdEnd] != "nil") do={ :set hbErrorId [:pick $hbStatus $hbErrorIdStart $hbErrorIdEnd] }
+      }
+      :if ([:typeof $hbRequestIdPosition] != "nil") do={
+        :local hbRequestIdStart ($hbRequestIdPosition + 11)
+        :local hbRequestIdEnd [:find $hbStatus "\\n" $hbRequestIdStart]
+        :if ([:typeof $hbRequestIdEnd] != "nil") do={ :set hbRequestId [:pick $hbStatus $hbRequestIdStart $hbRequestIdEnd] }
+      }
+      :if ([:typeof $hbHostErrorIdPosition] != "nil") do={
+        :local hbHostErrorIdStart ($hbHostErrorIdPosition + 14)
+        :local hbHostErrorIdEnd [:find $hbStatus "\\n" $hbHostErrorIdStart]
+        :if ([:typeof $hbHostErrorIdEnd] != "nil") do={ :set hbHostErrorId [:pick $hbStatus $hbHostErrorIdStart $hbHostErrorIdEnd] }
+      }
+      :if ([:typeof $hbHostRequestIdPosition] != "nil") do={
+        :local hbHostRequestIdStart ($hbHostRequestIdPosition + 16)
+        :local hbHostRequestIdEnd [:find $hbStatus "\\n" $hbHostRequestIdStart]
+        :if ([:typeof $hbHostRequestIdEnd] != "nil") do={ :set hbHostRequestId [:pick $hbStatus $hbHostRequestIdStart $hbHostRequestIdEnd] }
+      }
+      :log error ("HotBando status ERROR bytes=" . $hbStatusSize . " error_id=" . $hbErrorId . " request_id=" . $hbRequestId . " host_error_id=" . $hbHostErrorId . " host_request_id=" . $hbHostRequestId)
+    }
+    :if (!$hbStatusHandled and ([:typeof $hbPendingPosition] != "nil") and ($hbPendingPosition = 0)) do={
+      :set hbStatusHandled true
+      :log info ("HotBando status PENDING bytes=" . $hbStatusSize . "; next poll will retry")
+    }
+    :if (!$hbStatusHandled and ([:typeof $hbReadyPosition] = "nil" or $hbReadyPosition != 0)) do={
+      :set hbStatusHandled true
+      :log error ("HotBando status response rejected: unknown first-line marker bytes=" . $hbStatusSize)
+    }
+    :if (!$hbStatusHandled and ([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) do={
+      :set hbStatusHandled true
       :local hbAppliedMarkerFiles [/file find where name="hotbando-config-applied.txt"]
       :local hbConfigAlreadyApplied false
       :if ([:len $hbAppliedMarkerFiles] = 1) do={
@@ -495,10 +543,10 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
       :if (!$hbConfigAlreadyApplied) do={
       :local hbConfigFetchFailed false
       :onerror hbConfigFetchError in={
-        /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbPackageFile mode=https check-certificate=yes
+        /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbPackageFile mode=https check-certificate=yes idle-timeout=30s
       } do={
         :set hbConfigFetchFailed true
-        :log error ("HotBando configuration download failed: " . $hbConfigFetchError)
+        :log error ("HotBando package fetch failed: " . $hbConfigFetchError)
       }
       :if (!$hbConfigFetchFailed) do={
         :local hbPackageSize 0
@@ -506,15 +554,70 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
         :if ($hbPackageSize > 300) do={
           :local hbPackageText [/file get [/file find name=$hbPackageFile] contents as-string]
           :local hbPackageMarkerPosition [:find $hbPackageText "# HOTBANDO-PROVISION-V1"]
+          :local hbPendingPackagePosition [:find $hbPackageText "# HOTBANDO-PENDING-V1"]
+          :local hbErrorPackagePosition [:find $hbPackageText "# HOTBANDO-ERROR-V1"]
+          :local hbConfiguredPackagePosition [:find $hbPackageText "# HOTBANDO-CONFIGURED-V1"]
+          :log info ("HotBando package response bytes=" . $hbPackageSize . " provision_marker=" . $hbPackageMarkerPosition . " pending_marker=" . $hbPendingPackagePosition . " error_marker=" . $hbErrorPackagePosition . " configured_marker=" . $hbConfiguredPackagePosition)
+          :local hbPackageHandled false
           :if (([:typeof $hbPackageMarkerPosition] != "nil") and ($hbPackageMarkerPosition = 0)) do={
+            :set hbPackageHandled true
+            :local hbPackageIdPosition [:find $hbPackageText "# HOTBANDO-PACKAGE-ID: "]
+            :local hbPackageId "unavailable"
+            :if ([:typeof $hbPackageIdPosition] != "nil") do={
+              :local hbPackageIdStart ($hbPackageIdPosition + 23)
+              :local hbPackageIdEnd [:find $hbPackageText "\\n" $hbPackageIdStart]
+              :if ([:typeof $hbPackageIdEnd] != "nil") do={ :set hbPackageId [:pick $hbPackageText $hbPackageIdStart $hbPackageIdEnd] }
+            }
+            :log info ("HB_CONFIG_TRACE package_id=" . $hbPackageId . " package_bytes=" . $hbPackageSize)
             :onerror hbImportError in={ /import file-name=$hbPackageFile } do={
               # RouterOS returns a parser/runtime message with line/column when
               # available. Do not log the package or credential values.
               :log error ("HotBando approved config import failed: " . $hbImportError)
             }
-          } else={
-            :log error "HotBando configuration response rejected: package marker missing"
           }
+          :if (!$hbPackageHandled and ([:typeof $hbPendingPackagePosition] != "nil") and ($hbPendingPackagePosition = 0)) do={
+            :set hbPackageHandled true
+            :log info ("HotBando package state changed to PENDING bytes=" . $hbPackageSize . "; no import performed")
+          }
+          :if (!$hbPackageHandled and ([:typeof $hbConfiguredPackagePosition] != "nil") and ($hbConfiguredPackagePosition = 0)) do={
+            :set hbPackageHandled true
+            :do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
+            :do { /file remove [find name="hotbando-config-applied.txt"] } on-error={}
+            :log info ("HotBando package state changed to CONFIGURED bytes=" . $hbPackageSize . "; retry poller stopped")
+          }
+          :if (!$hbPackageHandled and ([:typeof $hbErrorPackagePosition] != "nil") and ($hbErrorPackagePosition = 0)) do={
+            :set hbPackageHandled true
+            :local hbPackageErrorIdPosition [:find $hbPackageText "error_id="]
+            :local hbPackageRequestIdPosition [:find $hbPackageText "request_id="]
+            :local hbPackageHostErrorIdPosition [:find $hbPackageText "host_error_id="]
+            :local hbPackageHostRequestIdPosition [:find $hbPackageText "host_request_id="]
+            :local hbPackageErrorId "unavailable"
+            :local hbPackageRequestId "unavailable"
+            :local hbPackageHostErrorId "unavailable"
+            :local hbPackageHostRequestId "unavailable"
+            :if ([:typeof $hbPackageErrorIdPosition] != "nil") do={
+              :local hbPackageErrorIdStart ($hbPackageErrorIdPosition + 9)
+              :local hbPackageErrorIdEnd [:find $hbPackageText "\\n" $hbPackageErrorIdStart]
+              :if ([:typeof $hbPackageErrorIdEnd] != "nil") do={ :set hbPackageErrorId [:pick $hbPackageText $hbPackageErrorIdStart $hbPackageErrorIdEnd] }
+            }
+            :if ([:typeof $hbPackageRequestIdPosition] != "nil") do={
+              :local hbPackageRequestIdStart ($hbPackageRequestIdPosition + 11)
+              :local hbPackageRequestIdEnd [:find $hbPackageText "\\n" $hbPackageRequestIdStart]
+              :if ([:typeof $hbPackageRequestIdEnd] != "nil") do={ :set hbPackageRequestId [:pick $hbPackageText $hbPackageRequestIdStart $hbPackageRequestIdEnd] }
+            }
+            :if ([:typeof $hbPackageHostErrorIdPosition] != "nil") do={
+              :local hbPackageHostErrorIdStart ($hbPackageHostErrorIdPosition + 14)
+              :local hbPackageHostErrorIdEnd [:find $hbPackageText "\\n" $hbPackageHostErrorIdStart]
+              :if ([:typeof $hbPackageHostErrorIdEnd] != "nil") do={ :set hbPackageHostErrorId [:pick $hbPackageText $hbPackageHostErrorIdStart $hbPackageHostErrorIdEnd] }
+            }
+            :if ([:typeof $hbPackageHostRequestIdPosition] != "nil") do={
+              :local hbPackageHostRequestIdStart ($hbPackageHostRequestIdPosition + 16)
+              :local hbPackageHostRequestIdEnd [:find $hbPackageText "\\n" $hbPackageHostRequestIdStart]
+              :if ([:typeof $hbPackageHostRequestIdEnd] != "nil") do={ :set hbPackageHostRequestId [:pick $hbPackageText $hbPackageHostRequestIdStart $hbPackageHostRequestIdEnd] }
+            }
+            :log error ("HotBando package ERROR bytes=" . $hbPackageSize . " error_id=" . $hbPackageErrorId . " request_id=" . $hbPackageRequestId . " host_error_id=" . $hbPackageHostErrorId . " host_request_id=" . $hbPackageHostRequestId)
+          }
+          :if (!$hbPackageHandled) do={ :log error ("HotBando configuration response rejected: unknown first-line marker bytes=" . $hbPackageSize) }
         } else={
           :log error ("HotBando configuration response rejected: package is missing or too small; bytes=" . $hbPackageSize)
         }
@@ -1516,15 +1619,26 @@ function createProvisioningPackage(payload) {
     const sourceCommit = getProvisioningSourceCommit();
     if (!sourceCommit) throw new Error('Provisioning source commit is unavailable; refusing to deliver an untraceable package');
     const packageId = crypto.randomUUID();
+    // RouterOS 7.19 can fetch files larger than this, but /file get contents
+    // cannot read files at/above 60 KiB. Preserve every line number while
+    // removing standalone RSC comments, which have no execution effect.
+    const compactPayload = payload.split(/\r?\n/).map((line) => /^\s*#/.test(line) ? '' : line).join('\n');
     const body = [
         '# HOTBANDO-PROVISION-V1',
         `# HOTBANDO-SOURCE-COMMIT: ${sourceCommit}`,
         `# HOTBANDO-PACKAGE-ID: ${packageId}`,
         `:log info "HB_CONFIG_TRACE source_commit=${sourceCommit} package_id=${packageId}"`,
-        payload
+        compactPayload
     ].join('\n');
+    const payloadBytes = Buffer.byteLength(body, 'utf8');
+    if (payloadBytes >= 58000) {
+        const error = new Error(`RouterOS provisioning package exceeds the safe /file get limit (${payloadBytes} bytes; maximum 57999)`);
+        error.code = 'HB_PROVISION_PACKAGE_TOO_LARGE';
+        error.payloadBytes = payloadBytes;
+        throw error;
+    }
     const payloadSha256 = crypto.createHash('sha256').update(body, 'utf8').digest('hex');
-    return { body, sourceCommit, packageId, payloadSha256, payloadBytes: Buffer.byteLength(body, 'utf8') };
+    return { body, sourceCommit, packageId, payloadSha256, payloadBytes };
 }
 
 function getProvisioningSourceCommit() {
