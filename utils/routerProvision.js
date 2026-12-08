@@ -1255,7 +1255,7 @@ ${wifiPackageSetup}
 /ip firewall nat add chain=dstnat protocol=udp dst-port=53 in-interface=$hotspotIface action=redirect to-ports=53 comment="HotBando dns"
 /ip firewall nat add chain=dstnat protocol=tcp dst-port=53 in-interface=$hotspotIface action=redirect to-ports=53 comment="HotBando dns"
 :log info "HB_PROVISION_REMOVE filter HotBando-DNS"
-/ip firewall filter remove [find comment="HotBando DNS"]
+/ip firewall filter remove [find comment="HotBando DNS" and dynamic=no]
 /ip firewall filter add chain=input protocol=udp dst-port=53 in-interface=$hotspotIface action=accept place-before=0 comment="HotBando DNS"
 /ip firewall filter add chain=input protocol=tcp dst-port=53 in-interface=$hotspotIface action=accept place-before=0 comment="HotBando DNS"
 

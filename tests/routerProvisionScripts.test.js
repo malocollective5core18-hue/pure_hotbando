@@ -318,6 +318,11 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('hotbando-pool is shared with another DHCP server');
     });
 
+    test('firewall cleanup preserves dynamic HotBando DNS rules', () => {
+        expect(script).toContain('/ip firewall filter remove [find comment=\"HotBando DNS\" and dynamic=no]');
+        expect(script).not.toContain('/ip firewall filter remove [find comment=\"HotBando DNS\"]');
+    });
+
     test('emits non-secret markers before cleanup steps for field diagnosis', () => {
         expect(script).toContain('HB_PROVISION_DIAG cleanup-trace-v1');
         expect(script).toContain(':log info "HB_PROVISION_REMOVE dns-static HotBando-captive"');
