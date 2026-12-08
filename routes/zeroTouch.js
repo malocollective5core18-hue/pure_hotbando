@@ -20,7 +20,7 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { registerRouter, connectRouter, provisionRouter, createProvisioningPackage } = require('../utils/routerProvision');
+const { registerRouter, provisionRouter, createProvisioningPackage } = require('../utils/routerProvision');
 const { httpStatusForIdentityError, isRouterIdentityError, normalizeSerial } = require('../utils/routerIdentity');
 const { findRouterCredential } = require('../services/routerCredentials');
 const enrollmentSessions = require('../services/routerProvisioningSessions');
@@ -395,31 +395,10 @@ async function handleRegister(req, res) {
         });
         const result = await registerRouter(payload);
 
-        // The owner-issued, serial-bound enrollment credential is the approval
-        // for this router. Provision the host peer immediately after the
-        // registration transaction commits. If the host is temporarily down,
-        // leave the router pending; its authenticated status poll retries this
-        // same idempotent operation without requiring another terminal command.
-        let setupStatus = 'pending';
-        try {
-            const provisioning = await connectRouter(result.router.router_id, { ssid: payload.ssid || null, requestId: req.requestId || null });
-            setupStatus = provisioning.status || 'configuring';
-            logger.info('Automatic router peer provisioning started', {
-                requestId: req.requestId || null,
-                sessionId: payload.sessionId || null,
-                routerID: result.router.router_id,
-                setupStatus
-            });
-        } catch (provisionError) {
-            logger.warn('Automatic router peer provisioning deferred to authenticated retry', {
-                requestId: req.requestId || null,
-                routerID: result.router.router_id,
-                errorCode: provisionError.code || 'WG_HOST_PROVISIONING_FAILED',
-                errorId: provisionError.errorId || null,
-                diagnostic: provisionError.diagnostic || null,
-                message: provisionError.message
-            });
-        }
+        // Registration persists the serial-bound router as pending and returns
+        // the poller. The subsequent authenticated package request performs
+        // host peer confirmation and config creation together exactly once.
+        const setupStatus = result.router.setup_status || 'pending';
 
         res.set('Cache-Control', 'no-store, private');
         res.set('Pragma', 'no-cache');
@@ -455,8 +434,9 @@ router.get('/register', (_req, res) => res.status(405).set('Allow', 'POST').json
 // (routes/mikrotikSetup.js, protected by adminAuth). The former public route
 // leaked the secret to anyone who could reach the server.
 
-// Poll status is a small independent response. The router downloads the full
-// configuration only after this TLS-authenticated state says READY.
+// Poll status is a small read-only response. A pending poll is followed by one
+// authenticated package request, which confirms the host peer and generates
+// the configuration in the same request.
 async function serveProvisioningStatus(req, res) {
     try {
         const [rows] = await db.execute('SELECT setup_status FROM mikrotiks WHERE router_id = ?', [req.routerID]);
@@ -465,22 +445,6 @@ async function serveProvisioningStatus(req, res) {
             routerProtocol: true, status: 404, errorCode: 'HB_ROUTER_NOT_FOUND', safeMessage: 'Router was not found'
         });
         await db.execute('UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [req.routerID]);
-        if (setupStatus === 'pending') {
-            try {
-                const provisioning = await connectRouter(req.routerID, { requestId: req.requestId || null });
-                setupStatus = provisioning.status || 'configuring';
-            } catch (error) {
-                // Keep the router pending. The next authenticated poll retries;
-                // never send a ready marker before host confirmation.
-                return sendRouterError(req, res, 'Automatic router provisioning retry deferred', error, {
-                    routerProtocol: true,
-                    status: 503,
-                    level: 'warn',
-                    errorCode: error.code || 'WG_HOST_PROVISIONING_FAILED',
-                    safeMessage: 'Host peer provisioning is not ready; the router will retry'
-                });
-            }
-        }
         const state = setupStatus === 'pending' ? 'PENDING'
             : setupStatus === 'configuring' ? 'PROVISION'
                 : setupStatus === 'configured' ? 'CONFIGURED' : 'ERROR';

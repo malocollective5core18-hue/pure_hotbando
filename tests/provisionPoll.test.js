@@ -108,22 +108,15 @@ describe('router-scoped configuration polling', () => {
         expect(configured.text).toContain('# HOTBANDO-CONFIGURED-V1');
     });
 
-    test('pending host failure returns a correlated ERROR state and leaves the next poll retryable', async () => {
+    test('pending status stays read-only; host provisioning is deferred to the package request', async () => {
         db.execute.mockResolvedValueOnce([[{ setup_status: 'pending' }], []])
             .mockResolvedValueOnce([[], []]);
-        const hostFailure = new Error('peer apply unavailable');
-        hostFailure.code = 'WG_HOST_PROVISIONING_FAILED';
-        hostFailure.errorId = 'HB-WG-test-host-id';
-        mockConnectRouter.mockRejectedValueOnce(hostFailure);
-
         const response = await https(request(app).post('/api/zero-touch/provision/status'))
             .send({ router_id: routerId, credential: token });
         expect(response.status).toBe(200);
-        expect(response.headers['x-hotbando-outcome']).toBe('error');
-        expect(response.text).toContain('error_code=WG_HOST_PROVISIONING_FAILED');
-        expect(response.text).toContain('request_id=');
-        expect(response.headers['x-hotbando-error-id']).toMatch(/^HB-ERR-/);
-        expect(response.text).not.toContain('peer apply unavailable');
+        expect(response.headers['x-hotbando-outcome']).toBe('pending');
+        expect(response.text).toContain('# HOTBANDO-PENDING-V1');
+        expect(mockConnectRouter).not.toHaveBeenCalled();
     });
 
     test('host failure during package delivery is a correlated ERROR response, not malformed script data', async () => {

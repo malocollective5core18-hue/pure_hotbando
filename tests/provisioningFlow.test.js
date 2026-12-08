@@ -123,17 +123,15 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(response.headers['x-hotbando-error-code']).toBe('HB_PREPARATION_TOKEN_MISMATCH');
     });
 
-    test('poll status retries peer provisioning and returns READY only after host confirmation', async () => {
+    test('pending status is read-only and leaves host confirmation for the package request', async () => {
         db.execute.mockResolvedValueOnce([[{ setup_status: 'pending' }]]);
-        mockConnectRouter.mockRejectedValueOnce(Object.assign(new Error('host unavailable'), { code: 'WG_HOST_UNAVAILABLE' }));
         const pending = await https(request(app).post('/api/zero-touch/provision/status'))
             .send({ router_id: ROUTER_ID, credential: SECRET });
         expect(pending.status).toBe(200);
-        expect(pending.headers['x-hotbando-outcome']).toBe('error');
-        expect(pending.text).toContain('# HOTBANDO-ERROR-V1');
-        expect(pending.text).toContain('error_code=WG_HOST_UNAVAILABLE');
+        expect(pending.headers['x-hotbando-outcome']).toBe('pending');
+        expect(pending.text).toContain('# HOTBANDO-PENDING-V1');
         expect(pending.text).not.toContain('# HOTBANDO-PROVISION-READY-V1');
-        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, { requestId: 'test-router-request-id' });
+        expect(mockConnectRouter).not.toHaveBeenCalled();
         expect(db.execute).toHaveBeenCalledWith(
             'UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [ROUTER_ID]
         );
@@ -146,26 +144,22 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(ready.text).not.toContain('full script');
     });
 
-    test('checks the expected physical serial and automatically provisions after valid registration', async () => {
+    test('checks the expected physical serial and starts the poll-based provisioning flow after registration', async () => {
         const response = await https(request(app).post('/api/zero-touch/register'))
             .send({ session_id: SESSION_ID, secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
         expect(response.status).toBe(200);
         expect(response.headers['cache-control']).toContain('no-store');
-        expect(response.headers['x-hotbando-status']).toBe('configuring');
+        expect(response.headers['x-hotbando-status']).toBe('pending');
         expect(mockRegisterRouter).toHaveBeenCalledWith(expect.objectContaining({
             sessionId: SESSION_ID, serial: 'ABC-123', expectedSerial: 'ABC-123', provisioningSecret: SECRET
         }));
-        expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, {
-            ssid: null,
-            requestId: 'test-router-request-id'
-        });
+        expect(mockConnectRouter).not.toHaveBeenCalled();
         expect(response.text).toContain('# HOTBANDO-REGISTRATION-VERIFIED-V1');
         expect(response.text).toContain('# HOTBANDO-PENDING-ROUTER-V1');
         expect(response.text).not.toContain('HB-MAC');
     });
 
     test('temporary host failure keeps enrollment pending and a later authenticated poll retries', async () => {
-        mockConnectRouter.mockRejectedValueOnce(Object.assign(new Error('host unavailable'), { code: 'WG_HOST_UNAVAILABLE' }));
         const registered = await https(request(app).post('/api/zero-touch/register'))
             .send({ session_id: SESSION_ID, secret: SECRET, serial: 'ABC-123', expected_serial: 'ABC-123' });
         expect(registered.status).toBe(200);
@@ -173,11 +167,19 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(registered.text).toContain('# HOTBANDO-PENDING-ROUTER-V1');
 
         db.execute.mockResolvedValueOnce([[{ setup_status: 'pending' }]]);
-        const retried = await https(request(app).post('/api/zero-touch/provision/status'))
+        const status = await https(request(app).post('/api/zero-touch/provision/status'))
             .send({ router_id: ROUTER_ID, credential: SECRET });
-        expect(retried.status).toBe(200);
-        expect(retried.text).toContain('# HOTBANDO-PROVISION-READY-V1');
-        expect(mockConnectRouter).toHaveBeenCalledTimes(2);
+        expect(status.status).toBe(200);
+        expect(status.text).toContain('# HOTBANDO-PENDING-V1');
+        expect(mockConnectRouter).not.toHaveBeenCalled();
+
+        mockProvisionRouter.mockRejectedValueOnce(Object.assign(new Error('host unavailable'), { code: 'WG_HOST_UNAVAILABLE' }));
+        const failedPackage = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: ROUTER_ID, credential: SECRET });
+        expect(failedPackage.text).toContain('# HOTBANDO-ERROR-V1');
+        const retriedPackage = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: ROUTER_ID, credential: SECRET });
+        expect(retriedPackage.text).toContain('# HOTBANDO-PROVISION-V1');
     });
 
     test('rejects an invalid one-time secret generically and leaves no registration result', async () => {

@@ -235,6 +235,7 @@ describe('generateWaitScript secure pending state', () => {
         expect(script).toContain('HotBando status ERROR bytes=');
         expect(script).toContain('HotBando package response bytes=');
         expect(script).toContain('HotBando package state changed to PENDING');
+        expect(script).toContain('requesting one host-confirmed package attempt');
         expect(script).toContain('HotBando package ERROR bytes=');
         expect(script).toContain('HotBando package state changed to CONFIGURED');
         expect(script).toContain('[:find $hbStatus "\\n"');

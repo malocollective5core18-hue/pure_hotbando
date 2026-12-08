@@ -1,15 +1,24 @@
 const mockDbExecute = jest.fn();
 jest.mock('../config/database', () => ({ execute: (...args) => mockDbExecute(...args) }));
 jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
-jest.mock('../utils/encryption', () => ({ encrypt: value => `enc:${value}` }));
+jest.mock('../utils/encryption', () => ({ encrypt: value => `enc:${value}`, decrypt: value => value?.startsWith('enc:') ? value.slice(4) : value }));
+const mockAddPeerToServer = jest.fn(async () => ({ success: true, applied: true }));
 jest.mock('../utils/wireguard', () => ({
     generateKeyPair: jest.fn(() => ({ publicKey: 'router-public', privateKey: 'router-private' })),
     generatePresharedKey: jest.fn(() => 'preshared'),
     getNextAvailableIp: jest.fn(async () => '10.7.0.91'),
     saveRouterWireGuard: jest.fn(async () => {}),
+    protectRouterKeyMaterial: jest.fn(async () => {}),
+    addPeerToServer: (...args) => mockAddPeerToServer(...args),
+    ensureServerKeys: jest.fn(() => ({ publicKey: 'server-public' })),
     listenPort: 51820,
     networkCidr: '10.7.0.0/16',
     serverIp: '10.7.0.1'
+}));
+jest.mock('../services/routerCredentials', () => ({
+    createCredentialSet: () => ({ pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43), managementToken: 'm'.repeat(43), configMacKey: 'c'.repeat(64) }),
+    insertCredentialSet: jest.fn(async () => {}),
+    getRouterCredentialSet: jest.fn(async () => ({ pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43), managementToken: 'm'.repeat(43), configMacKey: 'c'.repeat(64) }))
 }));
 jest.mock('../services/routerProvisioningSessions', () => ({
     withConsumedSession: async (_input, work) => work({
@@ -19,11 +28,37 @@ jest.mock('../services/routerProvisioningSessions', () => ({
     hashToken: value => require('crypto').createHash('sha256').update(String(value)).digest('hex')
 }));
 
-const { registerRouter } = require('../utils/routerProvision');
+const { registerRouter, provisionRouter } = require('../utils/routerProvision');
 const { routerIdFromSerial } = require('../utils/routerIdentity');
 
 describe('zero-touch router registration identity', () => {
     beforeEach(() => jest.clearAllMocks());
+
+    test('pending package request confirms the host peer once and uses the same confirmation to build the package', async () => {
+        const row = {
+            id: 12, router_id: 'HB-TEST', router_name: 'Test router', serial_number: 'SERIAL-12',
+            setup_status: 'pending', status: 'offline', wireguard_ip: '10.7.0.12',
+            wireguard_public_key: 'router-public', wireguard_private_key: 'enc:router-private',
+            wireguard_preshared_key: 'enc:router-psk', ssid: 'HotBando'
+        };
+        mockDbExecute.mockImplementation(async (sql) => {
+            if (sql.startsWith('SELECT * FROM mikrotiks WHERE router_id = ? LIMIT 2')) return [[row]];
+            if (sql.startsWith('SELECT * FROM mikrotiks WHERE router_id = ?')) return [[row]];
+            if (sql.startsWith('UPDATE mikrotiks SET host = ?')) {
+                row.setup_status = 'configuring';
+                row.wireguard_configured = 1;
+                return [{ affectedRows: 1 }];
+            }
+            return [[], []];
+        });
+
+        const result = await provisionRouter({ routerId: row.router_id, requestId: 'request-once' });
+
+        expect(result.pending).not.toBe(true);
+        expect(result.script).toContain('HotBando');
+        expect(mockAddPeerToServer).toHaveBeenCalledTimes(1);
+        expect(mockAddPeerToServer).toHaveBeenCalledWith(row.router_id, 'router-public', '10.7.0.12', { requestId: 'request-once' });
+    });
 
     test('rejects random router IDs without a physical serial before database writes', async () => {
         await expect(registerRouter({ routerId: 'router-123-random' }))

@@ -524,14 +524,13 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
       :log error ("HotBando status ERROR bytes=" . $hbStatusSize . " error_id=" . $hbErrorId . " request_id=" . $hbRequestId . " host_error_id=" . $hbHostErrorId . " host_request_id=" . $hbHostRequestId)
     }
     :if (!$hbStatusHandled and ([:typeof $hbPendingPosition] != "nil") and ($hbPendingPosition = 0)) do={
-      :set hbStatusHandled true
-      :log info ("HotBando status PENDING bytes=" . $hbStatusSize . "; next poll will retry")
+      :log info ("HotBando status PENDING bytes=" . $hbStatusSize . "; requesting one host-confirmed package attempt")
     }
-    :if (!$hbStatusHandled and ([:typeof $hbReadyPosition] = "nil" or $hbReadyPosition != 0)) do={
+    :if (!$hbStatusHandled and (([:typeof $hbReadyPosition] = "nil" or $hbReadyPosition != 0) and ([:typeof $hbPendingPosition] = "nil" or $hbPendingPosition != 0))) do={
       :set hbStatusHandled true
       :log error ("HotBando status response rejected: unknown first-line marker bytes=" . $hbStatusSize)
     }
-    :if (!$hbStatusHandled and ([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) do={
+    :if (!$hbStatusHandled and ((([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) or (([:typeof $hbPendingPosition] != "nil") and ($hbPendingPosition = 0))) do={
       :set hbStatusHandled true
       :local hbAppliedMarkerFiles [/file find where name="hotbando-config-applied.txt"]
       :local hbConfigAlreadyApplied false
@@ -656,12 +655,18 @@ async function provisionRouter(payload = {}) {
         throw new Error('serial_number or router_id is required');
     }
 
-    const { router } = await resolveRouter({ serial, identity, model, firmware, publicIp, routerId, locationId });
+    let { router } = await resolveRouter({ serial, identity, model, firmware, publicIp, routerId, locationId });
     const routerID = router.router_id;
+    let hostPeerConfirmed = false;
 
-    // PENDING routers only get the wait script; approved routers get full config
+    // A pending router is host-confirmed and packaged in this one request. The
+    // preceding status request is deliberately read-only, avoiding a duplicate
+    // peer apply across the status/package transition.
     if (router.setup_status === 'pending') {
-        return { router, assignedIp: router.wireguard_ip, script: '# HotBando PENDING: host peer provisioning is retrying automatically\n', pending: true };
+        const connected = await connectRouter(routerID, { requestId });
+        hostPeerConfirmed = true;
+        const [updatedRows] = await db.execute('SELECT * FROM mikrotiks WHERE router_id = ?', [routerID]);
+        router = updatedRows[0] || connected.router;
     }
     if (router.setup_status === 'configured') {
         return { router, assignedIp: router.wireguard_ip, script: '# HotBando CONFIGURED: no repeated import\n', pending: true, status: 'configured' };
@@ -680,7 +685,8 @@ async function provisionRouter(payload = {}) {
     const serverKeys = wireguardService.ensureServerKeys();
 
     // Ensure the WG peer is present on the server (re-applying configs can re-trigger)
-    const peerResult = await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp, { requestId });
+    const peerResult = hostPeerConfirmed ? { success: true, applied: true } :
+        await wireguardService.addPeerToServer(routerID, current.wireguard_public_key, assignedIp, { requestId });
     if (!peerResult?.success || peerResult.applied !== true) {
         const operation = peerResult?.operation || 'apply-peer';
         const stage = peerResult?.stage || 'unknown-stage';
