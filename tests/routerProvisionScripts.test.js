@@ -213,7 +213,10 @@ describe('generateProvisionScript secret handling', () => {
         expect(guard).toBeGreaterThan(-1);
         expect(systemChanges).toBeGreaterThan(-1);
         expect(guard).toBeLessThan(systemChanges);
-        expect(script).toContain('/ip route find where dst-address="0.0.0.0/0" and disabled=no and active=yes');
+        expect(script).toContain(':foreach hbDefaultRoute in=$hbDefaultRoutes do={');
+        expect(script).toContain('[/ip route get $hbDefaultRoute active] = true');
+        expect(script).toContain('[/ip route get $hbDefaultRoute disabled] = false');
+        expect(script).not.toContain('active=yes]');
     });
 
     test('requires RouterOS 7 before configuration because the workflow depends on WireGuard', () => {

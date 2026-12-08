@@ -650,8 +650,11 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 # Configure WAN addressing/routing first; HotBando never guesses WAN values.
 :local hbDefaultRoutes [/ip route find where dst-address="0.0.0.0/0"]
 :if ([:len $hbDefaultRoutes] = 0) do={ :error "HotBando setup requires an existing WAN/default route" }
-:local hbActiveDefaultRoutes [/ip route find where dst-address="0.0.0.0/0" and disabled=no and active=yes]
-:if ([:len $hbActiveDefaultRoutes] = 0) do={ :error "HotBando setup requires an active WAN/default route" }
+:local hbHasActiveDefaultRoute false
+:foreach hbDefaultRoute in=$hbDefaultRoutes do={
+  :if ([/ip route get $hbDefaultRoute disabled] = false and [/ip route get $hbDefaultRoute active] = true) do={ :set hbHasActiveDefaultRoute true }
+}
+:if ($hbHasActiveDefaultRoute = false) do={ :error "HotBando setup requires an active WAN/default route" }
 
 # Preflight conflicts before the first configuration change. Existing
 # operator-owned bridge members, addresses, or same-name RouterOS resources
