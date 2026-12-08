@@ -264,7 +264,7 @@ describe('generateProvisionScript secret handling', () => {
         expect(rb2011Script).not.toMatch(/\/ip hotspot (?:add|set)[^\n]*\bcomment=/);
         expect(rb2011Script).toContain('hotbando-server name exists with conflicting interface, pool, or profile; left unchanged');
         expect(rb2011Script).not.toMatch(/\/ip hotspot user profile (?:add|set)[^\n]*\bcomment=/);
-        expect(rb2011Script).toContain('hotbando-free rate-limit conflicts; left unchanged');
+        expect(rb2011Script).toContain('hotbando-free conflicts while assigned to users; left unchanged');
         const hotspotProfileCommands = rb2011Script.split('\n').filter((line) => line.includes('/ip hotspot profile'));
         expect(hotspotProfileCommands.length).toBeGreaterThan(3);
         expect(hotspotProfileCommands.every((line) => line.length < 200)).toBe(true);
@@ -316,6 +316,19 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('comment="HotBando hotspot gateway"');
         expect(script).toContain('hotbando-profile is shared with another hotspot server');
         expect(script).toContain('hotbando-pool is shared with another DHCP server');
+    });
+
+    test('only normalizes mismatched HotBando user profiles when no users depend on them', () => {
+        for (const [profile, token] of [['free', 'hotbando-free'], ['paid', 'hotbando-paid'], ['vip', 'hotbando-vip']]) {
+            expect(script).toContain(`/ip hotspot user find where profile=\"${token}\"`);
+            expect(script).toContain(`${token} conflicts while assigned to users; left unchanged`);
+        }
+        const firstMutation = script.indexOf('/system identity set');
+        const profileValidation = script.indexOf('hotbando-free conflicts while assigned to users');
+        const profileConfiguration = script.indexOf('/ip hotspot user profile set $hbFreeProfile rate-limit=');
+        expect(profileValidation).toBeGreaterThan(-1);
+        expect(profileValidation).toBeLessThan(firstMutation);
+        expect(profileConfiguration).toBeGreaterThan(firstMutation);
     });
 
     test('reconciles only the HotBando WireGuard peer and does not replace the interface', () => {

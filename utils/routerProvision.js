@@ -1011,20 +1011,29 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbExistingPaidProfile [/ip hotspot user profile find where name="hotbando-paid"]
 :local hbExistingVipProfile [/ip hotspot user profile find where name="hotbando-vip"]
 :if ([:len $hbExistingFreeProfile] > 1 or [:len $hbExistingPaidProfile] > 1 or [:len $hbExistingVipProfile] > 1) do={ :error "Duplicate HotBando hotspot user profiles exist" }
-:if ([:len $hbExistingFreeProfile] = 1) do={
-  :if ([/ip hotspot user profile get $hbExistingFreeProfile rate-limit] != "3M/3M 512K/512K 2000/2000") do={ :error "hotbando-free rate-limit conflicts; left unchanged" }
-  :if ([/ip hotspot user profile get $hbExistingFreeProfile idle-timeout] != "30m") do={ :error "hotbando-free idle-timeout conflicts; left unchanged" }
-  :if ([/ip hotspot user profile get $hbExistingFreeProfile session-timeout] != "2h") do={ :error "hotbando-free session-timeout conflicts; left unchanged" }
+ :if ([:len $hbExistingFreeProfile] = 1) do={
+  :local hbExistingFreeUsers [/ip hotspot user find where profile="hotbando-free"]
+  :local hbFreeProfileMismatch false
+  :if ([/ip hotspot user profile get $hbExistingFreeProfile rate-limit] != "3M/3M 512K/512K 2000/2000") do={ :set hbFreeProfileMismatch true }
+  :if ([/ip hotspot user profile get $hbExistingFreeProfile idle-timeout] != "30m") do={ :set hbFreeProfileMismatch true }
+  :if ([/ip hotspot user profile get $hbExistingFreeProfile session-timeout] != "2h") do={ :set hbFreeProfileMismatch true }
+  :if ($hbFreeProfileMismatch = true and [:len $hbExistingFreeUsers] > 0) do={ :error "hotbando-free conflicts while assigned to users; left unchanged" }
 }
 :if ([:len $hbExistingPaidProfile] = 1) do={
-  :if ([/ip hotspot user profile get $hbExistingPaidProfile rate-limit] != "12M/12M 1M/1M 5000/5000") do={ :error "hotbando-paid rate-limit conflicts; left unchanged" }
-  :if ([/ip hotspot user profile get $hbExistingPaidProfile idle-timeout] != "1h") do={ :error "hotbando-paid idle-timeout conflicts; left unchanged" }
-  :if ([/ip hotspot user profile get $hbExistingPaidProfile session-timeout] != "24h") do={ :error "hotbando-paid session-timeout conflicts; left unchanged" }
+  :local hbExistingPaidUsers [/ip hotspot user find where profile="hotbando-paid"]
+  :local hbPaidProfileMismatch false
+  :if ([/ip hotspot user profile get $hbExistingPaidProfile rate-limit] != "12M/12M 1M/1M 5000/5000") do={ :set hbPaidProfileMismatch true }
+  :if ([/ip hotspot user profile get $hbExistingPaidProfile idle-timeout] != "1h") do={ :set hbPaidProfileMismatch true }
+  :if ([/ip hotspot user profile get $hbExistingPaidProfile session-timeout] != "24h") do={ :set hbPaidProfileMismatch true }
+  :if ($hbPaidProfileMismatch = true and [:len $hbExistingPaidUsers] > 0) do={ :error "hotbando-paid conflicts while assigned to users; left unchanged" }
 }
 :if ([:len $hbExistingVipProfile] = 1) do={
-  :if ([/ip hotspot user profile get $hbExistingVipProfile rate-limit] != "50M/50M 5M/5M 10000/10000") do={ :error "hotbando-vip rate-limit conflicts; left unchanged" }
-  :if ([/ip hotspot user profile get $hbExistingVipProfile idle-timeout] != "2h") do={ :error "hotbando-vip idle-timeout conflicts; left unchanged" }
-  :if ([/ip hotspot user profile get $hbExistingVipProfile session-timeout] != "168h") do={ :error "hotbando-vip session-timeout conflicts; left unchanged" }
+  :local hbExistingVipUsers [/ip hotspot user find where profile="hotbando-vip"]
+  :local hbVipProfileMismatch false
+  :if ([/ip hotspot user profile get $hbExistingVipProfile rate-limit] != "50M/50M 5M/5M 10000/10000") do={ :set hbVipProfileMismatch true }
+  :if ([/ip hotspot user profile get $hbExistingVipProfile idle-timeout] != "2h") do={ :set hbVipProfileMismatch true }
+  :if ([/ip hotspot user profile get $hbExistingVipProfile session-timeout] != "168h") do={ :set hbVipProfileMismatch true }
+  :if ($hbVipProfileMismatch = true and [:len $hbExistingVipUsers] > 0) do={ :error "hotbando-vip conflicts while assigned to users; left unchanged" }
 }
 :local hbExistingHotspotAddress [/ip address find where comment="HotBando hotspot gateway"]
 :if ([:len $hbExistingHotspotAddress] > 1) do={ :error "Multiple HotBando hotspot gateway addresses exist" }
