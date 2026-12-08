@@ -299,8 +299,10 @@ describe('generateProvisionScript secret handling', () => {
                 serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK'
             }
         });
-        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbLegacyBridgeInspectionError/);
-        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbWifiBridgeInspectionError/);
+        expect(rb2011Script).toContain(':onerror hbLegacyBridgeInspectionError in={\n:foreach w in=[/interface wireless find] do={');
+        expect(rb2011Script).toContain(':onerror hbWifiBridgeInspectionError in={\n:foreach w in=[/interface wifi find] do={');
+        expect(rb2011Script).toContain('  }\n  }\n} do={\n  :if ([:typeof [:find $hbLegacyBridgeInspectionError');
+        expect(rb2011Script).toContain('  }\n  }\n} do={\n  :if ([:typeof [:find $hbWifiBridgeInspectionError');
     });
 
     test('does not detach customer bridge ports or broadly remove router resources', () => {

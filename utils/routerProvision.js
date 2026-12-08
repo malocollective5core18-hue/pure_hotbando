@@ -897,7 +897,8 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :local hbOperatorRadioBridgeConflict false
 :local hbOperatorRadioBridgeConflictDetails ""
 :local hbHasLegacyWirelessMenu true
-:onerror hbLegacyBridgeInspectionError in={ :foreach w in=[/interface wireless find] do={
+:onerror hbLegacyBridgeInspectionError in={
+:foreach w in=[/interface wireless find] do={
   :local hbRadioName [/interface wireless get $w name]
   :local hbRadioPorts [/interface bridge port find where interface=$hbRadioName]
   :if ([:len $hbRadioPorts] > 1) do={
@@ -930,7 +931,8 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
   }
 }
 :local hbHasWifiWirelessMenu true
-:onerror hbWifiBridgeInspectionError in={ :foreach w in=[/interface wifi find] do={
+:onerror hbWifiBridgeInspectionError in={
+:foreach w in=[/interface wifi find] do={
   :local hbRadioName [/interface wifi get $w name]
   :local hbRadioPorts [/interface bridge port find where interface=$hbRadioName]
   :if ([:len $hbRadioPorts] > 1) do={
