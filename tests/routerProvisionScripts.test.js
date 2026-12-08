@@ -440,6 +440,55 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).not.toContain('/interface bridge port remove [find');
     });
 
+    test('UDP DNS readiness matches one enabled, valid static redirect and distinguishes TCP', () => {
+        const udp = {
+            comment: 'HotBando dns', chain: 'dstnat', protocol: 'udp', 'dst-port': '53',
+            'in-interface': 'bridge-hotbando', action: 'redirect', 'to-ports': '53',
+            disabled: 'no', dynamic: 'no', invalid: 'no'
+        };
+        expect(routerProvision.isHotspotDnsUdpRedirectReady(udp)).toBe(true);
+        for (const [property, value] of [
+            ['protocol', 'tcp'],
+            ['in-interface', 'bridge'],
+            ['dst-port', '5353'],
+            ['action', 'accept'],
+            ['disabled', 'yes'],
+            ['invalid', 'yes'],
+            ['dynamic', 'yes'],
+            ['to-ports', '5353']
+        ]) {
+            expect(routerProvision.isHotspotDnsUdpRedirectReady({ ...udp, [property]: value })).toBe(false);
+        }
+        expect(routerProvision.isHotspotDnsUdpRedirectReady({ ...udp, protocol: 'tcp' })).toBe(false);
+
+        const exactMatches = [udp, { ...udp, protocol: 'tcp' }].filter((rule) =>
+            routerProvision.isHotspotDnsUdpRedirectReady(rule)
+        );
+        expect(exactMatches).toHaveLength(1);
+        expect([udp, { ...udp }].filter((rule) =>
+            routerProvision.isHotspotDnsUdpRedirectReady(rule)
+        )).toHaveLength(2); // Caller must keep migration blocked on ambiguity.
+
+        expect(script).toContain('comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port=53 and in-interface="bridge-hotbando" and action="redirect" and to-ports=53 and disabled=no and dynamic=no and invalid=no');
+        expect(script).toContain('static_valid_enabled_candidates=');
+        expect(script).toContain('HotBando UDP DNS candidate dst-port=');
+        expect(script).toContain('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved');
+    });
+
+    test('repeated DNS rule reconciliation removes only static owned rules and leaves migration guarded', () => {
+        const cleanup = script.indexOf('/ip firewall nat remove [find comment="HotBando dns" and dynamic=no]');
+        const udpAdd = script.indexOf('/ip firewall nat add chain=dstnat protocol=udp dst-port=53');
+        const tcpAdd = script.indexOf('/ip firewall nat add chain=dstnat protocol=tcp dst-port=53');
+        const readiness = script.indexOf('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved');
+        const wlanMove = script.indexOf('/interface bridge port set $hbRadioPort');
+        expect(cleanup).toBeGreaterThan(-1);
+        expect(script).not.toContain('/ip firewall nat remove [find comment="HotBando dns"]');
+        expect(udpAdd).toBeGreaterThan(cleanup);
+        expect(tcpAdd).toBeGreaterThan(udpAdd);
+        expect(readiness).toBeGreaterThan(tcpAdd);
+        expect(wlanMove).toBeGreaterThan(readiness);
+    });
+
     test('keeps migration commands within a conservative RouterOS import line size', () => {
         const start = script.indexOf('# Radio bridge migration is deliberately delayed');
         const end = script.indexOf('/system scheduler remove [find name="hotbando-watchdog"', start);
