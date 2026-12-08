@@ -224,6 +224,7 @@ CREATE TABLE IF NOT EXISTS router_credentials (
   pending_management_token_encrypted TEXT NULL,
   pending_config_mac_key_encrypted TEXT NULL,
   pending_expires_at TIMESTAMP NULL,
+  pending_verified_at TIMESTAMP NULL,
   generation INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   rotated_at TIMESTAMP NULL,

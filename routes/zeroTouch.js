@@ -20,9 +20,10 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { registerRouter, provisionRouter, createProvisioningPackage } = require('../utils/routerProvision');
+const { registerRouter, provisionRouter, createProvisioningPackage, generatePollerRefreshScript } = require('../utils/routerProvision');
 const { httpStatusForIdentityError, isRouterIdentityError, normalizeSerial } = require('../utils/routerIdentity');
-const { findRouterCredential } = require('../services/routerCredentials');
+const { findRouterCredential, getPendingRotationSet, verifyPendingRotation, activatePendingRotation } = require('../services/routerCredentials');
+const { hashToken } = require('../services/routerProvisioningSessions');
 const enrollmentSessions = require('../services/routerProvisioningSessions');
 const { rateLimit } = require('../middleware/security');
 const { getPublicBaseUrl } = require('../utils/publicBaseUrl');
@@ -278,7 +279,7 @@ function sendRouterError(req, res, operation, error, options = {}) {
 const enrollRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, max: 60 });
 const routerApiRateLimit = rateLimit({ windowMs: 60 * 1000, max: 60 });
 
-function authRouterScope(scope, { routerProtocol = false } = {}) {
+function authRouterScope(scope, { routerProtocol = false, allowPending = false } = {}) {
     return async (req, res, next) => {
         if (!req.secure) {
             if (routerProtocol) return sendRouterError(req, res, 'Router authentication rejected', new Error('HTTPS is required'), {
@@ -302,7 +303,7 @@ function authRouterScope(scope, { routerProtocol = false } = {}) {
         }
         try {
             const credential = await findRouterCredential(routerID, scope, String(token));
-            if (!credential) {
+            if (!credential || (credential.credentialKind === 'pending' && !allowPending)) {
                 if (routerProtocol) return sendRouterError(req, res, 'Router authentication rejected', new Error('Router authentication failed'), {
                     routerProtocol: true, status: 401, level: 'warn', errorCode: 'HB_ROUTER_AUTH_REJECTED', safeMessage: 'Router authentication failed'
                 });
@@ -439,6 +440,21 @@ router.get('/register', (_req, res) => res.status(405).set('Allow', 'POST').json
 // the configuration in the same request.
 async function serveProvisioningStatus(req, res) {
     try {
+        // Only the currently installed poller may discover a staged rotation.
+        // Its ordinary PROVISION-READY marker is intentionally backward
+        // compatible with the existing poller protocol and causes one package
+        // fetch; the staged token itself is never returned to the dashboard.
+        const staged = req.routerAuth?.credentialKind === 'current'
+            ? await getPendingRotationSet(req.routerID) : null;
+        if (staged) {
+            await db.execute('UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [req.routerID]);
+            return res.set('Cache-Control', 'no-store, private')
+                .set('Content-Type', 'text/plain; charset=utf-8')
+                .set('X-HotBando-Status', 'credential_refresh')
+                .set('X-HotBando-Outcome', 'provision')
+                .set('X-Request-ID', req.requestId || '')
+                .send('# HOTBANDO-PROVISION-READY-V1\n');
+        }
         const [rows] = await db.execute('SELECT setup_status FROM mikrotiks WHERE router_id = ?', [req.routerID]);
         let setupStatus = rows[0]?.setup_status;
         if (!setupStatus) return sendRouterError(req, res, 'Router provisioning status lookup failed', new Error('Router not found'), {
@@ -470,10 +486,71 @@ async function serveProvisioningStatus(req, res) {
 }
 router.post('/provision/status', routerApiRateLimit, authRouterScope('poll', { routerProtocol: true }), serveProvisioningStatus);
 
+router.post('/poller-refresh/verify', routerApiRateLimit, authRouterScope('poll', { routerProtocol: true, allowPending: true }), async (req, res) => {
+    try {
+        if (req.routerAuth?.credentialKind !== 'pending' || !await verifyPendingRotation(req.routerID, hashToken(String(req.body.credential)))) {
+            return sendRouterError(req, res, 'Staged poller verification rejected', new Error('Staged poll credential is not valid for this router'), {
+                routerProtocol: true, status: 401, errorCode: 'HB_POLLER_REFRESH_VERIFY_REJECTED', safeMessage: 'Staged poller verification was rejected'
+            });
+        }
+        return res.set('Cache-Control', 'no-store, private').type('text/plain')
+            .set('X-HotBando-Outcome', 'verified').send('# HOTBANDO-REFRESH-VERIFIED-V1\n');
+    } catch (error) {
+        return sendRouterError(req, res, 'Staged poller verification failed', error, {
+            routerProtocol: true, safeMessage: 'Staged poller verification could not be completed'
+        });
+    }
+});
+
+router.post('/poller-refresh/activate', routerApiRateLimit, authRouterScope('poll', { routerProtocol: true, allowPending: true }), async (req, res) => {
+    try {
+        const activated = await activatePendingRotation(req.routerID, hashToken(String(req.body.credential)));
+        if (!activated) return sendRouterError(req, res, 'Staged poller activation rejected', new Error('Poller rotation has not been verified or has expired'), {
+            routerProtocol: true, status: 409, errorCode: 'HB_POLLER_REFRESH_ACTIVATE_REJECTED', safeMessage: 'Poller activation requires a verified staged credential'
+        });
+        return res.set('Cache-Control', 'no-store, private').type('text/plain')
+            .set('X-HotBando-Outcome', 'activated').send('# HOTBANDO-REFRESH-ACTIVATED-V1\n');
+    } catch (error) {
+        return sendRouterError(req, res, 'Staged poller activation failed', error, {
+            routerProtocol: true, safeMessage: 'Staged poller activation could not be completed'
+        });
+    }
+});
+
 // ── POST /provision — per-router poll credential, body only ──
 async function serveScript(req, res) {
     try {
         const routerID = req.routerID;
+        const staged = req.routerAuth?.credentialKind === 'current'
+            ? await getPendingRotationSet(routerID) : null;
+        if (staged) {
+            const [routers] = await db.execute(
+                'SELECT router_id, router_name, wireguard_ip FROM mikrotiks WHERE router_id = ?', [routerID]
+            );
+            const target = routers[0];
+            if (!target) throw new Error('Router record not found during poller refresh delivery');
+            const script = generatePollerRefreshScript({
+                routerID: target.router_id,
+                routerName: target.router_name || target.router_id,
+                assignedIp: target.wireguard_ip || '',
+                credentials: staged
+            });
+            const pkg = createProvisioningPackage(script);
+            res.set('Cache-Control', 'no-store, private').set('Pragma', 'no-cache')
+                .set('Content-Type', 'text/plain; charset=utf-8')
+                .set('X-HotBando-Router-ID', routerID)
+                .set('X-HotBando-Status', 'credential_refresh')
+                .set('X-HotBando-Outcome', 'provision')
+                .set('X-HotBando-Source-Commit', pkg.sourceCommit)
+                .set('X-HotBando-Package-ID', pkg.packageId)
+                .set('X-HotBando-Payload-SHA256', pkg.payloadSha256)
+                .set('X-Request-ID', req.requestId || '');
+            logger.info('Authenticated poller refresh package delivered', {
+                requestId: req.requestId || null, routerID, packageId: pkg.packageId,
+                sourceCommit: pkg.sourceCommit, payloadSha256: pkg.payloadSha256, payloadBytes: pkg.payloadBytes
+            });
+            return res.send(pkg.body);
+        }
         const result = await provisionRouter({
             routerId: routerID,
             requestId: req.requestId || null

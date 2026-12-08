@@ -42,27 +42,67 @@ describe('per-router credential lifecycle', () => {
         await expect(credentials.findRouterCredential('HB-1', 'heartbeat', set.pollToken)).resolves.toBeNull();
     });
 
-    test('promotion is one atomic update, expires pending values and increments generation', async () => {
+    test('pending authentication does not promote; explicit verification and activation retire old credentials', async () => {
         const set = credentials.createCredentialSet();
         db.execute.mockResolvedValueOnce([[
             {
                 router_id: 'HB-1', heartbeat_token_hash: '0'.repeat(64), poll_token_hash: '1'.repeat(64),
                 management_token_hash: '2'.repeat(64), pending_heartbeat_token_hash: hashToken(set.heartbeatToken),
                 pending_poll_token_hash: hashToken(set.pollToken), pending_management_token_hash: hashToken(set.managementToken),
-                pending_expires_at: new Date(Date.now() + 60_000), revoked_at: null
+                pending_config_mac_key_encrypted: `enc:${set.configMacKey}`,
+                pending_expires_at: new Date(Date.now() + 60_000), revoked_at: null, generation: 1
             }
         ], []]);
-        db.execute.mockResolvedValueOnce([[
-            {
-                router_id: 'HB-1', setup_status: 'configuring', status: 'offline',
-                config_mac_key_encrypted: `enc:${set.configMacKey}`, generation: 2
-            }
-        ], []]);
-        const result = await credentials.findRouterCredential('HB-1', 'poll', set.pollToken);
-        expect(result).toMatchObject({ generation: 2, routerId: 'HB-1' });
-        const update = db.execute.mock.calls[1][0];
-        expect(update).toMatch(/WITH promoted AS/);
-        expect(update).toMatch(/pending_expires_at > NOW\(\)/);
-        expect(update).toMatch(/generation = generation \+ 1/);
+        const staged = await credentials.findRouterCredential('HB-1', 'poll', set.pollToken);
+        expect(staged).toMatchObject({ generation: 1, routerId: 'HB-1', credentialKind: 'pending' });
+        expect(db.execute).toHaveBeenCalledTimes(1);
+
+        db.execute.mockResolvedValueOnce([[{ router_id: 'HB-1' }], []]);
+        await expect(credentials.verifyPendingRotation('HB-1', hashToken(set.pollToken))).resolves.toBe(true);
+        expect(db.execute.mock.calls[1][0]).toMatch(/pending_verified_at = NOW\(\)/);
+
+        db.execute.mockResolvedValueOnce([[{ router_id: 'HB-1' }], []]);
+        await expect(credentials.activatePendingRotation('HB-1', hashToken(set.pollToken))).resolves.toBe(true);
+        const activation = db.execute.mock.calls[2][0];
+        expect(activation).toMatch(/pending_verified_at IS NOT NULL/);
+        expect(activation).toMatch(/generation = generation \+ 1/);
+        expect(activation).toMatch(/pending_expires_at = NULL/);
+    });
+
+    test('repeated rotation staging reuses the existing unexpired staged credential set and router identity', async () => {
+        const pending = credentials.createCredentialSet();
+        const connection = {
+            beginTransaction: jest.fn().mockResolvedValue(undefined),
+            execute: jest.fn().mockResolvedValueOnce([[
+                {
+                    router_id: 'HB-1', serial_number: 'SERIAL-1', setup_status: 'configured', wireguard_ip: '10.77.0.3', router_name: 'Site',
+                    pending_heartbeat_token_encrypted: `enc:${pending.heartbeatToken}`,
+                    pending_poll_token_encrypted: `enc:${pending.pollToken}`,
+                    pending_management_token_encrypted: `enc:${pending.managementToken}`,
+                    pending_config_mac_key_encrypted: `enc:${pending.configMacKey}`,
+                    pending_expires_at: new Date(Date.now() + 300_000), revoked_at: null
+                }
+            ], []]),
+            commit: jest.fn().mockResolvedValue(undefined),
+            rollback: jest.fn().mockResolvedValue(undefined),
+            release: jest.fn()
+        };
+        db.getConnection = jest.fn().mockResolvedValue(connection);
+        const result = await credentials.createPendingRotation('HB-1');
+        expect(result.credentialSet).toEqual(pending);
+        expect(result.router).toMatchObject({ router_id: 'HB-1', serial_number: 'SERIAL-1' });
+        expect(connection.execute.mock.calls[0][0]).toMatch(/FOR UPDATE OF c/);
+        expect(connection.execute).toHaveBeenCalledTimes(1);
+        expect(connection.commit).toHaveBeenCalledTimes(1);
+        expect(connection.rollback).not.toHaveBeenCalled();
+        expect(connection.release).toHaveBeenCalledTimes(1);
+    });
+
+    test('activation retry with already-promoted poll token is idempotent', async () => {
+        const set = credentials.createCredentialSet();
+        db.execute.mockResolvedValueOnce([[], []]).mockResolvedValueOnce([[{ router_id: 'HB-1' }], []]);
+        await expect(credentials.activatePendingRotation('HB-1', hashToken(set.pollToken))).resolves.toBe(true);
+        expect(db.execute.mock.calls[0][0]).toMatch(/pending_verified_at IS NOT NULL/);
+        expect(db.execute.mock.calls[1][0]).toMatch(/poll_token_hash = \?/);
     });
 });

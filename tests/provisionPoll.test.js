@@ -8,9 +8,15 @@ jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: j
 const logger = require('../utils/logger');
 const mockFindCredential = jest.fn();
 const mockGetCredentialSet = jest.fn();
+const mockGetPendingRotationSet = jest.fn();
+const mockVerifyPendingRotation = jest.fn();
+const mockActivatePendingRotation = jest.fn();
 jest.mock('../services/routerCredentials', () => ({
     findRouterCredential: (...args) => mockFindCredential(...args),
-    getRouterCredentialSet: (...args) => mockGetCredentialSet(...args)
+    getRouterCredentialSet: (...args) => mockGetCredentialSet(...args),
+    getPendingRotationSet: (...args) => mockGetPendingRotationSet(...args),
+    verifyPendingRotation: (...args) => mockVerifyPendingRotation(...args),
+    activatePendingRotation: (...args) => mockActivatePendingRotation(...args)
 }));
 const mockProvisionRouter = jest.fn();
 const mockConnectRouter = jest.fn();
@@ -33,8 +39,11 @@ const https = (call) => call.set('x-forwarded-proto', 'https');
 
 beforeEach(() => {
     jest.clearAllMocks();
-    mockFindCredential.mockResolvedValue({ routerId, scope: 'poll' });
+    mockFindCredential.mockResolvedValue({ routerId, scope: 'poll', credentialKind: 'current' });
     mockGetCredentialSet.mockResolvedValue({ configMacKey: 'c'.repeat(64) });
+    mockGetPendingRotationSet.mockResolvedValue(null);
+    mockVerifyPendingRotation.mockResolvedValue(true);
+    mockActivatePendingRotation.mockResolvedValue(true);
     mockProvisionRouter.mockResolvedValue({ router: { router_id: routerId }, script: '# approved config', pending: false });
     mockConnectRouter.mockResolvedValue({ status: 'configuring' });
 });
@@ -117,6 +126,64 @@ describe('router-scoped configuration polling', () => {
         expect(response.headers['x-hotbando-outcome']).toBe('pending');
         expect(response.text).toContain('# HOTBANDO-PENDING-V1');
         expect(mockConnectRouter).not.toHaveBeenCalled();
+    });
+
+    test('current authenticated poller receives a refresh-ready marker and refresh package without host provisioning', async () => {
+        mockGetPendingRotationSet.mockResolvedValue({
+            pollToken: 'n'.repeat(43), heartbeatToken: 'b'.repeat(43), managementToken: 'm'.repeat(43), configMacKey: 'c'.repeat(64)
+        });
+        db.execute.mockResolvedValueOnce([[], []]) // status last_poll_at
+            .mockResolvedValueOnce([[{ router_id: routerId, router_name: 'Existing', wireguard_ip: '10.77.0.3' }], []]);
+        const status = await https(request(app).post('/api/zero-touch/provision/status'))
+            .send({ router_id: routerId, credential: token });
+        expect(status.text).toContain('# HOTBANDO-PROVISION-READY-V1');
+        expect(status.headers['x-hotbando-status']).toBe('credential_refresh');
+
+        const delivered = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: routerId, credential: token });
+        expect(delivered.status).toBe(200);
+        expect(delivered.text).toContain('# HOTBANDO-PROVISION-V1');
+        expect(delivered.text).toContain('HB_POLLER_REFRESH_V1');
+        expect(delivered.text).toContain('/api/zero-touch/poller-refresh/verify');
+        expect(delivered.text).toContain('/api/zero-touch/poller-refresh/activate');
+        expect(mockProvisionRouter).not.toHaveBeenCalled();
+        expect(JSON.stringify(logger.info.mock.calls)).not.toContain('n'.repeat(43));
+    });
+
+    test('staged credential requires explicit verification before activation and activation is idempotent', async () => {
+        mockFindCredential.mockResolvedValue({ routerId, scope: 'poll', credentialKind: 'pending' });
+        const verified = await https(request(app).post('/api/zero-touch/poller-refresh/verify'))
+            .send({ router_id: routerId, credential: token });
+        expect(verified.text).toContain('# HOTBANDO-REFRESH-VERIFIED-V1');
+        expect(mockVerifyPendingRotation).toHaveBeenCalledWith(routerId, expect.any(String));
+
+        const activated = await https(request(app).post('/api/zero-touch/poller-refresh/activate'))
+            .send({ router_id: routerId, credential: token });
+        expect(activated.text).toContain('# HOTBANDO-REFRESH-ACTIVATED-V1');
+        expect(mockActivatePendingRotation).toHaveBeenCalledWith(routerId, expect.any(String));
+
+        mockFindCredential.mockResolvedValueOnce({ routerId, scope: 'poll', credentialKind: 'current' });
+        const retry = await https(request(app).post('/api/zero-touch/poller-refresh/activate'))
+            .send({ router_id: routerId, credential: token });
+        expect(retry.text).toContain('# HOTBANDO-REFRESH-ACTIVATED-V1');
+    });
+
+    test('pending refresh proof rejected unless explicit staged verification succeeds', async () => {
+        mockFindCredential.mockResolvedValue({ routerId, scope: 'poll', credentialKind: 'pending' });
+        mockVerifyPendingRotation.mockResolvedValueOnce(false);
+        const response = await https(request(app).post('/api/zero-touch/poller-refresh/verify'))
+            .send({ router_id: routerId, credential: token });
+        expect(response.text).toContain('# HOTBANDO-ERROR-V1');
+        expect(response.text).toContain('HB_POLLER_REFRESH_VERIFY_REJECTED');
+    });
+
+    test('staged poll credential cannot access ordinary provisioning before explicit activation', async () => {
+        mockFindCredential.mockResolvedValue({ routerId, scope: 'poll', credentialKind: 'pending' });
+        const response = await https(request(app).post('/api/zero-touch/provision'))
+            .send({ router_id: routerId, credential: token });
+        expect(response.text).toContain('# HOTBANDO-ERROR-V1');
+        expect(response.text).toContain('HB_ROUTER_AUTH_REJECTED');
+        expect(mockProvisionRouter).not.toHaveBeenCalled();
     });
 
     test('host failure during package delivery is a correlated ERROR response, not malformed script data', async () => {

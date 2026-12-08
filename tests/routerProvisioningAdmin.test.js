@@ -48,6 +48,10 @@ beforeEach(() => {
     mockRevokeSession.mockResolvedValue(true);
     mockGetPreparationCredential.mockResolvedValue({ sessionId: '123e4567-e89b-42d3-a456-426614174000', preparationToken: 'P'.repeat(43), serialNumber: 'ABC123' });
     mockGetRegistrationCredential.mockResolvedValue({ sessionId: '123e4567-e89b-42d3-a456-426614174000', registrationSecret: 'S'.repeat(43), serialNumber: 'ABC123' });
+    mockCreatePendingRotation.mockResolvedValue({
+        credentialSet: { pollToken: 'poll-secret', heartbeatToken: 'heartbeat-secret' },
+        expiresAt: new Date('2026-12-09T01:00:00Z'), router: { router_id: 'HB-ROUTER-1' }
+    });
     mockGetRegistrationVerification.mockResolvedValue({ registration_verified: true, router_id: 'HB-1', setup_status: 'pending' });
     mockGetRouterCredentialSet.mockResolvedValue({ pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43) });
     mockCreatePendingRotation.mockResolvedValue({
@@ -114,11 +118,13 @@ describe('owner-controlled router provisioning endpoints', () => {
         expect(mockRevokeSession).toHaveBeenCalledWith(expect.objectContaining({ ownerId: 12 }));
     });
 
-    test('credential rotation returns a script but never serializes the raw credential object', async () => {
+    test('credential rotation stages secrets without exposing credentials or scripts to the dashboard', async () => {
         const response = await request(app).post('/api/admin/router-provisioning/routers/HB-ROUTER-1/rotate')
             .set('authorization', 'admin').send({});
         expect(response.status).toBe(200);
-        expect(response.body.bootstrapScript).toBe('# router rotation script');
+        expect(response.body).toMatchObject({ state: 'staged', routerId: 'HB-ROUTER-1' });
+        expect(response.body).not.toHaveProperty('bootstrapScript');
+        expect(response.body).not.toHaveProperty('script');
         expect(response.body).not.toHaveProperty('credentials');
         const serialized = JSON.stringify(response.body);
         expect(serialized).not.toContain('heartbeat-secret');

@@ -561,10 +561,8 @@
               <p class="text-sm font-mono text-white">{{ item.value || '---' }}</p>
             </div>
           </div>
-          <div v-if="rotationScript" class="rounded-xl p-3 space-y-2" style="background: #0a0a0f; border: 1px solid var(--border)">
-            <p class="text-xs" style="color: #fbbf24">Credential rotation is pending until this script runs on {{ rotationRouterId }}. Expires {{ formatDate(rotationExpiresAt) }}. Copy it now; the credentials are shown only in this response.</p>
-            <button @click="copyRotationScript" class="btn btn-secondary btn-sm">Copy rotation script</button>
-            <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-56 overflow-y-auto" style="background: #111118; border: 1px solid var(--border); color: #9ca3af">{{ rotationScript }}</pre>
+          <div v-if="rotationRouterId === detailRouter.router_id" class="rounded-xl p-3" style="background: #0a0a0f; border: 1px solid var(--border)">
+            <p class="text-xs" style="color: #fbbf24">Credential refresh staged for {{ rotationRouterId }} until {{ formatDate(rotationExpiresAt) }}. The currently authenticated router poller will retrieve and verify the replacement automatically. Keep the router online; do not delete its existing schedulers.</p>
           </div>
           <div class="flex gap-2 pt-2">
             <button v-if="detailRouter.setup_status === 'pending'" @click="connectRouter(detailRouter); closeDetail()" class="btn btn-primary btn-sm"><i class="fas fa-rotate mr-1"></i> Retry Provisioning</button>
@@ -746,11 +744,10 @@ onMounted(async () => {
   liveRefreshTimer = window.setInterval(() => loadRouters(), 60000)
   enrollmentExpiryTimer = window.setInterval(() => {
     currentTime.value = Date.now()
-    if (rotationScript.value && rotationExpiresAt.value && new Date(rotationExpiresAt.value).getTime() <= currentTime.value) {
-      rotationScript.value = ''
+    if (rotationRouterId.value && rotationExpiresAt.value && new Date(rotationExpiresAt.value).getTime() <= currentTime.value) {
       rotationExpiresAt.value = null
       rotationRouterId.value = ''
-      showToast('The router credential rotation script expired.', 'error')
+      showToast('The staged router credential refresh expired; retry while the router is online.', 'error')
     }
   }, 1000)
 })
@@ -759,7 +756,6 @@ onUnmounted(() => {
   window.clearInterval(enrollmentExpiryTimer)
   preparationScript.value = ''
   registrationScript.value = ''
-  rotationScript.value = ''
 })
 
 async function refreshAll() {
@@ -1025,7 +1021,6 @@ const registrationError = ref('')
 const creatingEnrollment = ref(false)
 const provisioningSessions = ref([])
 const rotatingCredentials = ref(false)
-const rotationScript = ref('')
 const rotationRouterId = ref('')
 const rotationExpiresAt = ref(null)
 const pendingRouters = computed(() => routers.value.filter(r => r.setup_status === 'pending'))
@@ -1168,22 +1163,15 @@ async function revokeProvisioningSession(session) {
 
 async function rotateRouterCredentials(router) {
   if (rotatingCredentials.value) return
-  rotationScript.value = ''
   rotatingCredentials.value = true
   try {
     const result = await adminPost(`/router-provisioning/routers/${encodeURIComponent(router.router_id)}/rotate`, {})
-    rotationScript.value = result.bootstrapScript || ''
     rotationRouterId.value = result.routerId
     rotationExpiresAt.value = result.expiresAt
-    showToast('Rotation script generated. Run it on the intended router before expiry.', 'success')
+    showToast('Credential refresh staged. The existing router poller will install it automatically.', 'success')
   } catch (e) {
     showToast(e.response?.data?.message || 'Unable to rotate router credentials', 'error')
   } finally { rotatingCredentials.value = false }
-}
-
-async function copyRotationScript() {
-  try { await navigator.clipboard.writeText(rotationScript.value); showToast('Rotation script copied', 'success') }
-  catch (e) { showToast('Copy failed — select the script manually', 'error') }
 }
 
 // ── Fleet management ──
@@ -1228,7 +1216,6 @@ function closeDetail() {
   detailRouter.value = null
   detailLoading.value = false
   detailError.value = ''
-  rotationScript.value = ''
   rotationExpiresAt.value = null
   rotationRouterId.value = ''
 }

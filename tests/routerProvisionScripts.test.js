@@ -275,6 +275,38 @@ describe('generateWaitScript secure pending state', () => {
     });
 });
 
+describe('authenticated poller credential replacement', () => {
+    const script = routerProvision.generatePollerRefreshScript({
+        routerID: 'HB-ROTATE-1', routerName: 'Existing site', assignedIp: '10.77.0.3',
+        credentials: { pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43), managementToken: 'm'.repeat(43), configMacKey: 'c'.repeat(64) }
+    });
+
+    test('installs owned candidates disabled, verifies staged token before enabling, and retires old schedulers only after activation', () => {
+        const verify = script.indexOf('/api/zero-touch/poller-refresh/verify');
+        const enable = script.indexOf('/system scheduler enable numbers=$hbCandidatePoll');
+        const activate = script.indexOf('/api/zero-touch/poller-refresh/activate', enable);
+        const retire = script.indexOf('/system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"]', activate);
+        expect(script).toContain('name="hotbando-poll-next" interval=2m start-time=startup disabled=yes');
+        expect(script).toContain('name="hotbando-heartbeat-next" interval=2m start-time=startup disabled=yes');
+        expect(verify).toBeGreaterThan(-1);
+        expect(enable).toBeGreaterThan(verify);
+        expect(activate).toBeGreaterThan(enable);
+        expect(retire).toBeGreaterThan(activate);
+        expect(script).toContain('# HOTBANDO-REFRESH-VERIFIED-V1');
+        expect(script).toContain('# HOTBANDO-REFRESH-ACTIVATED-V1');
+    });
+
+    test('is retry-safe and refuses duplicate or operator-owned scheduler conflicts without exposing secrets in logs', () => {
+        expect(script).toContain('Duplicate candidate poll schedulers; left unchanged');
+        expect(script).toContain('Candidate heartbeat scheduler ownership conflict; left unchanged');
+        expect(script).toContain('HotBando poller activation retry failed: ');
+        expect(script).toContain('HotBando poller refresh verified and activated; old schedulers retired');
+        expect(script).toMatch(/:if \(\(\[:len \$hbRefreshPoll\] = 1\) and \(\[:len \$hbRefreshHeartbeat\] = 1\)\) do=\{[\s\S]*?system scheduler remove \[find name="hotbando-poll" comment="HotBando poll v3"\]/);
+        expect(script).not.toContain('hbPollToken . $');
+        expect(script).not.toContain(':log info $hbPollToken');
+    });
+});
+
 describe('generateProvisionScript secret handling', () => {
     const script = routerProvision.generateProvisionScript({
         router: { router_name: 'Site A', ssid: 'HotBando-Free-WiFi' },

@@ -172,15 +172,9 @@ router.post('/sessions/:sessionId/revoke', ownerProvisionLimit, async (req, res)
 
 router.post('/routers/:routerId/rotate', ownerProvisionLimit, async (req, res) => {
     try {
-        const { credentialSet, expiresAt, router: target } = await credentials.createPendingRotation(req.params.routerId);
-        const bootstrapScript = generateWaitScript({
-            routerID: target.router_id,
-            routerName: target.router_name || target.router_id,
-            assignedIp: target.wireguard_ip || '',
-            credentials: credentialSet
-        });
+        const { expiresAt, router: target } = await credentials.createPendingRotation(req.params.routerId);
         res.set('Cache-Control', 'no-store, private').set('Pragma', 'no-cache');
-        res.json({ success: true, routerId: target.router_id, expiresAt, bootstrapScript });
+        res.json({ success: true, routerId: target.router_id, expiresAt, state: 'staged' });
     } catch (error) {
         logger.warn('Router credential rotation request failed', { routerId: req.params.routerId, message: error.message, ownerId: req.user?.id });
         res.status(409).json({ success: false, message: 'Unable to rotate router credentials' });

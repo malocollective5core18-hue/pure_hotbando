@@ -6,6 +6,7 @@ const initialSchema = fs.readFileSync(path.join(root, 'database/schema.postgres.
 const supabaseInitial = fs.readFileSync(path.join(root, 'supabase/migrations/20261205000000_initial_schema.sql'), 'utf8');
 const runtimeMigration = fs.readFileSync(path.join(root, 'supabase/migrations/20261205100000_runtime_scheduler_columns.sql'), 'utf8');
 const routerPollMigration = fs.readFileSync(path.join(root, 'supabase/migrations/20261208100000_router_poll_evidence.sql'), 'utf8');
+const pollerRefreshMigration = fs.readFileSync(path.join(root, 'supabase/migrations/20261209100000_poller_refresh_verification.sql'), 'utf8');
 
 describe('PostgreSQL runtime schema contract', () => {
     test('fresh schema and Supabase bootstrap match and provide the ad lifecycle columns', () => {
@@ -22,6 +23,11 @@ describe('PostgreSQL runtime schema contract', () => {
             expect(withdrawals).toMatch(new RegExp(`"${column}"`));
             expect(runtimeMigration).toMatch(new RegExp(`ADD COLUMN IF NOT EXISTS ${column}`));
         }
+    });
+
+    test('poller refresh verification is present in fresh schema and additive Supabase migration', () => {
+        expect(initialSchema).toMatch(/pending_verified_at TIMESTAMP NULL/);
+        expect(pollerRefreshMigration).toMatch(/ADD COLUMN IF NOT EXISTS pending_verified_at TIMESTAMP NULL/i);
     });
 
     test('upgrade preserves historical withdrawals without inventing provider order references', () => {
