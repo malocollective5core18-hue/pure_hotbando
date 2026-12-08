@@ -1270,14 +1270,14 @@ ${wifiPackageSetup}
   /ip hotspot add name="hotbando-server" interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no
 } else={ /ip hotspot set $hbHotspotServer interface=$hotspotIface address-pool=hotbando-pool profile=hotbando-profile disabled=no }
 
-/ip hotspot walled-garden remove [find comment="HotBando server"]
-/ip hotspot walled-garden remove [find comment="HotBando server (www)"]
-/ip hotspot walled-garden remove [find comment="HotBando portal"]
-/ip hotspot walled-garden remove [find comment="HotBando portal (www)"]
-/ip hotspot walled-garden remove [find comment="HotBando portal CSS"]
-/ip hotspot walled-garden remove [find comment="HotBando portal fonts"]
-/ip hotspot walled-garden remove [find comment="HotBando portal icons"]
-/ip hotspot walled-garden remove [find comment="HotBando portal libs"]
+/ip hotspot walled-garden remove [find comment="HotBando server" and dynamic=no]
+/ip hotspot walled-garden remove [find comment="HotBando server (www)" and dynamic=no]
+/ip hotspot walled-garden remove [find comment="HotBando portal" and dynamic=no]
+/ip hotspot walled-garden remove [find comment="HotBando portal (www)" and dynamic=no]
+/ip hotspot walled-garden remove [find comment="HotBando portal CSS" and dynamic=no]
+/ip hotspot walled-garden remove [find comment="HotBando portal fonts" and dynamic=no]
+/ip hotspot walled-garden remove [find comment="HotBando portal icons" and dynamic=no]
+/ip hotspot walled-garden remove [find comment="HotBando portal libs" and dynamic=no]
 # IP-level rules live in the "ip" submenu, where the action is accept (not
 # allow). Clear our old entries first so re-provisioning is idempotent.
 /ip hotspot walled-garden ip remove [find comment="HotBando server IP"]

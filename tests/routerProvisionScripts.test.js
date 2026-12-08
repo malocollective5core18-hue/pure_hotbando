@@ -318,6 +318,12 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('hotbando-pool is shared with another DHCP server');
     });
 
+    test('walled-garden retries remove only static HotBando entries', () => {
+        const hostnameCleanup = script.split('\n').filter((line) => line.startsWith('/ip hotspot walled-garden remove [find'));
+        expect(hostnameCleanup).toHaveLength(8);
+        expect(hostnameCleanup.every((line) => line.includes('and dynamic=no'))).toBe(true);
+    });
+
     test('quotes CIDR filters so existing DHCP networks are found instead of re-added', () => {
         expect(script).toContain('/ip dhcp-server network find where address=\"10.5.50.0/24\"');
         expect(script).toContain('and src-address=\"10.5.50.0/24\" and action=masquerade');
