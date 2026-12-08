@@ -709,7 +709,15 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbReadyProfile] != 1) do={ :error "Radio migration blocked: HotSpot profile is not ready; wlan ports were not moved" }
 :if ([:len $hbReadyHotspot] != 1) do={ :error "Radio migration blocked: HotSpot server is not ready; wlan ports were not moved" }
 :if ([:len $hbReadyMasquerade] != 1) do={ :error "Radio migration blocked: NAT masquerade is not ready; wlan ports were not moved" }
-:if ([:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true) do={
+:local hbReadyDnsUdpCount [:len $hbReadyDnsUdp]
+:local hbReadyDnsUdpGuardPass false
+:if ($hbReadyDnsUdpCount = 1 and $hbReadyDnsUdpEnabled = true) do={ :set hbReadyDnsUdpGuardPass true }
+:log error ("HB DNS GUARD UDP matches=" . $hbReadyDnsUdpCount . " enabled=" . $hbReadyDnsUdpEnabled . " pass=" . $hbReadyDnsUdpGuardPass)
+:foreach hbReadyDnsUdpId in=$hbReadyDnsUdp do={
+  :local hbDnsUdpDisabled [/ip firewall nat get $hbReadyDnsUdpId disabled]
+  :log error ("HB DNS GUARD UDP id=" . $hbReadyDnsUdpId . " disabled=" . $hbDnsUdpDisabled . " disabled_type=" . [:typeof $hbDnsUdpDisabled])
+}
+:if ($hbReadyDnsUdpGuardPass != true) do={
   :log error ("HotBando UDP DNS candidates=" . [:len $hbReadyDnsUdpCandidates] . " static_valid=" . [:len $hbReadyDnsUdpStaticCandidates])
   :log error ("HotBando UDP DNS exact_matches=" . [:len $hbReadyDnsUdp] . " enabled=" . $hbReadyDnsUdpEnabled)
   :local hbDiagUdpComment [/ip firewall nat find where comment="HotBando dns"]

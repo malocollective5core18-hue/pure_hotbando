@@ -475,7 +475,11 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain(':local hbReadyDnsUdpEnabled false');
         expect(script).toContain('[/ip firewall nat get $hbReadyDnsUdpId disabled]');
         expect(script).toContain(':if ($hbDnsUdpDisabled = false) do={ :set hbReadyDnsUdpEnabled true }');
-        expect(script).toContain('[:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true');
+        expect(script).toContain(':local hbReadyDnsUdpCount [:len $hbReadyDnsUdp]');
+        expect(script).toContain(':if ($hbReadyDnsUdpCount = 1 and $hbReadyDnsUdpEnabled = true) do={ :set hbReadyDnsUdpGuardPass true }');
+        expect(script).toContain(':if ($hbReadyDnsUdpGuardPass != true) do={');
+        expect(script).toContain('HB DNS GUARD UDP matches=');
+        expect(script).toContain('disabled_type=" . [:typeof $hbDnsUdpDisabled]');
         expect(script).toContain('HB DNS DIAG UDP chain=');
         expect(script).toContain('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved');
     });
@@ -512,7 +516,7 @@ describe('generateProvisionScript secret handling', () => {
             `:local hbDiagUdpManualValid [/ip firewall nat find where ${successfulManualPredicate} and invalid=no]`,
             `:local hbDiagUdpManualStaticValid [/ip firewall nat find where ${successfulManualPredicate} and dynamic=no and invalid=no]`
         ];
-        const failureBlockStart = script.indexOf(':if ([:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true) do={');
+        const failureBlockStart = script.indexOf(':if ($hbReadyDnsUdpGuardPass != true) do={');
         const failureBlockEnd = script.indexOf('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved', failureBlockStart);
         const failureBlock = script.slice(failureBlockStart, failureBlockEnd);
 
@@ -531,6 +535,30 @@ describe('generateProvisionScript secret handling', () => {
         expect(failureBlock).not.toMatch(/\/ip firewall nat (?:add|set|remove)\b/);
         expect(failureBlock.indexOf(':log error ("HB DNS DIAG UDP counts')).toBeLessThan(failureBlock.indexOf(':error'));
         expect(failureBlock.indexOf(':foreach hbDnsUdpCandidate')).toBeLessThan(failureBlock.indexOf(':error'));
+    });
+
+    test('actual UDP guard logs and evaluates the same generated result set and enforces all checks', () => {
+        const matchedRule = ':local hbReadyDnsUdp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53" and dynamic=no and invalid=no]';
+        const declaration = script.indexOf(matchedRule);
+        const enabledLoop = script.indexOf(':foreach hbReadyDnsUdpId in=$hbReadyDnsUdp do={', declaration);
+        const count = script.indexOf(':local hbReadyDnsUdpCount [:len $hbReadyDnsUdp]', enabledLoop);
+        const passLog = script.indexOf('HB DNS GUARD UDP matches=', count);
+        const perMatchDisabledLog = script.indexOf('HB DNS GUARD UDP id=', passLog);
+        const actualGuard = script.indexOf(':if ($hbReadyDnsUdpGuardPass != true) do={', perMatchDisabledLog);
+        const failure = script.indexOf('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved', actualGuard);
+
+        expect(declaration).toBeGreaterThan(-1);
+        expect(enabledLoop).toBeGreaterThan(declaration);
+        expect(script.slice(enabledLoop, count)).toContain('[/ip firewall nat get $hbReadyDnsUdpId disabled]');
+        expect(script.slice(enabledLoop, count)).toContain(':set hbReadyDnsUdpEnabled true');
+        expect(count).toBeGreaterThan(enabledLoop);
+        expect(script.slice(count, actualGuard)).toContain('[:len $hbReadyDnsUdp]');
+        expect(script.slice(count, actualGuard)).toContain('$hbReadyDnsUdpEnabled');
+        expect(script.slice(count, actualGuard)).toContain('[:typeof $hbDnsUdpDisabled]');
+        expect(actualGuard).toBeGreaterThan(perMatchDisabledLog);
+        expect(failure).toBeGreaterThan(actualGuard);
+        expect(script.slice(actualGuard, failure)).toContain('$hbReadyDnsUdpGuardPass != true');
+        expect(script.slice(declaration, failure)).toContain('dynamic=no and invalid=no');
     });
 
     test('repeated DNS rule reconciliation removes only static owned rules and leaves migration guarded', () => {
