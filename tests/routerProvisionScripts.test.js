@@ -289,6 +289,27 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('hotbando-pool exists without verified HotBando ownership');
     });
 
+    test('closes the nested RouterOS 7.19 onerror and foreach blocks before each error handler', () => {
+        const rb2011Script = routerProvision.generateProvisionScript({
+            router: { router_name: 'MikroTik', model: 'RB2011UiAS-2HnD', ssid: 'HotBando-Free-WiFi' },
+            routerID: 'HB-50497DCD791C7089FD6C7A6FA2AA965239E04DCF', assignedIp: '10.77.0.3',
+            credentials: { heartbeatToken: 'h'.repeat(43) },
+            wireguard: {
+                routerPublicKey: 'ROUTERPUB', routerPrivateKey: 'ROUTERPRIV',
+                serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK'
+            }
+        });
+        const packageLines = routerProvision.generateProvisioningPackage(rb2011Script).split('\n');
+
+        // Production reported a parse error at line 53, column 3. The
+        // generated package must now include both foreach closing braces
+        // before the :onerror do={...} handler.
+        expect(packageLines[52]).toBe('  }');
+        expect(packageLines[53]).toBe('} do={');
+        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbLegacyBridgeInspectionError/);
+        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbWifiBridgeInspectionError/);
+    });
+
     test('does not detach customer bridge ports or broadly remove router resources', () => {
         expect(script).not.toContain('/interface bridge port remove [find interface=$w]');
         expect(script).toContain('only when its bridge-port comment is exactly "defconf"');
