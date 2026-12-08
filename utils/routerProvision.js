@@ -690,12 +690,13 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbForeignDhcp] > 0) do={ :error "hotbando-dhcp exists without verified HotBando ownership" }
 :local hbExistingProfile [/ip hotspot profile find where name="hotbando-profile"]
 :if ([:len $hbExistingProfile] > 1) do={ :error "Multiple hotbando-profile resources exist" }
-:local hbForeignProfile [/ip hotspot profile find where name="hotbando-profile" and comment!="HotBando hotspot profile"]
-:if ([:len $hbForeignProfile] > 0) do={ :error "hotbando-profile exists without verified HotBando ownership" }
 :local hbExistingHotspot [/ip hotspot find where name="hotbando-server"]
 :if ([:len $hbExistingHotspot] > 1) do={ :error "Multiple hotbando-server resources exist" }
 :local hbForeignHotspot [/ip hotspot find where name="hotbando-server" and comment!="HotBando hotspot server"]
 :if ([:len $hbForeignHotspot] > 0) do={ :error "hotbando-server exists without verified HotBando ownership" }
+:if ([:len $hbExistingProfile] = 1) do={
+  :if ([:len $hbExistingHotspot] != 1 or [/ip hotspot get $hbExistingHotspot profile] != "hotbando-profile" or [/ip hotspot get $hbExistingHotspot comment] != "HotBando hotspot server") do={ :error "hotbando-profile exists but no HotBando-owned server proves ownership; left unchanged" }
+}
 :if ([:len $hbExistingProfile] = 1) do={ :foreach hbServer in=[/ip hotspot find where profile="hotbando-profile"] do={
   :if ($hbServer != $hbExistingHotspot) do={ :error "hotbando-profile is shared with another hotspot server; left unchanged" }
 } }
@@ -922,13 +923,13 @@ ${wifiPackageSetup}
 # clients during a retry. Same-name unowned resources were rejected in preflight.
 :local hbProfile [/ip hotspot profile find where name="hotbando-profile"]
 :if ([:len $hbProfile] = 0) do={
-  /ip hotspot profile add name="hotbando-profile" comment="HotBando hotspot profile"
+  /ip hotspot profile add name="hotbando-profile"
 }
 :set hbProfile [/ip hotspot profile find where name="hotbando-profile"]
 /ip hotspot profile set $hbProfile login-by=http-pap,http-chap,mac html-directory=hotspot use-radius=yes
 /ip hotspot profile set $hbProfile radius-accounting=yes radius-interim-update=30s
 /ip hotspot profile set $hbProfile radius-mac-format=XX:XX:XX:XX:XX:XX hotspot-address=${HOTSPOT_IP}
-/ip hotspot profile set $hbProfile dns-name="hotspot.hotbando.local" comment="HotBando hotspot profile"
+/ip hotspot profile set $hbProfile dns-name="hotspot.hotbando.local"
 # mac-auth-mode is unavailable on very old RouterOS builds; set it separately
 # so the profile is still created (and the portal still works) if unsupported.
 :do { /ip hotspot profile set [find name="hotbando-profile"] mac-auth-mode=mac-as-username-and-password } on-error={}

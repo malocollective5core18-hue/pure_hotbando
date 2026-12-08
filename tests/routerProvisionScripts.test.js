@@ -236,6 +236,9 @@ describe('generateProvisionScript secret handling', () => {
         expect(rb2011Script).toContain('/interface wireless set $w ssid="HotBando-Free-WiFi"');
         expect(rb2011Script).not.toContain('/interface wifi set');
         expect(rb2011Script).not.toContain('configuration.ssid=');
+        expect(rb2011Script).toContain('/ip hotspot profile add name="hotbando-profile"');
+        expect(rb2011Script).not.toMatch(/\/ip hotspot profile (?:add|set)[^\n]*\bcomment=/);
+        expect(rb2011Script).toContain('hotbando-profile exists but no HotBando-owned server proves ownership');
         const hotspotProfileCommands = rb2011Script.split('\n').filter((line) => line.includes('/ip hotspot profile'));
         expect(hotspotProfileCommands.length).toBeGreaterThan(3);
         expect(hotspotProfileCommands.every((line) => line.length < 200)).toBe(true);
