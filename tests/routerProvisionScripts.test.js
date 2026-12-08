@@ -476,7 +476,7 @@ describe('generateProvisionScript secret handling', () => {
         expect(script).toContain('[/ip firewall nat get $hbReadyDnsUdpId disabled]');
         expect(script).toContain(':if ($hbDnsUdpDisabled = false) do={ :set hbReadyDnsUdpEnabled true }');
         expect(script).toContain('[:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true');
-        expect(script).toContain('HotBando UDP DNS candidate dst-port=');
+        expect(script).toContain('HB DNS DIAG UDP chain=');
         expect(script).toContain('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved');
     });
 
@@ -502,6 +502,35 @@ describe('generateProvisionScript secret handling', () => {
             radiusPredicate.includes('service="hotspot"') ||
             radiusPredicate.includes('service=\\"hotspot\\"')
         ).toBe(true);
+    });
+
+    test('UDP DNS failure emits read-only candidate fields and progressively narrowed RouterOS predicates', () => {
+        const successfulManualPredicate = 'comment="HotBando dns" and chain="dstnat" and action="redirect" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and to-ports="53"';
+        const diagnosticPredicates = [
+            `:local hbDiagUdpManual [/ip firewall nat find where ${successfulManualPredicate}]`,
+            `:local hbDiagUdpManualStatic [/ip firewall nat find where ${successfulManualPredicate} and dynamic=no]`,
+            `:local hbDiagUdpManualValid [/ip firewall nat find where ${successfulManualPredicate} and invalid=no]`,
+            `:local hbDiagUdpManualStaticValid [/ip firewall nat find where ${successfulManualPredicate} and dynamic=no and invalid=no]`
+        ];
+        const failureBlockStart = script.indexOf(':if ([:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true) do={');
+        const failureBlockEnd = script.indexOf('Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved', failureBlockStart);
+        const failureBlock = script.slice(failureBlockStart, failureBlockEnd);
+
+        expect(failureBlockStart).toBeGreaterThan(-1);
+        expect(failureBlockEnd).toBeGreaterThan(failureBlockStart);
+        for (const predicate of diagnosticPredicates) expect(failureBlock).toContain(predicate);
+        expect(failureBlock).toContain(':local hbDiagUdpStatic [/ip firewall nat find where comment="HotBando dns" and protocol="udp" and dynamic=no]');
+        expect(failureBlock).toContain(':local hbDiagUdpValid [/ip firewall nat find where comment="HotBando dns" and protocol="udp" and invalid=no]');
+        expect(failureBlock).toContain(':local hbDiagUdpStaticValid [/ip firewall nat find where comment="HotBando dns" and protocol="udp" and dynamic=no and invalid=no]');
+        for (const field of ['comment', 'protocol', 'chain', 'dst-port', 'in-interface', 'action', 'to-ports', 'dynamic', 'invalid', 'disabled']) {
+            expect(failureBlock).toContain(`[/ip firewall nat get $hbDnsUdpCandidate ${field}]`);
+        }
+        expect(failureBlock).toContain('HB DNS DIAG UDP manual_static=');
+        expect(failureBlock).toContain('" manual_valid=" . [:len $hbDiagUdpManualValid]');
+        expect(failureBlock).toContain('" manual_static_valid=" . [:len $hbDiagUdpManualStaticValid]');
+        expect(failureBlock).not.toMatch(/\/ip firewall nat (?:add|set|remove)\b/);
+        expect(failureBlock.indexOf(':log error ("HB DNS DIAG UDP counts')).toBeLessThan(failureBlock.indexOf(':error'));
+        expect(failureBlock.indexOf(':foreach hbDnsUdpCandidate')).toBeLessThan(failureBlock.indexOf(':error'));
     });
 
     test('repeated DNS rule reconciliation removes only static owned rules and leaves migration guarded', () => {

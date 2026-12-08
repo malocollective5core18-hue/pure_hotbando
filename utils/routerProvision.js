@@ -712,12 +712,25 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
 :if ([:len $hbReadyDnsUdp] != 1 or $hbReadyDnsUdpEnabled != true) do={
   :log error ("HotBando UDP DNS candidates=" . [:len $hbReadyDnsUdpCandidates] . " static_valid=" . [:len $hbReadyDnsUdpStaticCandidates])
   :log error ("HotBando UDP DNS exact_matches=" . [:len $hbReadyDnsUdp] . " enabled=" . $hbReadyDnsUdpEnabled)
+  :local hbDiagUdpComment [/ip firewall nat find where comment="HotBando dns"]
+  :local hbDiagUdpProtocol [/ip firewall nat find where comment="HotBando dns" and protocol="udp"]
+  :local hbDiagUdpStatic [/ip firewall nat find where comment="HotBando dns" and protocol="udp" and dynamic=no]
+  :local hbDiagUdpValid [/ip firewall nat find where comment="HotBando dns" and protocol="udp" and invalid=no]
+  :local hbDiagUdpStaticValid [/ip firewall nat find where comment="HotBando dns" and protocol="udp" and dynamic=no and invalid=no]
+  :local hbDiagUdpManual [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and action="redirect" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and to-ports="53"]
+  :local hbDiagUdpManualStatic [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and action="redirect" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and to-ports="53" and dynamic=no]
+  :local hbDiagUdpManualValid [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and action="redirect" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and to-ports="53" and invalid=no]
+  :local hbDiagUdpManualStaticValid [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and action="redirect" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and to-ports="53" and dynamic=no and invalid=no]
+  :log error ("HB DNS DIAG UDP counts comment=" . [:len $hbDiagUdpComment] . " protocol=" . [:len $hbDiagUdpProtocol] . " static=" . [:len $hbDiagUdpStatic])
+  :log error ("HB DNS DIAG UDP valid=" . [:len $hbDiagUdpValid] . " static_valid=" . [:len $hbDiagUdpStaticValid] . " manual=" . [:len $hbDiagUdpManual])
+  :log error ("HB DNS DIAG UDP manual_static=" . [:len $hbDiagUdpManualStatic] . " manual_valid=" . [:len $hbDiagUdpManualValid] . " manual_static_valid=" . [:len $hbDiagUdpManualStaticValid])
   :foreach hbDnsUdpCandidate in=$hbReadyDnsUdpCandidates do={
-    :log error ("HotBando UDP DNS candidate id=" . $hbDnsUdpCandidate . " protocol=" . [/ip firewall nat get $hbDnsUdpCandidate protocol] . " chain=" . [/ip firewall nat get $hbDnsUdpCandidate chain])
-    :log error ("HotBando UDP DNS candidate dst-port=" . [/ip firewall nat get $hbDnsUdpCandidate dst-port] . " interface=" . [/ip firewall nat get $hbDnsUdpCandidate in-interface])
-    :log error ("HotBando UDP DNS candidate action=" . [/ip firewall nat get $hbDnsUdpCandidate action] . " to-ports=" . [/ip firewall nat get $hbDnsUdpCandidate to-ports])
+    :log error ("HB DNS DIAG UDP id=" . $hbDnsUdpCandidate . " comment=" . [/ip firewall nat get $hbDnsUdpCandidate comment] . " protocol=" . [/ip firewall nat get $hbDnsUdpCandidate protocol])
+    :log error ("HB DNS DIAG UDP chain=" . [/ip firewall nat get $hbDnsUdpCandidate chain] . " dst-port=" . [/ip firewall nat get $hbDnsUdpCandidate dst-port] . " in-interface=" . [/ip firewall nat get $hbDnsUdpCandidate in-interface])
+    :log error ("HB DNS DIAG UDP action=" . [/ip firewall nat get $hbDnsUdpCandidate action] . " to-ports=" . [/ip firewall nat get $hbDnsUdpCandidate to-ports])
+    :log error ("HB DNS DIAG UDP dynamic=" . [/ip firewall nat get $hbDnsUdpCandidate dynamic] . " invalid=" . [/ip firewall nat get $hbDnsUdpCandidate invalid])
     :local hbDnsUdpCandidateDisabled [/ip firewall nat get $hbDnsUdpCandidate disabled]
-    :log error ("HotBando UDP DNS candidate disabled=" . $hbDnsUdpCandidateDisabled)
+    :log error ("HB DNS DIAG UDP disabled=" . $hbDnsUdpCandidateDisabled)
   }
   :error "Radio migration blocked: UDP DNS redirect is not ready; wlan ports were not moved"
 }
