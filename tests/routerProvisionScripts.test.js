@@ -299,8 +299,8 @@ describe('generateProvisionScript secret handling', () => {
                 serverPublicKey: 'SERVERPUBKEY', presharedKey: 'PSK'
             }
         });
-        expect(rb2011Script).toMatch(/\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbLegacyBridgeInspectionError/);
-        expect(rb2011Script).toMatch(/\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbWifiBridgeInspectionError/);
+        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbLegacyBridgeInspectionError/);
+        expect(rb2011Script).toMatch(/\n  }\n  }\n} do=\{\n  :if \(\[:typeof \[:find \$hbWifiBridgeInspectionError/);
     });
 
     test('does not detach customer bridge ports or broadly remove router resources', () => {

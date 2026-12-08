@@ -919,6 +919,7 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
       }
     }
   }
+  }
 } do={
   :if ([:typeof [:find $hbLegacyBridgeInspectionError "bad command name"]] != "nil") do={
     :set hbHasLegacyWirelessMenu false
@@ -950,6 +951,7 @@ function generateProvisionScript({ router, routerID, assignedIp, wireguard, cred
         :set hbOperatorRadioBridgeConflictDetails ($hbOperatorRadioBridgeConflictDetails . " " . $hbRadioName . "=" . $hbPortBridge . " (unowned bridge entry)")
       }
     }
+  }
   }
 } do={
   :if ([:typeof [:find $hbWifiBridgeInspectionError "bad command name"]] != "nil") do={
