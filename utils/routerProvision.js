@@ -436,22 +436,40 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
   :do { /file remove [find name=$hbStatusFile] } on-error={}
   :do { /file remove [find name=$hbPackageFile] } on-error={}
   :local hbStatusFailed false
-  :do {
+  :onerror hbStatusError in={
     /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision/status" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbStatusFile mode=https check-certificate=yes
-  } on-error={ :set hbStatusFailed true }
+  } do={
+    :set hbStatusFailed true
+    :log warning ("HotBando poll status request failed: " . $hbStatusError)
+  }
   :if (!$hbStatusFailed) do={
     :local hbStatus [/file get [/file find name=$hbStatusFile] contents as-string]
     :local hbReadyPosition [:find $hbStatus "# HOTBANDO-PROVISION-READY-V1"]
     :if (([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) do={
       :local hbConfigFetchFailed false
-      :do {
+      :onerror hbConfigFetchError in={
         /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/provision" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbPollToken to=url]) dst-path=$hbPackageFile mode=https check-certificate=yes
-      } on-error={ :set hbConfigFetchFailed true }
+      } do={
+        :set hbConfigFetchFailed true
+        :log error ("HotBando configuration download failed: " . $hbConfigFetchError)
+      }
       :if (!$hbConfigFetchFailed) do={
         :local hbPackageSize 0
         :do { :set hbPackageSize [/file get [/file find name=$hbPackageFile] size] } on-error={ :set hbPackageSize 0 }
         :if ($hbPackageSize > 300) do={
-          :do { /import file-name=$hbPackageFile } on-error={ :log error "HotBando approved config import failed" }
+          :local hbPackageText [/file get [/file find name=$hbPackageFile] contents as-string]
+          :local hbPackageMarkerPosition [:find $hbPackageText "# HOTBANDO-PROVISION-V1"]
+          :if (([:typeof $hbPackageMarkerPosition] != "nil") and ($hbPackageMarkerPosition = 0)) do={
+            :onerror hbImportError in={ /import file-name=$hbPackageFile } do={
+              # RouterOS returns a parser/runtime message with line/column when
+              # available. Do not log the package or credential values.
+              :log error ("HotBando approved config import failed: " . $hbImportError)
+            }
+          } else={
+            :log error "HotBando configuration response rejected: package marker missing"
+          }
+        } else={
+          :log error ("HotBando configuration response rejected: package is missing or too small; bytes=" . $hbPackageSize)
         }
       }
     }
@@ -463,7 +481,9 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
 /system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
   :local hbRouterId "${sanitize(routerID)}"
   :local hbHeartbeatToken "${sanitize(credentials.heartbeatToken)}"
-  :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbHeartbeatToken to=url]) mode=https keep-result=no check-certificate=yes } on-error={ :log warning "HotBando heartbeat failed" }
+  :onerror hbHeartbeatError in={
+    /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=" . [:convert $hbRouterId to=url] . "&credential=" . [:convert $hbHeartbeatToken to=url]) mode=https keep-result=no check-certificate=yes
+  } do={ :log warning ("HotBando heartbeat request failed: " . $hbHeartbeatError) }
 } comment="HotBando heartbeat v3"
 :put "Router enrollment is registered. HotBando will apply the approved VPN configuration automatically after the host confirms the peer."
 `;

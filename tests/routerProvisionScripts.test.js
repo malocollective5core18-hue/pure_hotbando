@@ -154,6 +154,20 @@ describe('generateWaitScript secure pending state', () => {
         expect(script).not.toContain('/interface wireguard remove');
         expect(script).not.toContain('/system scheduler remove [find name="hotbando-poll"]');
     });
+
+    test('logs RouterOS fetch, package, import, and heartbeat failures with actionable details', () => {
+        expect(script).toContain(':onerror hbStatusError in={');
+        expect(script).toContain('"HotBando poll status request failed: " . $hbStatusError');
+        expect(script).toContain(':onerror hbConfigFetchError in={');
+        expect(script).toContain('"HotBando configuration download failed: " . $hbConfigFetchError');
+        expect(script).toContain('[:find $hbPackageText "# HOTBANDO-PROVISION-V1"]');
+        expect(script).toContain(':onerror hbImportError in={ /import file-name=$hbPackageFile }');
+        expect(script).toContain('"HotBando approved config import failed: " . $hbImportError');
+        expect(script).toContain(':onerror hbHeartbeatError in={');
+        expect(script).toContain('"HotBando heartbeat request failed: " . $hbHeartbeatError');
+        expect(script).not.toContain('HotBando approved config import failed"');
+        expect(script).not.toContain('HotBando heartbeat failed"');
+    });
 });
 
 describe('generateProvisionScript secret handling', () => {
