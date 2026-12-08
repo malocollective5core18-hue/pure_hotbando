@@ -571,9 +571,11 @@ class WireGuardService {
             `);
             return {
                 success: true,
+                runtimeAvailable: runtimeStatus?.running === true && !!runtimeStatus?.peerHandshakes,
                 peers: peers.map(p => {
                     const handshake = Number(runtimeStatus?.peerHandshakes?.[p.wireguard_public_key]) || 0;
-                    const handshakeIsFresh = handshake > 0 && (Date.now() / 1000 - handshake) <= 180;
+                    const handshakeAgeSeconds = Date.now() / 1000 - handshake;
+                    const handshakeIsFresh = handshake > 0 && handshakeAgeSeconds >= 0 && handshakeAgeSeconds <= 180;
                     const hasHandshakeData = !!runtimeStatus?.peerHandshakes;
                     const peerIsOnline = hasHandshakeData
                         ? runtimeStatus.running && handshakeIsFresh
@@ -584,6 +586,7 @@ class WireGuardService {
                         wgIp: p.wireguard_ip,
                         publicKey: p.wireguard_public_key,
                         status: peerIsOnline ? 'online' : 'offline',
+                        handshakeObserved: hasHandshakeData,
                         lastHandshakeAt: handshake > 0 ? new Date(handshake * 1000).toISOString() : null,
                         lastSeen: handshake > 0
                             ? new Date(handshake * 1000).toISOString()
@@ -593,7 +596,7 @@ class WireGuardService {
             };
         } catch (error) {
             logger.error('Could not read WireGuard peer runtime status:', error.message);
-            return { success: false, peers: [], message: error.message };
+            return { success: false, runtimeAvailable: false, peers: [], message: error.message };
         }
     }
 

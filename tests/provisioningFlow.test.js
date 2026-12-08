@@ -132,6 +132,9 @@ describe('owner-issued zero-touch enrollment API', () => {
         expect(pending.text).toContain('# HOTBANDO-PENDING-V1');
         expect(pending.text).not.toContain('# HOTBANDO-PROVISION-READY-V1');
         expect(mockConnectRouter).toHaveBeenCalledWith(ROUTER_ID, { requestId: 'test-router-request-id' });
+        expect(db.execute).toHaveBeenCalledWith(
+            'UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [ROUTER_ID]
+        );
 
         db.execute.mockResolvedValueOnce([[{ setup_status: 'configuring' }]]);
         const ready = await https(request(app).post('/api/zero-touch/provision/status'))
@@ -221,6 +224,9 @@ describe('owner-issued zero-touch enrollment API', () => {
             .send({ router_id: ROUTER_ID, credential: SECRET });
         expect(ok.status).toBe(200);
         expect(mockFindCredential).toHaveBeenCalledWith(ROUTER_ID, 'poll', SECRET);
+        expect(db.execute).toHaveBeenCalledWith(
+            'UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [ROUTER_ID]
+        );
     });
 
     test('heartbeat requires an independent router-scoped credential and uses only authenticated router identity', async () => {

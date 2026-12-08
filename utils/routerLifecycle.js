@@ -1,5 +1,5 @@
 /**
- * Router lifecycle / telemetry interpretation — PREPARATION ONLY.
+ * Router lifecycle / telemetry interpretation from independent heartbeat and tunnel evidence.
  *
  * The existing database uses:
  *   status       ENUM('online','offline','maintenance','error')
@@ -7,12 +7,9 @@
  *
  * This module introduces a CLEAR INTERNAL vocabulary (registered,
  * configuring, awaiting_connection, verifying, configured, online, degraded,
- * offline, failed) WITHOUT writing new values to the database. Every state
- * maps back to existing values via toDatabaseState(), so the dashboard and
- * API contracts remain untouched.
+ * offline, failed, unknown) WITHOUT writing these values to the database.
  *
- * Nothing here mutates a router. It is intended for heartbeat/handshake
- * verification and for the owner's physical-router test.
+ * A persisted status value is never treated as reachability evidence.
  */
 
 const HEARTBEAT_MAX_AGE_MS = 5 * 60 * 1000;
@@ -23,7 +20,7 @@ const CLOCK_SKEW_TOLERANCE_MS = 3 * 60 * 60 * 1000;
 
 const LIFECYCLE_STATES = Object.freeze([
     'registered', 'configuring', 'awaiting_connection', 'verifying',
-    'configured', 'online', 'degraded', 'offline', 'failed'
+    'configured', 'online', 'degraded', 'offline', 'failed', 'unknown'
 ]);
 
 /** Map an internal state onto values the current schema/frontend already know. */
@@ -37,7 +34,8 @@ function toDatabaseState(state) {
         online: { status: 'online', setup_status: 'configured' },
         degraded: { status: 'error', setup_status: 'configured' },
         offline: { status: 'offline', setup_status: 'configured' },
-        failed: { status: 'error', setup_status: 'failed' }
+        failed: { status: 'error', setup_status: 'failed' },
+        unknown: { status: 'offline', setup_status: 'configured' }
     };
     return map[state] || map.offline;
 }
@@ -64,63 +62,63 @@ function isFreshHandshake(handshakeEpochSeconds, { now = Date.now(), maxAgeMs = 
     const seconds = Number(handshakeEpochSeconds);
     if (!Number.isFinite(seconds) || seconds <= 0) return false;
     const age = now - seconds * 1000;
-    if (age < 0) return Math.abs(age) <= CLOCK_SKEW_TOLERANCE_MS;
-    return age <= maxAgeMs;
+    return age >= 0 && age <= maxAgeMs;
 }
 
 /**
  * Derive the internal lifecycle state from observable data.
- * Precedence: failure > provisioning > verified online > degraded > offline.
+ * A configured router is online only with fresh heartbeat and handshake data.
  */
 function deriveOperationalState({
     status,
     setup_status,
-    last_seen,
+    last_heartbeat_at,
     handshakeEpochSeconds = null,
     vpnRunning = null,
     now = Date.now()
 } = {}) {
     const context = { now };
 
-    if (setup_status === 'failed' || status === 'error') return 'failed';
+    if (setup_status === 'failed') return 'failed';
 
     if (setup_status === 'pending') return 'registered';
     if (setup_status === 'configuring') {
-        if (!isFreshHeartbeat(last_seen, context)) return 'awaiting_connection';
+        if (!isFreshHeartbeat(last_heartbeat_at, context)) return 'awaiting_connection';
         return 'verifying';
     }
 
-    // From here the router is configured (or legacy status is unknown).
-    if (!isFreshHeartbeat(last_seen, context)) return 'offline';
+    // Configured routers are ONLINE only when both independent signals are
+    // current. `status` is deliberately ignored: it is a persisted summary.
+    const heartbeatObserved = Number.isFinite(toEpochMs(last_heartbeat_at));
+    const heartbeatFresh = isFreshHeartbeat(last_heartbeat_at, context);
+    const handshakeObserved = handshakeEpochSeconds !== null && handshakeEpochSeconds !== undefined;
+    const handshakeFresh = handshakeObserved && isFreshHandshake(handshakeEpochSeconds, context);
+    if (heartbeatFresh && handshakeFresh) return 'online';
+    if (heartbeatFresh || handshakeFresh) return 'degraded';
 
-    const hasHandshakeData = handshakeEpochSeconds !== null && handshakeEpochSeconds !== undefined;
-    if (hasHandshakeData) {
-        if (isFreshHandshake(handshakeEpochSeconds, context)) return 'online';
-        return 'degraded'; // heartbeat works but VPN peer has no recent handshake
-    }
-    if (vpnRunning === true) return 'online';
-    if (vpnRunning === false) return 'degraded';
-    // No VPN evidence available: keep the existing status rather than guessing.
-    return status === 'online' ? 'online' : 'configured';
+    // If runtime WireGuard state is unavailable and there is no heartbeat,
+    // there is not enough evidence to call the router offline.
+    const runtimeObserved = vpnRunning === true || vpnRunning === false;
+    if (!runtimeObserved && (!heartbeatObserved || !handshakeObserved)) return 'unknown';
+    if (heartbeatObserved || handshakeObserved || vpnRunning === false) return 'offline';
+    return 'unknown';
 }
 
 /**
  * Guard for promoting a router to ONLINE. Requires a configured router, a
- * recent heartbeat AND (when available) a recent WireGuard handshake.
+ * recent heartbeat, and a recent WireGuard handshake.
  */
 function canPromoteToOnline({
     setup_status,
-    last_seen,
+    last_heartbeat_at,
     handshakeEpochSeconds = null,
     vpnRunning = null,
     now = Date.now()
 } = {}) {
     if (setup_status !== 'configured') return false;
-    if (!isFreshHeartbeat(last_seen, { now })) return false;
-    const hasHandshakeData = handshakeEpochSeconds !== null && handshakeEpochSeconds !== undefined;
-    if (hasHandshakeData) return isFreshHandshake(handshakeEpochSeconds, { now });
-    if (vpnRunning === false) return false;
-    return true;
+    if (!isFreshHeartbeat(last_heartbeat_at, { now })) return false;
+    if (handshakeEpochSeconds === null || handshakeEpochSeconds === undefined) return false;
+    return isFreshHandshake(handshakeEpochSeconds, { now });
 }
 
 module.exports = {

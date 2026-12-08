@@ -284,7 +284,7 @@
           </div>
 
           <div v-if="registrationVerified" class="section-card">
-            <div class="section-header"><h3 class="section-title">STEP 4 - Owner approval and provisioning</h3><span class="text-xs" style="color:#fbbf24">OWNER APPROVAL REQUIRED</span></div>
+            <div class="section-header"><h3 class="section-title">STEP 4 - Owner approval and provisioning</h3><span class="text-xs" :style="ownerApproved ? 'color:#34d399' : 'color:#fbbf24'">{{ ownerApproved ? 'OWNER APPROVED' : 'OWNER APPROVAL REQUIRED' }}</span></div>
             <div class="section-body space-y-2 text-xs">
               <div>Router: <span class="text-white">{{ enrollmentVerification?.router_name || enrollmentVerification?.router_id }}</span></div>
               <div>Serial: <span class="text-white">{{ enrollmentVerification?.serial_number }}</span></div>
@@ -365,6 +365,8 @@
               <option value="online">Online</option>
               <option value="pending">Pending Provisioning</option>
               <option value="offline">Offline</option>
+              <option value="degraded">Degraded</option>
+              <option value="unknown">Unknown</option>
             </select>
           </div>
         </div>
@@ -375,7 +377,7 @@
             <div class="flex items-center justify-between mb-3">
               <div class="flex items-center gap-2.5">
                 <div class="relative">
-                  <div class="w-3 h-3 rounded-full" :class="r.status === 'online' ? 'bg-green-500' : 'bg-red-500'"></div>
+                  <div class="w-3 h-3 rounded-full" :class="r.status === 'online' ? 'bg-green-500' : r.status === 'degraded' ? 'bg-yellow-500' : r.status === 'unknown' ? 'bg-gray-500' : 'bg-red-500'"></div>
                   <div v-if="r.status === 'online'" class="pulse-online absolute inset-0"></div>
                 </div>
                 <span class="font-semibold text-white group-hover:text-[#FF7A30] transition-colors">{{ r.router_name || r.router_id }}</span>
@@ -390,7 +392,7 @@
                 <span v-else-if="r.setup_status === 'configuring'" class="text-xs px-2 py-0.5 rounded-full" style="background: rgba(59,130,246,0.15); color: #60a5fa" title="Config pushed, router pulling">
                   CONNECTING
                 </span>
-                <span v-else class="text-xs px-2 py-0.5 rounded-full" :class="r.status === 'online' ? 'bg-green-500/10 text-green-400' : 'bg-red-500/10 text-red-400'">{{ (r.status || 'offline').toUpperCase() }}</span>
+                <span v-else class="text-xs px-2 py-0.5 rounded-full" :class="r.status === 'online' ? 'bg-green-500/10 text-green-400' : r.status === 'degraded' ? 'bg-yellow-500/10 text-yellow-400' : r.status === 'unknown' ? 'bg-gray-500/10 text-gray-400' : 'bg-red-500/10 text-red-400'">{{ (r.status || 'unknown').toUpperCase() }}</span>
               </div>
             </div>
             <div class="text-sm space-y-1.5 mb-3" style="color: #9ca3af">
@@ -523,7 +525,7 @@
       <div class="section-card w-full max-w-3xl max-h-[90vh] overflow-y-auto">
         <div class="p-5 flex items-center justify-between" style="border-bottom: 1px solid var(--border)">
           <div class="flex items-center gap-3">
-            <div class="w-3 h-3 rounded-full" :class="detailRouter.status === 'online' ? 'bg-green-500' : 'bg-red-500'"></div>
+            <div class="w-3 h-3 rounded-full" :class="detailRouter.status === 'online' ? 'bg-green-500' : detailRouter.status === 'degraded' ? 'bg-yellow-500' : detailRouter.status === 'unknown' ? 'bg-gray-500' : 'bg-red-500'"></div>
             <div>
               <h3 class="text-lg font-bold text-white">{{ detailRouter.router_name || detailRouter.router_id }}</h3>
               <p class="text-xs" style="color: #6b7280">{{ detailRouter.router_id }} &middot; {{ detailRouter.host }}:{{ detailRouter.port || 8728 }}</p>
@@ -532,6 +534,8 @@
           <button @click="closeDetail" class="p-2 rounded-lg" style="color: #6b7280"><i class="fas fa-times text-lg hover:text-white"></i></button>
         </div>
         <div class="p-5 space-y-4">
+          <p v-if="detailLoading" class="text-xs" style="color:#9ca3af">Checking RouterOS management API…</p>
+          <p v-else-if="detailError" class="text-xs" style="color:#fbbf24">RouterOS information unavailable: {{ detailError }}</p>
           <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
             <div class="p-3 rounded-xl text-center" style="background: rgba(59,130,246,0.08)" :title="`${detailRouter.active_bundle_users || 0} with active bundles`">
               <p class="text-xl font-bold text-white">{{ detailRouter.customer_count ?? detailRouter.total_users ?? 0 }}</p><p class="text-xs" style="color: #6b7280">Customers</p>
@@ -684,6 +688,8 @@ const editing = ref(null)
 const saving = ref(false)
 const form = ref({ router_id: '', router_name: '', host: '', port: 8728, user: 'admin', password: '', ssid: '', location_id: null })
 const detailRouter = ref(null)
+const detailLoading = ref(false)
+const detailError = ref('')
 
 // WireGuard
 const wgServer = ref({})
@@ -713,13 +719,18 @@ const detailInfoItems = computed(() => {
   if (!detailRouter.value) return []
   const r = detailRouter.value
   return [
-    { label: 'Model', value: r.model },
+    { label: 'Model', value: r.live_model || r.model },
     { label: 'Firmware', value: r.firmware_version },
+    { label: 'Live RouterOS version', value: r.live_version },
     { label: 'Serial', value: r.serial_number },
     { label: 'SSID', value: r.ssid },
     { label: 'Location', value: r.location_name },
     { label: 'WireGuard IP', value: r.wireguard_ip },
-    { label: 'WireGuard Configured', value: r.wireguard_configured ? 'Yes' : 'No' }
+    { label: 'WireGuard Configured', value: r.wireguard_configured ? 'Yes' : 'No' },
+    { label: 'Heartbeat', value: r.last_heartbeat_at ? formatDate(r.last_heartbeat_at) : 'Not observed' },
+    { label: 'Last authenticated poll', value: r.last_poll_at ? formatDate(r.last_poll_at) : 'Not observed' },
+    { label: 'Configuration verified', value: r.setup_completed_at ? formatDate(r.setup_completed_at) : 'Not verified' },
+    { label: 'Management API check', value: r.live_checked_at || 'Not checked' }
   ]
 })
 
@@ -765,14 +776,17 @@ async function loadRouters() {
       const current = liveById.get(String(router.router_id))
       return current ? {
         ...router,
-        status: current.isOnline ? 'online' : 'offline',
-        apiReachable: !!current.apiReachable,
+        status: current.operationalState || 'unknown',
+        apiReachable: current.apiReachable === true,
         total_users: Number(current.totalUsers ?? router.customer_count ?? 0),
-        active_users: current.apiReachable ? Number(current.activeUsers || 0) : null,
-        cpu_load: current.apiReachable ? Number(current.cpu || 0) : null,
-        memory_usage: current.apiReachable ? Number(current.memory || 0) : null,
+        active_users: current.apiReachable === true ? current.activeUsers : null,
+        cpu_load: current.apiReachable === true ? current.cpu : null,
+        memory_usage: current.apiReachable === true ? current.memory : null,
         live_checked_at: new Date().toISOString(),
         last_handshake: current.lastHandshakeAt || null,
+        last_heartbeat_at: current.lastHeartbeatAt || null,
+        last_poll_at: current.lastPollAt || null,
+        setup_completed_at: current.lastConfigurationVerifiedAt || null,
       } : router
     })
   }
@@ -1017,6 +1031,7 @@ const rotationExpiresAt = ref(null)
 const pendingRouters = computed(() => routers.value.filter(r => r.setup_status === 'pending'))
 const preparationVerified = computed(() => !!enrollmentVerification.value?.preparation_verified_at)
 const registrationVerified = computed(() => enrollmentVerification.value?.registration_verified === true)
+const ownerApproved = computed(() => ['configuring', 'configured'].includes(enrollmentVerification.value?.setup_status))
 const enrolledRouter = computed(() => routers.value.find(r => String(r.router_id) === String(enrollmentVerification.value?.router_id)) || null)
 
 function formatDate(value) { return value ? new Date(value).toLocaleString() : 'Not yet observed' }
@@ -1178,10 +1193,41 @@ function editRouter(r) {
   showForm.value = true
 }
 
-function viewRouter(r) { detailRouter.value = r }
+async function viewRouter(r) {
+  detailRouter.value = { ...r }
+  detailLoading.value = true
+  detailError.value = ''
+  try {
+    const response = await adminGet(`/routers/${encodeURIComponent(r.router_id)}/status`)
+    if (!response.success || !response.status?.managementReachable) {
+      throw new Error(response.message || 'RouterOS returned no verified telemetry')
+    }
+    const live = response.status
+    if (detailRouter.value?.router_id !== r.router_id) return
+    detailRouter.value = {
+      ...detailRouter.value,
+      apiReachable: true,
+      active_users: live.activeUsers,
+      cpu_load: live.cpu,
+      memory_usage: live.memory,
+      live_version: live.version,
+      live_model: live.boardName,
+      live_checked_at: live.lastChecked
+    }
+  } catch (error) {
+    if (detailRouter.value?.router_id === r.router_id) {
+      detailRouter.value = { ...detailRouter.value, apiReachable: false }
+      detailError.value = error.response?.data?.message || error.message || 'RouterOS management API did not respond'
+    }
+  } finally {
+    detailLoading.value = false
+  }
+}
 
 function closeDetail() {
   detailRouter.value = null
+  detailLoading.value = false
+  detailError.value = ''
   rotationScript.value = ''
   rotationExpiresAt.value = null
   rotationRouterId.value = ''
@@ -1222,8 +1268,9 @@ async function connectRouter(r) {
   if (!confirm('Retry provisioning "' + (r.router_name || r.router_id) + '" now? The system also retries automatically on the router’s next authenticated poll.')) return
   try {
     const res = await adminPost('/routers/' + r.router_id + '/connect')
-    showToast(res.message || 'Router connected — configuring')
-    await loadRouters()
+    showToast(res.message || 'Router approved — configuring')
+    if (activeEnrollment.value?.sessionId) await refreshEnrollmentVerification()
+    else await loadRouters()
   } catch (e) { showToast(e.response?.data?.message || e.message || 'Connect failed', 'error') }
 }
 

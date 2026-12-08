@@ -439,6 +439,7 @@ async function serveProvisioningStatus(req, res) {
         const [rows] = await db.execute('SELECT setup_status FROM mikrotiks WHERE router_id = ?', [req.routerID]);
         let setupStatus = rows[0]?.setup_status;
         if (!setupStatus) return res.status(404).json({ success: false, message: 'Router not found' });
+        await db.execute('UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [req.routerID]);
         if (setupStatus === 'pending') {
             try {
                 const provisioning = await connectRouter(req.routerID, { requestId: req.requestId || null });
@@ -484,6 +485,11 @@ async function serveScript(req, res) {
             routerId: routerID,
             requestId: req.requestId || null
         });
+
+        // This timestamp means an authenticated polling request was accepted
+        // and processed. It is deliberately separate from heartbeat and from
+        // proof that the downloaded RouterOS script was executed.
+        await db.execute('UPDATE mikrotiks SET last_poll_at = NOW() WHERE router_id = ?', [routerID]);
 
         res.set('Cache-Control', 'no-store, private');
         res.set('Pragma', 'no-cache');

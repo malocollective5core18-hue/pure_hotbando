@@ -101,12 +101,14 @@ async function resolveRouter({ serial, identity, model, firmware, publicIp, rout
         normalizeRouterId(routerId);
         const id = routerIdFromSerial(serial);
         const name = identity || `HotBando ${id}`;
+        const routerApiUser = MIKROTIK_API_PASSWORD ? 'hotbando-api' : 'admin';
+        const routerApiPassword = MIKROTIK_API_PASSWORD || '';
         const [result] = await executor.execute(
             `INSERT INTO mikrotiks
                 (router_id, router_name, host, port, \`user\`, password, ssid, status, setup_status, setup_step,
                  serial_number, model, firmware_version, location_id)
-             VALUES (?, ?, '', 8728, 'admin', ?, ?, 'offline', 'pending', 1, ?, ?, ?, ?)`,
-            [id, name, encrypt('admin'), DEFAULT_SSID, serial || null, model || null, firmware || null, locationId || null]
+             VALUES (?, ?, '', 8728, ?, ?, ?, 'offline', 'pending', 1, ?, ?, ?, ?)`,
+            [id, name, routerApiUser, encrypt(routerApiPassword), DEFAULT_SSID, serial || null, model || null, firmware || null, locationId || null]
         );
         const [rows] = await executor.execute('SELECT * FROM mikrotiks WHERE id = ?', [result.insertId]);
         router = rows[0] || null;

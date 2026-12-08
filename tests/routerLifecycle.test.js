@@ -29,6 +29,7 @@ describe('heartbeat / handshake freshness', () => {
         expect(isFreshHandshake(handshake, { now: NOW })).toBe(true);
         expect(isFreshHandshake(oldHandshake, { now: NOW })).toBe(false);
         expect(isFreshHandshake(0, { now: NOW })).toBe(false);
+        expect(isFreshHandshake((NOW + 60 * 60_000) / 1000, { now: NOW })).toBe(false);
         expect(Number.isNaN(toEpochMs(undefined))).toBe(true);
     });
 });
@@ -36,44 +37,62 @@ describe('heartbeat / handshake freshness', () => {
 describe('operational state derivation (no DB writes)', () => {
     const base = { now: NOW };
 
-    test('registered / configuring / awaiting / verifying', () => {
+    test('registered / configuring / awaiting / verifying use heartbeat evidence', () => {
         expect(deriveOperationalState({ setup_status: 'pending', ...base })).toBe('registered');
-        expect(deriveOperationalState({ setup_status: 'configuring', last_seen: fresh, ...base })).toBe('verifying');
-        expect(deriveOperationalState({ setup_status: 'configuring', last_seen: stale, ...base })).toBe('awaiting_connection');
+        expect(deriveOperationalState({ setup_status: 'configuring', last_heartbeat_at: fresh, ...base })).toBe('verifying');
+        expect(deriveOperationalState({ setup_status: 'configuring', last_heartbeat_at: stale, ...base })).toBe('awaiting_connection');
     });
 
     test('recent heartbeat + fresh handshake => online', () => {
         expect(deriveOperationalState({
-            status: 'online', setup_status: 'configured', last_seen: fresh,
+            status: 'offline', setup_status: 'configured', last_heartbeat_at: fresh,
             handshakeEpochSeconds: handshake, ...base
         })).toBe('online');
     });
 
-    test('stale or missing heartbeat => offline', () => {
+    test('heartbeat and handshake must both be fresh; partial evidence is degraded', () => {
         expect(deriveOperationalState({
-            status: 'online', setup_status: 'configured', last_seen: stale,
+            status: 'online', setup_status: 'configured', last_heartbeat_at: stale,
             handshakeEpochSeconds: handshake, ...base
+        })).toBe('degraded');
+        expect(deriveOperationalState({
+            status: 'online', setup_status: 'configured', last_heartbeat_at: fresh,
+            handshakeEpochSeconds: oldHandshake, ...base
+        })).toBe('degraded');
+    });
+
+    test('stale evidence is offline; no evidence is unknown even if DB says online', () => {
+        expect(deriveOperationalState({
+            status: 'online', setup_status: 'configured', last_heartbeat_at: stale,
+            handshakeEpochSeconds: oldHandshake, ...base
         })).toBe('offline');
-        expect(deriveOperationalState({ status: 'offline', setup_status: 'configured', ...base })).toBe('offline');
+        expect(deriveOperationalState({ status: 'online', setup_status: 'configured', ...base })).toBe('unknown');
+        expect(deriveOperationalState({
+            status: 'online', setup_status: 'configured', last_seen: fresh, ...base
+        })).toBe('unknown');
+        expect(deriveOperationalState({
+            status: 'offline', setup_status: 'configured', last_heartbeat_at: stale,
+            vpnRunning: null, ...base
+        })).toBe('unknown');
     });
 
     test('failed VPN => degraded; configured but not yet online stays configured', () => {
         expect(deriveOperationalState({
-            status: 'online', setup_status: 'configured', last_seen: fresh,
+            status: 'online', setup_status: 'configured', last_heartbeat_at: fresh,
             handshakeEpochSeconds: oldHandshake, ...base
         })).toBe('degraded');
         expect(deriveOperationalState({
-            status: 'offline', setup_status: 'configured', last_seen: fresh,
+            status: 'offline', setup_status: 'configured', last_heartbeat_at: fresh,
             vpnRunning: false, ...base
         })).toBe('degraded');
         expect(deriveOperationalState({
-            status: 'offline', setup_status: 'configured', last_seen: fresh, ...base
-        })).toBe('configured');
+            status: 'offline', setup_status: 'configured', last_heartbeat_at: fresh, ...base
+        })).toBe('degraded');
     });
 
     test('explicit failure wins over all other signals', () => {
         expect(deriveOperationalState({
-            status: 'online', setup_status: 'failed', last_seen: fresh,
+            status: 'online', setup_status: 'failed', last_heartbeat_at: fresh,
             handshakeEpochSeconds: handshake, ...base
         })).toBe('failed');
     });
@@ -88,11 +107,11 @@ describe('operational state derivation (no DB writes)', () => {
 
 describe('online promotion guard', () => {
     test('requires configured, fresh heartbeat and a fresh handshake when present', () => {
-        const ok = { setup_status: 'configured', last_seen: fresh, handshakeEpochSeconds: handshake };
+        const ok = { setup_status: 'configured', last_heartbeat_at: fresh, handshakeEpochSeconds: handshake };
         expect(canPromoteToOnline({ ...ok, now: NOW })).toBe(true);
         expect(canPromoteToOnline({ ...ok, setup_status: 'configuring', now: NOW })).toBe(false);
-        expect(canPromoteToOnline({ ...ok, last_seen: stale, now: NOW })).toBe(false);
+        expect(canPromoteToOnline({ ...ok, last_heartbeat_at: stale, now: NOW })).toBe(false);
         expect(canPromoteToOnline({ ...ok, handshakeEpochSeconds: oldHandshake, now: NOW })).toBe(false);
-        expect(canPromoteToOnline({ setup_status: 'configured', last_seen: fresh, vpnRunning: false, now: NOW })).toBe(false);
+        expect(canPromoteToOnline({ setup_status: 'configured', last_heartbeat_at: fresh, vpnRunning: false, now: NOW })).toBe(false);
     });
 });

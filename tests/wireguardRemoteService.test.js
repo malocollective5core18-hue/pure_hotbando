@@ -68,4 +68,17 @@ describe('Render to host-managed WireGuard service', () => {
         expect(result.peers[0].status).toBe('online');
         expect(result.peers[0].lastHandshakeAt).toBeTruthy();
     });
+
+    test('a future-dated host handshake is not treated as an operational connection', async () => {
+        db.execute.mockResolvedValueOnce([[{
+            router_id: 'HB-1', router_name: 'Site 1', wireguard_ip: '10.7.0.8',
+            wireguard_public_key: 'routerKey', status: 'online', last_seen: new Date().toISOString(),
+            wireguard_configured: 1, setup_status: 'configured'
+        }]]);
+        hostAgent.request.mockImplementation(async operation => operation === 'server-identity'
+            ? { result: { publicKey: SERVER_PUBLIC_KEY } }
+            : { result: { running: true, peerHandshakes: { routerKey: Math.floor(Date.now() / 1000) + 3600 }, activePeers: 1 } });
+        const result = await wireguard.getWireGuardPeers();
+        expect(result.peers[0].status).toBe('offline');
+    });
 });

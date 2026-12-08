@@ -143,18 +143,10 @@ class MikrotikService {
      */
     async getRouterConnection(routerID) {
         try {
-            // Quick check: if router is known offline, don't try to connect
             const db = require('../config/database');
             const isNumericId = /^\d+$/.test(String(routerID));
-            const [routers] = await db.execute(
-                isNumericId
-                    ? 'SELECT status FROM mikrotiks WHERE id = ?'
-                    : 'SELECT status FROM mikrotiks WHERE router_id = ?',
-                [isNumericId ? parseInt(routerID) : routerID]
-            );
-            if (routers.length > 0 && routers[0].status === 'offline') {
-                throw new Error('Router is offline');
-            }
+            // Persisted offline status is not a reachability gate. A router
+            // marked offline must still be probeable so it can recover.
             // Check if we have an existing connection
             if (this.connections.has(routerID)) {
                 const existingConn = this.connections.get(routerID);
@@ -172,7 +164,7 @@ class MikrotikService {
                 }
             }
 
-            // Get router details from database (reuse variables from offline check above)
+            // Get router details from the database.
             const [routerDetails] = await db.execute(
                 isNumericId
                     ? 'SELECT * FROM mikrotiks WHERE id = ?'
@@ -189,25 +181,15 @@ class MikrotikService {
             const router = routerRows[0];
             const { decrypt, isEncrypted } = require('./encryption');
             const routerPassword = isEncrypted(router.password) ? decrypt(router.password) : router.password;
-            const dbWhere = isNumericId ? 'id = ?' : 'router_id = ?';
-            const dbValue = isNumericId ? parseInt(routerID) : routerID;
-
-            // Try passwords: DB password first, then 'admin' (provisioning default),
-            // then MIKROTIK_API_PASSWORD, then empty (default RouterOS)
-            const apiPassword = process.env.MIKROTIK_API_PASSWORD || 'HotBandoApi2024!Secure';
-            const passwordsToTry = [routerPassword];
-            if (routerPassword !== 'admin') passwordsToTry.push('admin');
-            if (routerPassword !== apiPassword) passwordsToTry.push(apiPassword);
-            if (routerPassword !== '') passwordsToTry.push('');
-
-            let lastError = null;
-            for (const pwd of passwordsToTry) {
-                try {
+            if (typeof routerPassword !== 'string' || routerPassword.length === 0) {
+                throw new Error('Router API password is not configured. Set MIKROTIK_API_PASSWORD and provision the dedicated HotBando API user, or save an explicit router credential.');
+            }
+            try {
                     // Create new connection (works via WireGuard if host is WG IP)
                     const conn = new RouterOSAPI({
                         host: router.host,
                         user: router.user,
-                        password: pwd,
+                        password: routerPassword,
                         port: router.port || 8728,
                         timeout: router.timeout || 10
                     });
@@ -219,60 +201,19 @@ class MikrotikService {
                     this._patchConnectionWrites(conn);
                     this.connections.set(routerID, conn);
 
-                    // If a different password worked, update DB to match
-                    if (pwd !== routerPassword) {
-                        const { encrypt } = require('./encryption');
-                        await db.execute(
-                            `UPDATE mikrotiks SET password = ? WHERE ${dbWhere}`,
-                            [encrypt(pwd), dbValue]
-                        );
-                        console.log(`⚠️ Updated router ${router.router_name} password to match router`);
-                    }
-
-                    // Update router status
-                    await db.execute(
-                        `UPDATE mikrotiks SET status = "online", last_seen = NOW() WHERE ${dbWhere}`,
-                        [dbValue]
-                    );
-
                     console.log(`✅ Connected to router ${router.router_name} (${router.host})`);
                     return conn;
-                } catch (err) {
-                    lastError = err;
-                }
+            } catch (err) {
+                throw err;
             }
-
-            throw lastError;
         } catch (error) {
             console.error(`❌ Router connection error for ${routerID}:`, error.message);
 
-            // Don't override status to offline for configured routers —
-            // the heartbeat is the source of truth for online/offline.
-            // Only set offline for pending/configuring routers that haven't
-            // been fully provisioned yet.
-            const db = require('../config/database');
-            const isNumericId = /^\d+$/.test(String(routerID));
-            const [rows] = await db.execute(
-                isNumericId
-                    ? 'SELECT setup_status FROM mikrotiks WHERE id = ?'
-                    : 'SELECT setup_status FROM mikrotiks WHERE router_id = ?',
-                [isNumericId ? parseInt(routerID) : routerID]
-            );
-            const setupStatus = rows[0]?.setup_status;
-            if (setupStatus !== 'configured') {
-                await db.execute(
-                    isNumericId
-                        ? 'UPDATE mikrotiks SET status = "offline" WHERE id = ?'
-                        : 'UPDATE mikrotiks SET status = "offline" WHERE router_id = ?',
-                    [isNumericId ? parseInt(routerID) : routerID]
-                );
-            }
+            // A failed direct management probe must not overwrite heartbeat,
+            // setup, or WireGuard evidence. Callers receive the typed error.
 
             if (error instanceof RouterOSOperationError) throw error;
-            const code = error.message === 'Router is offline'
-                ? 'HB-MIKROTIK-ROUTER-OFFLINE'
-                : 'HB-MIKROTIK-CONNECTION-FAILED';
-            throw new RouterOSOperationError(code, `router:${routerID}`, undefined, error, error.message);
+            throw new RouterOSOperationError('HB-MIKROTIK-CONNECTION-FAILED', `router:${routerID}`, undefined, error, error.message);
         }
     }
 
@@ -795,42 +736,16 @@ class MikrotikService {
     }
 
     async getRouterHealth(routerID) {
-        // Return DB status without making API calls to avoid crashes
-        try {
-            const db = require('../config/database');
-            const isNumericId = /^\d+$/.test(String(routerID));
-            const [rows] = await db.execute(
-                isNumericId
-                    ? 'SELECT status, last_seen FROM mikrotiks WHERE id = ?'
-                    : 'SELECT status, last_seen FROM mikrotiks WHERE router_id = ?',
-                [isNumericId ? parseInt(routerID) : routerID]
-            );
-            const router = rows[0];
-            const isOnline = router && router.status === 'online';
-            return {
-                routerID: routerID,
-                status: isOnline ? 'online' : 'offline',
-                connectedUsers: 0,
-                cpu: 0,
-                memory: 0,
-                uptime: isOnline ? 'Online' : '0s',
-                version: 'unknown',
-                identity: 'unknown',
-                lastSeen: router ? router.last_seen : new Date()
-            };
-        } catch (error) {
-            return {
-                routerID: routerID,
-                status: 'offline',
-                connectedUsers: 0,
-                cpu: 0,
-                memory: 0,
-                uptime: '0s',
-                version: 'unknown',
-                identity: 'unknown',
-                lastSeen: new Date()
-            };
+        // Health means a successful live RouterOS response, not a stored DB
+        // status. Return explicit unavailable telemetry on connection failure.
+        const result = await this.getFullRouterStatus(routerID);
+        if (!result.success) {
+            return { routerID, status: 'unknown', connectedUsers: null, cpu: null, memory: null,
+                uptime: null, version: null, identity: null, apiReachable: false,
+                error: result.status?.error || 'RouterOS API did not return telemetry' };
         }
+        return { ...result.status, status: 'online', apiReachable: true,
+            connectedUsers: result.status.activeUsers };
     }
 
     async rebootRouter(routerID) {
@@ -1296,18 +1211,24 @@ class MikrotikService {
         try {
             const conn = await this.getRouterConnection(routerID);
 
-            // Fetch all data in parallel
+            // Fetch required telemetry in parallel. A failed command must not
+            // become a successful response filled with fabricated zeroes.
             const [
                 identityResult,
                 resourceResult,
                 sessionsResult,
                 interfacesResult
             ] = await Promise.all([
-                conn.write('/system/identity/print').catch(() => [{}]),
-                conn.write('/system/resource/print').catch(() => [{}]),
-                conn.write('/ip/hotspot/active/print').catch(() => []),
-                conn.write('/interface/print').catch(() => [])
+                conn.write('/system/identity/print'),
+                conn.write('/system/resource/print'),
+                conn.write('/ip/hotspot/active/print'),
+                conn.write('/interface/print')
             ]);
+
+            if (!identityResult?.[0]?.name || !resourceResult?.[0]?.version ||
+                !Array.isArray(sessionsResult) || !Array.isArray(interfacesResult)) {
+                throw new RouterOSOperationError('HB-MIKROTIK-MALFORMED-RESPONSE', 'dashboard-telemetry');
+            }
 
             const identity = identityResult[0] || {};
             const resource = resourceResult[0] || {};
@@ -1315,25 +1236,29 @@ class MikrotikService {
             const interfaces = interfacesResult || [];
 
             // Calculate memory usage percentage
-            const totalMem = parseInt(resource['total-memory']) || 1;
-            const freeMem = parseInt(resource['free-memory']) || 0;
+            const totalMem = Number.parseInt(resource['total-memory'], 10);
+            const freeMem = Number.parseInt(resource['free-memory'], 10);
+            if (!Number.isFinite(totalMem) || totalMem <= 0 || !Number.isFinite(freeMem) || freeMem < 0) {
+                throw new RouterOSOperationError('HB-MIKROTIK-MALFORMED-RESPONSE', '/system/resource/print');
+            }
             const memoryUsage = Math.round(((totalMem - freeMem) / totalMem) * 100);
 
             return {
                 success: true,
                 status: {
                     routerID,
-                    identity: identity.name || 'Unknown',
+                    managementReachable: true,
+                    identity: identity.name,
                     isOnline: true,
-                    uptime: resource.uptime || '0s',
-                    version: resource.version || 'Unknown',
-                    cpu: parseInt(resource['cpu-load']) || 0,
+                    uptime: resource.uptime || null,
+                    version: resource.version,
+                    cpu: Number.isFinite(Number(resource['cpu-load'])) ? Number(resource['cpu-load']) : null,
                     memory: memoryUsage,
                     activeUsers: sessions.length,
                     interfaces: interfaces.filter(i => !i.disabled).length,
                     totalInterfaces: interfaces.length,
-                    platform: resource.platform || 'Unknown',
-                    boardName: resource['board-name'] || 'Unknown',
+                    platform: resource.platform || null,
+                    boardName: resource['board-name'] || null,
                     lastChecked: new Date().toISOString()
                 }
             };
@@ -1343,7 +1268,8 @@ class MikrotikService {
                 success: false,
                 status: {
                     routerID,
-                    identity: 'Unknown',
+                    managementReachable: false,
+                    identity: null,
                     isOnline: false,
                     error: error.message,
                     lastChecked: new Date().toISOString()

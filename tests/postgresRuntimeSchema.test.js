@@ -5,6 +5,7 @@ const root = path.join(__dirname, '..');
 const initialSchema = fs.readFileSync(path.join(root, 'database/schema.postgres.sql'), 'utf8');
 const supabaseInitial = fs.readFileSync(path.join(root, 'supabase/migrations/20261205000000_initial_schema.sql'), 'utf8');
 const runtimeMigration = fs.readFileSync(path.join(root, 'supabase/migrations/20261205100000_runtime_scheduler_columns.sql'), 'utf8');
+const routerPollMigration = fs.readFileSync(path.join(root, 'supabase/migrations/20261208100000_router_poll_evidence.sql'), 'utf8');
 
 describe('PostgreSQL runtime schema contract', () => {
     test('fresh schema and Supabase bootstrap match and provide the ad lifecycle columns', () => {
@@ -27,5 +28,10 @@ describe('PostgreSQL runtime schema contract', () => {
         expect(runtimeMigration).toMatch(/SET payout_amount = amount - fee\s+WHERE payout_amount IS NULL/i);
         expect(runtimeMigration).toMatch(/SET requested_at = created_at\s+WHERE requested_at IS NULL/i);
         expect(runtimeMigration).not.toMatch(/UPDATE reseller_withdrawals\s+SET order_reference/i);
+    });
+
+    test('router poll evidence exists in fresh PostgreSQL schema and an idempotent upgrade migration', () => {
+        expect(initialSchema).toMatch(/"last_poll_at" TIMESTAMP NULL/);
+        expect(routerPollMigration).toMatch(/ALTER TABLE mikrotiks\s+ADD COLUMN IF NOT EXISTS last_poll_at TIMESTAMP NULL/i);
     });
 });

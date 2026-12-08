@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS "mikrotiks" (
   "total_bandwidth_mbps" INT DEFAULT 100,
   "last_seen" TIMESTAMP NULL,
   "last_heartbeat_at" TIMESTAMP NULL,
+  "last_poll_at" TIMESTAMP NULL,
   "firmware_version" VARCHAR(50) NULL,
   "model" VARCHAR(100) NULL,
   "serial_number" VARCHAR(100) NULL,
