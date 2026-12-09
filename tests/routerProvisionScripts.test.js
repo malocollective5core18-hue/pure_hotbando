@@ -38,6 +38,37 @@ jest.mock('../utils/routerIdentity', () => ({
 
 const routerProvision = require('../utils/routerProvision');
 
+function routerOsDelimiterError(source) {
+    const pairs = { ')': '(', '}': '{', ']': '[' };
+    const stack = [];
+    let quoted = false;
+    let escaped = false;
+    let comment = false;
+    for (let index = 0; index < source.length; index++) {
+        const char = source[index];
+        if (comment) {
+            if (char === '\n') comment = false;
+            continue;
+        }
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (char === '\\') escaped = true;
+            else if (char === '"') quoted = false;
+            continue;
+        }
+        if (char === '"') { quoted = true; continue; }
+        if (char === '#') { comment = true; continue; }
+        if ('([{'.includes(char)) stack.push({ char, index });
+        else if (')]}'.includes(char)) {
+            const opening = stack.pop();
+            if (!opening || opening.char !== pairs[char]) return { type: 'unexpected-close', char, index };
+        }
+    }
+    if (quoted) return { type: 'unterminated-string' };
+    if (stack.length) return { type: 'unclosed-delimiter', ...stack[stack.length - 1] };
+    return null;
+}
+
 describe('independent RouterOS enrollment steps', () => {
     const sessionId = '123e4567-e89b-42d3-a456-426614174000';
     const prep = routerProvision.generatePreparationScript({ sessionId, preparationToken: 'p'.repeat(43) });
@@ -294,6 +325,17 @@ describe('authenticated poller credential replacement', () => {
         expect(retire).toBeGreaterThan(activate);
         expect(script).toContain('# HOTBANDO-REFRESH-VERIFIED-V1');
         expect(script).toContain('# HOTBANDO-REFRESH-ACTIVATED-V1');
+    });
+
+    test('complete packaged RouterOS script is delimiter-balanced and both embedded scheduler events remain complete', () => {
+        const packaged = routerProvision.createProvisioningPackage(script).body;
+        expect(routerOsDelimiterError(packaged)).toBeNull();
+        expect(packaged).toContain(':if (!$hbStatusHandled and ((([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) or (([:typeof $hbPendingPosition] != "nil") and ($hbPendingPosition = 0)))) do={');
+        expect(packaged.match(/\/api\/zero-touch\/poller-refresh\/activate/g)).toHaveLength(3);
+        expect(packaged).toContain('/api/zero-touch/heartbeat');
+        expect(packaged).toContain('/api/zero-touch/provision/status');
+        expect(packaged).toContain('name="hotbando-poll-next" interval=2m start-time=startup disabled=yes');
+        expect(packaged).toContain('name="hotbando-heartbeat-next" interval=2m start-time=startup disabled=yes');
     });
 
     test('is retry-safe and refuses duplicate or operator-owned scheduler conflicts without exposing secrets in logs', () => {

@@ -530,7 +530,7 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
       :set hbStatusHandled true
       :log error ("HotBando status response rejected: unknown first-line marker bytes=" . $hbStatusSize)
     }
-    :if (!$hbStatusHandled and ((([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) or (([:typeof $hbPendingPosition] != "nil") and ($hbPendingPosition = 0))) do={
+    :if (!$hbStatusHandled and ((([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) or (([:typeof $hbPendingPosition] != "nil") and ($hbPendingPosition = 0)))) do={
       :set hbStatusHandled true
       :local hbAppliedMarkerFiles [/file find where name="hotbando-config-applied.txt"]
       :local hbConfigAlreadyApplied false
