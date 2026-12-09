@@ -663,6 +663,8 @@ function generatePollerRefreshScript({ routerID, routerName, assignedIp, credent
     const id = sanitize(routerID);
     const poll = sanitize(credentials.pollToken);
     const activationPrelude = `
+  :local hbRefreshPoller [/system scheduler find where comment="HotBando poll refresh v1"]
+  :if ([:len $hbRefreshPoller] = 1) do={
   :local hbRefreshFile "hb-refresh-activate.txt"
   :do { /file remove [find name=$hbRefreshFile] } on-error={}
   :local hbActivationFailed false
@@ -673,14 +675,19 @@ function generatePollerRefreshScript({ routerID, routerName, assignedIp, credent
     :local hbActivationResponse [/file get [/file find name=$hbRefreshFile] contents as-string]
     :local hbActivated [:find $hbActivationResponse "# HOTBANDO-REFRESH-ACTIVATED-V1"]
     :if (([:typeof $hbActivated] != "nil") and ($hbActivated = 0)) do={
-      :local hbRefreshPoll [/system scheduler find where name="hotbando-poll-next" and comment="HotBando poll refresh v1"]
-      :local hbRefreshHeartbeat [/system scheduler find where name="hotbando-heartbeat-next" and comment="HotBando heartbeat refresh v1"]
+      :local hbRefreshPoll [/system scheduler find where comment="HotBando poll refresh v1"]
+      :local hbRefreshHeartbeat [/system scheduler find where comment="HotBando heartbeat refresh v1"]
+      :if ([:len $hbRefreshHeartbeat] = 0) do={ :set hbRefreshHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment="HotBando heartbeat v3"] }
       :if (([:len $hbRefreshPoll] = 1) and ([:len $hbRefreshHeartbeat] = 1)) do={
-        :do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
-        :do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v3"] } on-error={}
-        /system scheduler set $hbRefreshPoll name="hotbando-poll" comment="HotBando poll v3"
-        /system scheduler set $hbRefreshHeartbeat name="hotbando-heartbeat" comment="HotBando heartbeat v3"
+        :local hbLegacyPoll [/system scheduler find where name="hotbando-poll" and comment="HotBando poll v3"]
+        :local hbLegacyHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment="HotBando heartbeat v3"]
+        :if (([:len $hbLegacyPoll] = 1) and ($hbLegacyPoll != $hbRefreshPoll)) do={ /system scheduler remove numbers=$hbLegacyPoll }
+        :if (([:len $hbLegacyHeartbeat] = 1) and ($hbLegacyHeartbeat != $hbRefreshHeartbeat)) do={ /system scheduler remove numbers=$hbLegacyHeartbeat }
+        /system scheduler set $hbRefreshPoll name="hotbando-poll" comment="HotBando poll refresh v1"
+        /system scheduler set $hbRefreshHeartbeat name="hotbando-heartbeat" comment="HotBando heartbeat refresh v1"
         /system scheduler enable numbers=$hbRefreshHeartbeat
+        /system scheduler set $hbRefreshHeartbeat comment="HotBando heartbeat v3"
+        /system scheduler set $hbRefreshPoll comment="HotBando poll v3"
         :log info "HotBando replacement poller activated; previous schedulers retired"
       } else={
         :log error ("HotBando activation confirmed but candidate scheduler set is incomplete poll=" . [:len $hbRefreshPoll] . " heartbeat=" . [:len $hbRefreshHeartbeat])
@@ -716,6 +723,7 @@ function generatePollerRefreshScript({ routerID, routerName, assignedIp, credent
     }
   }
   :do { /file remove [find name=$hbRefreshFile] } on-error={}
+  }
 `;
     // Only the replacement poll scheduler retries activation. The refresh
     // launcher and heartbeat scheduler must not race that one authority.
@@ -1783,7 +1791,7 @@ function getProvisioningSourceCommit() {
             cwd: path.resolve(__dirname, '..'),
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
-            timeout: 1000
+            timeout: 5000
         }).trim();
         if (/^[a-f0-9]{40}$/i.test(checkedOutCommit)) return checkedOutCommit.toLowerCase();
     } catch (_) {

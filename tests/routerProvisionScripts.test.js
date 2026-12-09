@@ -318,8 +318,9 @@ describe('authenticated poller credential replacement', () => {
         const pollScheduler = script.indexOf('/system scheduler add name="hotbando-poll-next"');
         const heartbeatScheduler = script.indexOf('/system scheduler add name="hotbando-heartbeat-next"');
         const activate = script.indexOf('/api/zero-touch/poller-refresh/activate');
-        const retire = script.indexOf('/system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"]');
-        const enableHeartbeat = script.indexOf('/system scheduler enable numbers=$hbRefreshHeartbeat');
+        const activationSuccess = script.indexOf(':if (([:typeof $hbActivated] != "nil") and ($hbActivated = 0))');
+        const retire = script.indexOf('/system scheduler remove numbers=$hbLegacyPoll', activationSuccess);
+        const enableHeartbeat = script.indexOf('/system scheduler enable numbers=$hbRefreshHeartbeat', activationSuccess);
         expect(script).toContain('name="hotbando-poll-next" interval=2m start-time=startup disabled=yes');
         expect(script).toContain('name="hotbando-heartbeat-next" interval=2m start-time=startup disabled=yes');
         expect(verify).toBeGreaterThan(-1);
@@ -330,6 +331,9 @@ describe('authenticated poller credential replacement', () => {
         expect(retire).toBeGreaterThan(activate);
         expect(enableHeartbeat).toBeGreaterThan(retire);
         expect(script.slice(heartbeatScheduler)).not.toContain('/api/zero-touch/poller-refresh/activate');
+        expect(script).toContain(':local hbRefreshPoller [/system scheduler find where comment="HotBando poll refresh v1"]');
+        expect(script).toContain('/system scheduler set $hbRefreshPoll comment="HotBando poll v3"');
+        expect(script).toContain('/system scheduler set $hbRefreshHeartbeat comment="HotBando heartbeat v3"');
         expect(script).not.toContain('/system scheduler enable numbers=$hbCandidateHeartbeat');
         expect(script).toContain('# HOTBANDO-REFRESH-VERIFIED-V1');
         expect(script).toContain('# HOTBANDO-REFRESH-ACTIVATED-V1');
@@ -341,6 +345,7 @@ describe('authenticated poller credential replacement', () => {
         const activationPreludeEnd = packaged.indexOf(':local hbRouterId', packaged.indexOf('# HOTBANDO-REFRESH-ACTIVATED-V1'));
         expect(activationPreludeEnd).toBeGreaterThan(-1);
         expect(packaged).toContain('HotBando replacement poller activated; previous schedulers retired');
+        expect(packaged).toContain(':if ([:len $hbRefreshPoller] = 1) do={');
         expect(packaged).toContain('HotBando activation rejected error_id=');
         expect(packaged).toContain('error_code=" . $hbActivationErrorCode . " request_id=" . $hbActivationRequestId');
         expect(packaged).toContain(':put "HotBando poller refresh staged; existing schedulers remain until the replacement poller confirms activation."');
@@ -362,7 +367,7 @@ describe('authenticated poller credential replacement', () => {
         expect(script).toContain('Candidate heartbeat scheduler ownership conflict; left unchanged');
         expect(script).toContain('HotBando poller activation retry failed: ');
         expect(script).toContain('HotBando replacement poller activated; previous schedulers retired');
-        expect(script).toMatch(/:if \(\(\[:len \$hbRefreshPoll\] = 1\) and \(\[:len \$hbRefreshHeartbeat\] = 1\)\) do=\{[\s\S]*?system scheduler remove \[find name="hotbando-poll" comment="HotBando poll v3"\]/);
+        expect(script).toMatch(/:if \(\(\[:len \$hbRefreshPoll\] = 1\) and \(\[:len \$hbRefreshHeartbeat\] = 1\)\) do=\{[\s\S]*?system scheduler remove numbers=\$hbLegacyPoll/);
         expect(script.match(/\/api\/zero-touch\/poller-refresh\/activate/g)).toHaveLength(1);
         expect(script).not.toContain('hbPollToken . $');
         expect(script).not.toContain(':log info $hbPollToken');
