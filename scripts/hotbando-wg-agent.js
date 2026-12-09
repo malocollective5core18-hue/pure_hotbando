@@ -106,6 +106,59 @@ function isValidKey(value) {
     catch (_) { return false; }
 }
 
+// Attach only filesystem metadata to failures. The request payload and the
+// underlying error message are deliberately excluded from diagnostic logs.
+function withFilesystemOperation(operation, filePath, action, destination = null) {
+    try { return action(); }
+    catch (error) {
+        if (error && typeof error === 'object') {
+            error.filesystemOperation = operation;
+            if (error.path === undefined && filePath !== undefined) error.path = filePath;
+            if (error.dest === undefined && destination !== null) error.dest = destination;
+        }
+        throw error;
+    }
+}
+
+function safeDiagnosticValue(value) {
+    if (value === undefined || value === null) return null;
+    let result = String(value).replace(/[\r\n\t]+/g, ' ').slice(0, 300);
+    const secrets = [HMAC_SECRET, process.env.WG_AGENT_TLS_KEY, process.env.WG_PRIVATE_KEY,
+        process.env.WG_PRESHARED_KEY, process.env.WG_SERVER_PRIVATE_KEY, process.env.ENCRYPTION_KEY]
+        .filter(secret => typeof secret === 'string' && secret.length >= 16);
+    for (const secret of secrets) result = result.split(secret).join('[REDACTED]');
+    return result;
+}
+
+function filesystemDiagnostic(error) {
+    return {
+        operation: safeDiagnosticValue(error?.filesystemOperation),
+        syscall: safeDiagnosticValue(error?.syscall),
+        code: safeDiagnosticValue(error?.filesystemCode ?? error?.code),
+        path: safeDiagnosticValue(error?.path),
+        destination: safeDiagnosticValue(error?.dest)
+    };
+}
+
+function genericFilesystemFailure(error, message) {
+    const wrapped = new Error(message, { cause: error });
+    wrapped.filesystemOperation = error?.filesystemOperation;
+    wrapped.filesystemCode = error?.code;
+    wrapped.syscall = error?.syscall;
+    wrapped.path = error?.path;
+    wrapped.dest = error?.dest;
+    return wrapped;
+}
+
+function logFilesystemFailure(error, context = {}) {
+    const report = {
+        timestamp: new Date().toISOString(),
+        operation: context.operation || null,
+        filesystem: filesystemDiagnostic(error)
+    };
+    process.stderr.write(`${JSON.stringify(report)}\n`);
+}
+
 async function run(command, args) {
     const { stdout = '' } = await execFileAsync(command, args, { timeout: 8000, maxBuffer: 128 * 1024, windowsHide: true });
     return stdout.trim();
@@ -138,17 +191,18 @@ async function withHostApplyLock(task) {
 
 async function consumeNonce(nonce, now) {
     if (!/^[a-f0-9]{48}$/.test(nonce)) return false;
-    fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-    if (fs.lstatSync(STATE_DIR).isSymbolicLink()) throw new Error('Agent state directory must not be a symbolic link');
-    fs.chmodSync(STATE_DIR, 0o700);
+    withFilesystemOperation('create-agent-state-directory', STATE_DIR, () => fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 }));
+    if (withFilesystemOperation('inspect-agent-state-directory', STATE_DIR, () => fs.lstatSync(STATE_DIR)).isSymbolicLink()) throw new Error('Agent state directory must not be a symbolic link');
+    withFilesystemOperation('secure-agent-state-directory-permissions', STATE_DIR, () => fs.chmodSync(STATE_DIR, 0o700));
     const nonceDir = path.join(STATE_DIR, 'nonces');
-    fs.mkdirSync(nonceDir, { recursive: true, mode: 0o700 });
-    if (fs.lstatSync(nonceDir).isSymbolicLink()) throw new Error('Agent nonce directory must not be a symbolic link');
-    fs.chmodSync(nonceDir, 0o700);
+    withFilesystemOperation('create-agent-nonce-directory', nonceDir, () => fs.mkdirSync(nonceDir, { recursive: true, mode: 0o700 }));
+    if (withFilesystemOperation('inspect-agent-nonce-directory', nonceDir, () => fs.lstatSync(nonceDir)).isSymbolicLink()) throw new Error('Agent nonce directory must not be a symbolic link');
+    withFilesystemOperation('secure-agent-nonce-directory-permissions', nonceDir, () => fs.chmodSync(nonceDir, 0o700));
     const file = path.join(nonceDir, nonce);
     try {
-        const fd = fs.openSync(file, 'wx', 0o600);
-        fs.writeSync(fd, String(now)); fs.closeSync(fd);
+        const fd = withFilesystemOperation('create-replay-nonce-file', file, () => fs.openSync(file, 'wx', 0o600));
+        withFilesystemOperation('write-replay-nonce-file', file, () => fs.writeSync(fd, String(now)));
+        withFilesystemOperation('close-replay-nonce-file', file, () => fs.closeSync(fd));
     } catch (error) {
         if (error.code === 'EEXIST') return false;
         throw error;
@@ -156,12 +210,16 @@ async function consumeNonce(nonce, now) {
     // Prune old replay markers opportunistically; retain a longer window than
     // the accepted timestamp skew to survive clock-boundary retries safely.
     try {
-        for (const entry of fs.readdirSync(nonceDir)) {
+        for (const entry of withFilesystemOperation('list-replay-nonce-files', nonceDir, () => fs.readdirSync(nonceDir))) {
             const candidate = path.join(nonceDir, entry);
-            const stat = fs.statSync(candidate);
-            if (now - Math.floor(stat.mtimeMs / 1000) > 3600) fs.unlinkSync(candidate);
+            const stat = withFilesystemOperation('inspect-replay-nonce-file', candidate, () => fs.statSync(candidate));
+            if (now - Math.floor(stat.mtimeMs / 1000) > 3600) withFilesystemOperation('remove-expired-replay-nonce-file', candidate, () => fs.unlinkSync(candidate));
         }
-    } catch (_) { /* replay protection remains active if pruning is unavailable */ }
+    } catch (error) {
+        // Pruning is best-effort, but retain the underlying operation details
+        // for the request's final diagnostic if another operation fails.
+        logFilesystemFailure(error, { operation: 'prune-replay-nonces-best-effort' });
+    }
     return true;
 }
 
@@ -253,12 +311,13 @@ function parseInterfaceAddressOutput(output) {
 }
 
 function readManagedDescriptors(peersDir = PEERS_DIR, network = NETWORK, reservedCidrs = RESERVED_CIDRS) {
-    if (!fs.existsSync(peersDir)) return [];
+    if (!withFilesystemOperation('check-peer-descriptor-directory', peersDir, () => fs.existsSync(peersDir))) return [];
     const descriptors = [];
-    for (const name of fs.readdirSync(peersDir).filter(item => item.endsWith('.peer'))) {
+    for (const name of withFilesystemOperation('list-peer-descriptor-directory', peersDir, () => fs.readdirSync(peersDir)).filter(item => item.endsWith('.peer'))) {
         let text;
-        try { text = fs.readFileSync(path.join(peersDir, name), 'utf8'); }
-        catch (_) { throw new Error('Could not read existing managed WireGuard peer descriptor'); }
+        const descriptorPath = path.join(peersDir, name);
+        try { text = withFilesystemOperation('read-peer-descriptor', descriptorPath, () => fs.readFileSync(descriptorPath, 'utf8')); }
+        catch (error) { throw genericFilesystemFailure(error, 'Could not read existing managed WireGuard peer descriptor'); }
         const firstLine = text.split(/\r?\n/, 1)[0];
         const parts = firstLine.split('\t');
         if (parts.length < 3 || parts.length > 4) throw new Error('An existing managed WireGuard peer descriptor is malformed');
@@ -326,8 +385,8 @@ function validatePeerAllocations(inputPeers, inventory, { network = NETWORK, res
 async function collectAllocationInventory() {
     const descriptors = readManagedDescriptors();
     let configText;
-    try { configText = fs.readFileSync(WG_CONFIG_FILE, 'utf8'); }
-    catch (_) { throw new Error('Could not read the active WireGuard config; refusing peer allocation changes'); }
+    try { configText = withFilesystemOperation('read-wireguard-config-for-allocation', WG_CONFIG_FILE, () => fs.readFileSync(WG_CONFIG_FILE, 'utf8')); }
+    catch (error) { throw genericFilesystemFailure(error, 'Could not read the active WireGuard config; refusing peer allocation changes'); }
     const [liveText, addressText] = await Promise.all([
         run('/usr/bin/wg', ['show', INTERFACE, 'allowed-ips']),
         run('/usr/bin/ip', ['-o', '-4', 'addr', 'show', 'dev', INTERFACE])
@@ -365,11 +424,12 @@ async function writeAndApplyPeers(peers, { peersDir = PEERS_DIR, apply = applyDe
         await withLock(async () => {
         for (const peer of peers) {
             const target = path.join(peersDir, `${peer.ip}.peer`);
-            if (!snapshots.has(target)) snapshots.set(target, fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : null);
+            if (!snapshots.has(target)) snapshots.set(target, withFilesystemOperation('check-peer-descriptor-exists', target, () => fs.existsSync(target))
+                ? withFilesystemOperation('snapshot-peer-descriptor', target, () => fs.readFileSync(target, 'utf8')) : null);
             const tmp = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`;
             createdTemps.push(tmp);
-            fs.writeFileSync(tmp, `${peer.routerId}\t${peer.ip}\t${peer.publicKey}\t\n`, { mode: 0o600, flag: 'wx' });
-            fs.renameSync(tmp, target);
+            withFilesystemOperation('write-peer-descriptor-temp', tmp, () => fs.writeFileSync(tmp, `${peer.routerId}\t${peer.ip}\t${peer.publicKey}\t\n`, { mode: 0o600, flag: 'wx' }));
+            withFilesystemOperation('replace-peer-descriptor', tmp, () => fs.renameSync(tmp, target), target);
             createdTemps.pop();
         }
         writeApplyMarker(peersDir);
@@ -379,18 +439,36 @@ async function writeAndApplyPeers(peers, { peersDir = PEERS_DIR, apply = applyDe
         if (verify) await verify();
         return status;
     } catch (error) {
-        for (const tmp of createdTemps) { try { fs.unlinkSync(tmp); } catch (_) { /* best effort cleanup */ } }
+        for (const tmp of createdTemps) {
+            try { withFilesystemOperation('remove-incomplete-peer-descriptor-temp', tmp, () => fs.unlinkSync(tmp)); }
+            catch (cleanupError) { logFilesystemFailure(cleanupError, { operation: 'cleanup-failed-peer-descriptor-temp' }); }
+        }
         try {
             await withLock(async () => {
                 for (const [target, previous] of snapshots) {
-                    if (previous === null) { try { fs.unlinkSync(target); } catch (_) { /* best effort rollback */ } }
+                    if (previous === null) {
+                        try { withFilesystemOperation('remove-new-peer-descriptor-during-rollback', target, () => fs.unlinkSync(target)); }
+                        catch (rollbackError) { logFilesystemFailure(rollbackError, { operation: 'rollback-remove-new-peer-descriptor' }); }
+                    }
                     else {
                         const restore = `${target}.${crypto.randomBytes(8).toString('hex')}.restore`;
-                        try { fs.writeFileSync(restore, previous, { mode: 0o600, flag: 'wx' }); fs.renameSync(restore, target); }
-                        catch (restoreError) { error.message += `; descriptor rollback failed: ${restoreError.message}`; }
+                        try {
+                            withFilesystemOperation('write-peer-descriptor-rollback-temp', restore, () => fs.writeFileSync(restore, previous, { mode: 0o600, flag: 'wx' }));
+                            withFilesystemOperation('restore-peer-descriptor', restore, () => fs.renameSync(restore, target), target);
+                        }
+                        catch (restoreError) {
+                            logFilesystemFailure(restoreError, { operation: 'rollback-restore-peer-descriptor' });
+                            error.message += '; descriptor rollback failed';
+                        }
                     }
                 }
-                if (applyStarted) writeApplyMarker(peersDir);
+                if (applyStarted) {
+                    try { writeApplyMarker(peersDir); }
+                    catch (rollbackError) {
+                        logFilesystemFailure(rollbackError, { operation: 'rollback-write-apply-marker' });
+                        error.message += '; apply marker rollback failed';
+                    }
+                }
             });
         } catch (rollbackError) { error.message += `; descriptor rollback lock failed: ${rollbackError.message}`; }
         if (applyStarted) {
@@ -437,19 +515,23 @@ async function findDescriptorByKey(publicKey) {
 
 async function applyDescriptors() {
     let beforeMtime = 0;
-    try { beforeMtime = fs.statSync(STATUS_FILE).mtimeMs; } catch (_) { /* first apply may create status */ }
+    try { beforeMtime = withFilesystemOperation('inspect-watcher-status-before-apply', STATUS_FILE, () => fs.statSync(STATUS_FILE)).mtimeMs; }
+    catch (error) {
+        if (error.code !== 'ENOENT') logFilesystemFailure(error, { operation: 'inspect-watcher-status-before-apply' });
+    }
     await run(APPLY_BIN, ['apply']);
     for (let attempt = 0; attempt < 40; attempt++) {
         try {
-            const stat = fs.statSync(STATUS_FILE);
+            const stat = withFilesystemOperation('inspect-watcher-status-after-apply', STATUS_FILE, () => fs.statSync(STATUS_FILE));
             if (stat.mtimeMs > beforeMtime) {
-                const status = JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8'));
+                const status = JSON.parse(withFilesystemOperation('read-watcher-status-after-apply', STATUS_FILE, () => fs.readFileSync(STATUS_FILE, 'utf8')));
                 if (status.running !== true || status.applyBlocked === true) throw new Error('Host watcher did not confirm the interface is ready');
                 return status;
             }
         } catch (error) {
             if (error.message === 'Host watcher did not confirm the interface is ready') throw error;
             if (error instanceof SyntaxError) throw new Error('Host watcher status is malformed');
+            if (error.code !== 'ENOENT' && error.syscall) logFilesystemFailure(error, { operation: 'wait-for-watcher-status-file' });
         }
         await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -501,8 +583,10 @@ async function writeAndApplyPeer({ peer, peersDir, apply, verify }) {
 function writeApplyMarker(peersDir = PEERS_DIR) {
     const marker = path.join(peersDir, '.apply');
     const temp = `${marker}.${crypto.randomBytes(8).toString('hex')}.tmp`;
-    fs.writeFileSync(temp, `${Date.now()}\n`, { mode: 0o600, flag: 'wx' });
-    fs.renameSync(temp, marker);
+    withFilesystemOperation('write-apply-marker-temp', temp,
+        () => fs.writeFileSync(temp, `${Date.now()}\n`, { mode: 0o600, flag: 'wx' }));
+    withFilesystemOperation('rename-apply-marker-temp', temp,
+        () => fs.renameSync(temp, marker), marker);
 }
 
 async function perform(operation, payload) {
@@ -551,11 +635,11 @@ async function perform(operation, payload) {
     }
     case 'apply-peer': {
         const peer = verifyDescriptor(payload);
-        fs.mkdirSync(PEERS_DIR, { recursive: true, mode: 0o700 });
+        withFilesystemOperation('prepare-peer-descriptor-directory', PEERS_DIR, () => fs.mkdirSync(PEERS_DIR, { recursive: true, mode: 0o700 }));
         const inventory = await collectAllocationInventory();
-        for (const name of fs.readdirSync(PEERS_DIR).filter(item => item.endsWith('.peer'))) {
+        for (const name of withFilesystemOperation('list-peer-descriptors-for-conflict-check', PEERS_DIR, () => fs.readdirSync(PEERS_DIR)).filter(item => item.endsWith('.peer'))) {
             const file = path.join(PEERS_DIR, name);
-            const existing = fs.readFileSync(file, 'utf8').trimEnd().split('\t');
+            const existing = withFilesystemOperation('read-peer-descriptor-for-conflict-check', file, () => fs.readFileSync(file, 'utf8')).trimEnd().split('\t');
             const conflicts = existing[0] === peer.routerId || existing[1] === peer.ip || existing[2] === peer.publicKey;
             if (conflicts && (existing[0] !== peer.routerId || existing[1] !== peer.ip || existing[2] !== peer.publicKey)) {
                 throw new Error('Peer identity conflicts with an existing host-owned descriptor; explicit reconciliation is required');
@@ -620,11 +704,13 @@ async function perform(operation, payload) {
     }
 }
 
-function createHandler() {
+function createHandler({ execute = perform } = {}) {
     return async (req, res) => {
         const send = (status, value) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
+        let operation = 'request-validation';
         try {
             if (req.method !== 'POST' || !/^\/v1\/[a-z-]+$/.test(req.url || '')) return send(404, { success: false, code: 'NOT_FOUND', message: 'Not found' });
+            operation = req.url.slice('/v1/'.length);
             const secret = HMAC_SECRET;
             if (Buffer.byteLength(secret) < 32) return send(503, { success: false, code: 'AGENT_MISCONFIGURED', message: 'Host agent authentication is not configured' });
             const bodyBuffer = await new Promise((resolve, reject) => {
@@ -652,9 +738,8 @@ function createHandler() {
             let payload;
             try { payload = JSON.parse(bodyBuffer.toString('utf8') || '{}'); }
             catch (_) { return send(400, { success: false, code: 'INVALID_JSON', message: 'Request body must be valid JSON' }); }
-            const operation = req.url.slice('/v1/'.length);
             const mutate = ['sync-peers', 'apply-peer', 'remove-peer'].includes(operation);
-            const task = () => perform(operation, payload);
+            const task = () => execute(operation, payload);
             const result = mutate
                 ? await (mutationQueue = mutationQueue.then(task, task))
                 : await task();
@@ -666,7 +751,13 @@ function createHandler() {
             const safeMessage = error.statusCode && error.statusCode < 500
                 ? error.message
                 : 'Host operation failed. Inspect the host journal using error_id.';
-            process.stderr.write(`${new Date().toISOString()} ${errorId} ${req.method} ${req.url} ${code}\n`);
+            const fsDiagnostic = filesystemDiagnostic(error);
+            const report = {
+                timestamp: new Date().toISOString(), error_id: errorId, method: req.method,
+                route: req.url, operation, code,
+                ...(fsDiagnostic.operation || fsDiagnostic.syscall ? { filesystem: fsDiagnostic } : {})
+            };
+            process.stderr.write(`${JSON.stringify(report)}\n`);
             return send(status, { success: false, error_id: errorId, code, message: safeMessage });
         }
     };
@@ -686,4 +777,4 @@ if (require.main === module) start();
 module.exports = { createHandler, perform, verifyDescriptor, writeAndApplyPeer, writeAndApplyPeers, syncPeerDescriptors,
     applyPeerDescriptor, validatePeerAllocations, parseAllowedIpOutput, parseConfigPeerAllocations,
     parseInterfaceAddressOutput, readManagedDescriptors, isValidKey, isValidIpv4, ipInNetwork,
-    timingSafeEqualHex, DEFAULT_BIND, BIND, NETWORK_CIDR, NETWORK, RESERVED_CIDRS, start };
+    timingSafeEqualHex, writeApplyMarker, filesystemDiagnostic, DEFAULT_BIND, BIND, NETWORK_CIDR, NETWORK, RESERVED_CIDRS, start };

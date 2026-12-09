@@ -10,7 +10,8 @@ process.env.WG_PEERS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-agent-peers
 
 const { createHandler, verifyDescriptor, writeAndApplyPeer, syncPeerDescriptors, applyPeerDescriptor,
     validatePeerAllocations, parseAllowedIpOutput, parseConfigPeerAllocations, parseInterfaceAddressOutput,
-    isValidKey, isValidIpv4, ipInNetwork, DEFAULT_BIND, BIND, NETWORK } = require('../scripts/hotbando-wg-agent');
+    isValidKey, isValidIpv4, ipInNetwork, writeApplyMarker, filesystemDiagnostic,
+    DEFAULT_BIND, BIND, NETWORK } = require('../scripts/hotbando-wg-agent');
 const { signedHeaders } = require('../utils/wireguardHostAgentClient');
 
 async function send(handler, pathname, body, headers) {
@@ -65,6 +66,72 @@ describe('WireGuard host-agent authentication and validation', () => {
             expect(captured.join('')).toContain(response.json.error_id);
             expect(captured.join('')).not.toContain(process.env.WG_HOST_AGENT_HMAC_SECRET);
         } finally { process.stderr.write = originalWrite; }
+    });
+
+    test('apply-peer logs safe structured filesystem metadata for EISDIR without changing its error response', async () => {
+        const operation = 'rename-apply-marker-temp';
+        const source = '/test/peers/.apply.deadbeef.tmp';
+        const destination = '/test/peers/.apply';
+        const handlerWithFilesystemFailure = createHandler({ execute: async () => {
+            throw Object.assign(new Error(`private_key=${'p'.repeat(32)}`), {
+                code: 'EISDIR', syscall: 'rename', path: source, dest: destination,
+                filesystemOperation: operation
+            });
+        } });
+        const body = JSON.stringify({ routerId: 'HB-DIAG', ip: '10.77.0.9', publicKey: Buffer.alloc(32, 20).toString('base64') });
+        const headers = signedHeaders(process.env.WG_HOST_AGENT_HMAC_SECRET, 'POST', '/v1/apply-peer', body);
+        const captured = [];
+        const originalWrite = process.stderr.write;
+        process.stderr.write = function write(chunk, ...args) { captured.push(String(chunk)); return true; };
+        try {
+            const response = await send(handlerWithFilesystemFailure, '/v1/apply-peer', body, headers);
+            expect(response.status).toBe(503);
+            expect(response.json).toEqual(expect.objectContaining({
+                success: false, code: 'EISDIR',
+                message: 'Host operation failed. Inspect the host journal using error_id.'
+            }));
+            expect(Object.keys(response.json).sort()).toEqual(['code', 'error_id', 'message', 'success']);
+            const report = JSON.parse(captured.join(''));
+            expect(report).toEqual(expect.objectContaining({
+                operation: 'apply-peer', code: 'EISDIR',
+                filesystem: { operation, syscall: 'rename', code: 'EISDIR', path: source, destination }
+            }));
+            expect(captured.join('')).not.toContain(body);
+            expect(captured.join('')).not.toContain('private_key=');
+            expect(captured.join('')).not.toContain(process.env.WG_HOST_AGENT_HMAC_SECRET);
+        } finally { process.stderr.write = originalWrite; }
+    });
+
+    test('writeApplyMarker creates a missing marker and replaces an existing regular marker', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-apply-marker-file-'));
+        const marker = path.join(dir, '.apply');
+        writeApplyMarker(dir);
+        expect(fs.statSync(marker).isFile()).toBe(true);
+        fs.writeFileSync(marker, 'previous marker\n');
+        writeApplyMarker(dir);
+        expect(fs.statSync(marker).isFile()).toBe(true);
+        expect(fs.readFileSync(marker, 'utf8')).not.toBe('previous marker\n');
+        expect(fs.readdirSync(dir)).toEqual(['.apply']);
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    test('writeApplyMarker reports EISDIR with rename source and destination when marker is a directory', () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-apply-marker-dir-'));
+        const marker = path.join(dir, '.apply');
+        fs.mkdirSync(marker);
+        let failure;
+        try { writeApplyMarker(dir); } catch (error) { failure = error; }
+        expect(failure).toMatchObject({
+            code: 'EISDIR', syscall: 'rename', path: expect.stringMatching(/\.apply\.[a-f0-9]+\.tmp$/),
+            dest: marker, filesystemOperation: 'rename-apply-marker-temp'
+        });
+        expect(filesystemDiagnostic(failure)).toEqual({
+            operation: 'rename-apply-marker-temp', syscall: 'rename', code: 'EISDIR',
+            path: failure.path, destination: marker
+        });
+        expect(fs.statSync(marker).isDirectory()).toBe(true);
+        expect(fs.readdirSync(dir)).toContain(path.basename(failure.path));
+        fs.rmSync(dir, { recursive: true, force: true });
     });
 
     test('validates canonical WireGuard keys and addresses within the tunnel network', () => {
