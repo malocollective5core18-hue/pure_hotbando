@@ -12,11 +12,11 @@
  * A persisted status value is never treated as reachability evidence.
  */
 
-const HEARTBEAT_MAX_AGE_MS = 5 * 60 * 1000;
+const HEARTBEAT_MAX_AGE_MS = 2 * 60 * 1000;
 const HANDSHAKE_MAX_AGE_MS = 180 * 1000;
-// MySQL sessions use time_zone='+03:00' while Node compares UTC dates. A
-// DATETIME interpreted as UTC can therefore appear up to 3h in the future.
-const CLOCK_SKEW_TOLERANCE_MS = 3 * 60 * 60 * 1000;
+// Fallback for callers without a DB-computed age. The fleet endpoint supplies
+// heartbeat_age_seconds and does not use this legacy timezone allowance.
+const LEGACY_CLOCK_SKEW_TOLERANCE_MS = 3 * 60 * 60 * 1000;
 
 const LIFECYCLE_STATES = Object.freeze([
     'registered', 'configuring', 'awaiting_connection', 'verifying',
@@ -49,17 +49,23 @@ function toEpochMs(value) {
     return Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : text + 'Z');
 }
 
-function isFreshHeartbeat(lastSeen, { now = Date.now(), maxAgeMs = HEARTBEAT_MAX_AGE_MS } = {}) {
+function isFreshHeartbeat(lastSeen, { now = Date.now(), maxAgeMs = HEARTBEAT_MAX_AGE_MS, heartbeatAgeSeconds } = {}) {
+    // PostgreSQL computes this age in the same session that writes the
+    // timezone-less TIMESTAMP, avoiding host timezone parsing differences.
+    if (heartbeatAgeSeconds !== undefined && heartbeatAgeSeconds !== null && heartbeatAgeSeconds !== '') {
+        const ageSeconds = Number(heartbeatAgeSeconds);
+        return Number.isFinite(ageSeconds) && ageSeconds >= 0 && ageSeconds * 1000 <= maxAgeMs;
+    }
     const seen = toEpochMs(lastSeen);
     if (!Number.isFinite(seen)) return false;
     const age = now - seen;
-    if (age < 0) return Math.abs(age) <= CLOCK_SKEW_TOLERANCE_MS; // DB timezone ahead
-    return age <= maxAgeMs;
+    if (age < 0) return Math.abs(age) <= LEGACY_CLOCK_SKEW_TOLERANCE_MS;
+    return age >= 0 && age <= maxAgeMs;
 }
 
 /** Report the router's authenticated HTTPS path to HotBando independently of its VPN tunnel. */
-function deriveInternetStatus({ last_heartbeat_at, now = Date.now() } = {}) {
-    if (isFreshHeartbeat(last_heartbeat_at, { now })) return 'online';
+function deriveInternetStatus({ last_heartbeat_at, heartbeat_age_seconds, now = Date.now() } = {}) {
+    if (isFreshHeartbeat(last_heartbeat_at, { now, heartbeatAgeSeconds: heartbeat_age_seconds })) return 'online';
     if (Number.isFinite(toEpochMs(last_heartbeat_at))) return 'offline';
     return 'unknown';
 }
@@ -80,11 +86,12 @@ function deriveOperationalState({
     status,
     setup_status,
     last_heartbeat_at,
+    heartbeat_age_seconds,
     handshakeEpochSeconds = null,
     vpnRunning = null,
     now = Date.now()
 } = {}) {
-    const context = { now };
+    const context = { now, heartbeatAgeSeconds: heartbeat_age_seconds };
 
     if (setup_status === 'failed') return 'failed';
 
@@ -118,12 +125,13 @@ function deriveOperationalState({
 function canPromoteToOnline({
     setup_status,
     last_heartbeat_at,
+    heartbeat_age_seconds,
     handshakeEpochSeconds = null,
     vpnRunning = null,
     now = Date.now()
 } = {}) {
     if (setup_status !== 'configured') return false;
-    if (!isFreshHeartbeat(last_heartbeat_at, { now })) return false;
+    if (!isFreshHeartbeat(last_heartbeat_at, { now, heartbeatAgeSeconds: heartbeat_age_seconds })) return false;
     if (handshakeEpochSeconds === null || handshakeEpochSeconds === undefined) return false;
     return isFreshHandshake(handshakeEpochSeconds, { now });
 }

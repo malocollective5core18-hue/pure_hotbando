@@ -322,7 +322,7 @@ describe('authenticated poller credential replacement', () => {
         const retire = script.indexOf('/system scheduler remove numbers=$hbLegacyPoll', activationSuccess);
         const enableHeartbeat = script.indexOf('/system scheduler enable numbers=$hbRefreshHeartbeat', activationSuccess);
         expect(script).toContain('name="hotbando-poll-next" interval=2m start-time=startup disabled=yes');
-        expect(script).toContain('name="hotbando-heartbeat-next" interval=2m start-time=startup disabled=yes');
+        expect(script).toContain('name="hotbando-heartbeat-next" interval=1m start-time=startup disabled=yes');
         expect(verify).toBeGreaterThan(-1);
         expect(enablePoll).toBeGreaterThan(verify);
         expect(pollScheduler).toBeGreaterThan(-1);
@@ -359,7 +359,7 @@ describe('authenticated poller credential replacement', () => {
         expect(packaged).toContain('/api/zero-touch/heartbeat');
         expect(packaged).toContain('/api/zero-touch/provision/status');
         expect(packaged).toContain('name="hotbando-poll-next" interval=2m start-time=startup disabled=yes');
-        expect(packaged).toContain('name="hotbando-heartbeat-next" interval=2m start-time=startup disabled=yes');
+        expect(packaged).toContain('name="hotbando-heartbeat-next" interval=1m start-time=startup disabled=yes');
     });
 
     test('is retry-safe and refuses duplicate or operator-owned scheduler conflicts without exposing secrets in logs', () => {

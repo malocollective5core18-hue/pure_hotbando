@@ -20,6 +20,7 @@
  */
 
 const crypto = require('crypto');
+const net = require('net');
 const db = require('../config/database');
 const wireguardService = require('./wireguard');
 const logger = require('./logger');
@@ -429,6 +430,71 @@ function generateRegistrationScript({ sessionId, registrationSecret, expectedSer
 `;
 }
 
+/**
+ * Read-only field diagnostic for an already registered router. It reports
+ * configuration facts only; it never repairs, fetches, imports, or changes
+ * router state and contains no router credential material.
+ */
+function generateRouterPostRegistrationCheckScript({ routerID, assignedIp } = {}) {
+    if (!routerID || !String(routerID).trim()) throw new Error('A router ID is required for diagnostics');
+    const id = sanitize(routerID);
+    const ip = assignedIp ? sanitize(String(assignedIp).split('/')[0]) : '';
+    if (ip && !net.isIPv4(ip)) throw new Error('A valid router WireGuard IPv4 address is required for diagnostics');
+    const wgAddressPredicate = ip
+        ? ` and address="${ip}/32"`
+        : '';
+    return `# HOTBANDO READ-ONLY ROUTER CHECK V1
+# Router: ${id}
+# This script reads configuration and state only. It does not change settings.
+# A PASS means a setting exists; it does not prove customer internet access.
+:put "HOTBANDO_DIAGNOSTIC_BEGIN"
+:put ("router_id=${id} serial=" . [/system routerboard get serial-number] . " routeros=" . [/system resource get version])
+:put ("certificate_trust=" . [/certificate settings get builtin-trust-anchors])
+:put ("ntp_status=" . [/system ntp client get status] . " timezone=" . [/system clock get time-zone-name])
+:local hbDefaultRoutes [/ip route find where dst-address="0.0.0.0/0"]
+:local hbDefaultRouteReady 0
+:foreach hbRoute in=$hbDefaultRoutes do={ :if ([/ip route get $hbRoute disabled] = false and [/ip route get $hbRoute active] = true) do={ :set hbDefaultRouteReady ($hbDefaultRouteReady + 1) } }
+:put ("HB_CHECK wan_default_route=" . $hbDefaultRouteReady)
+:local hbWg [/interface wireguard find where name="wg-hotbando" and disabled=no]
+:put ("HB_CHECK wireguard_interface=" . [:len $hbWg])
+:local hbWgAddress [/ip address find where interface="wg-hotbando"${wgAddressPredicate} and disabled=no]
+:put ("HB_CHECK wireguard_address=" . [:len $hbWgAddress])
+:local hbBridge [/interface bridge find where name="bridge-hotbando" and comment="HotBando hotspot bridge" and disabled=no]
+:put ("HB_CHECK hotspot_bridge=" . [:len $hbBridge])
+:local hbBridgePorts [/interface bridge port find where bridge="bridge-hotbando" and disabled=no]
+:put ("HB_CHECK hotspot_bridge_ports=" . [:len $hbBridgePorts])
+:foreach hbPort in=$hbBridgePorts do={ :put ("HB_WIFI_PORT=" . [/interface bridge port get $hbPort interface]) }
+:local hbGateway [/ip address find where interface="bridge-hotbando" and comment="HotBando hotspot gateway" and disabled=no]
+:put ("HB_CHECK hotspot_gateway=" . [:len $hbGateway])
+:local hbDhcp [/ip dhcp-server find where name="hotbando-dhcp" and interface="bridge-hotbando" and disabled=no]
+:put ("HB_CHECK dhcp_server=" . [:len $hbDhcp])
+:local hbDhcpNetwork [/ip dhcp-server network find where gateway="${HOTSPOT_IP}" and dns-server="${HOTSPOT_IP}"]
+:put ("HB_CHECK dhcp_network=" . [:len $hbDhcpNetwork])
+:local hbHotspot [/ip hotspot find where name="hotbando-server" and interface="bridge-hotbando" and disabled=no]
+:put ("HB_CHECK hotspot_server=" . [:len $hbHotspot])
+:local hbHotspotProfile [/ip hotspot profile find where name="hotbando-profile" and use-radius=yes]
+:put ("HB_CHECK hotspot_radius_profile=" . [:len $hbHotspotProfile])
+:local hbLogin [/file find where name="hotspot/login.html"]
+:put ("HB_CHECK captive_login_file=" . [:len $hbLogin])
+:local hbPortalGarden [/ip hotspot walled-garden find where dst-host="${PUBLIC_HOSTNAME}" and action=allow and disabled=no]
+:put ("HB_CHECK portal_walled_garden=" . [:len $hbPortalGarden])
+:local hbDnsUdp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="udp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53"]
+:local hbDnsTcp [/ip firewall nat find where comment="HotBando dns" and chain="dstnat" and protocol="tcp" and dst-port="53" and in-interface="bridge-hotbando" and action="redirect" and to-ports="53"]
+:put ("HB_CHECK dns_udp_candidates=" . [:len $hbDnsUdp] . " dns_tcp_candidates=" . [:len $hbDnsTcp])
+:foreach hbDnsRule in=$hbDnsUdp do={ :put ("HB_DNS_UDP disabled=" . [/ip firewall nat get $hbDnsRule disabled] . " dynamic=" . [/ip firewall nat get $hbDnsRule dynamic] . " invalid=" . [/ip firewall nat get $hbDnsRule invalid]) }
+:foreach hbDnsRule in=$hbDnsTcp do={ :put ("HB_DNS_TCP disabled=" . [/ip firewall nat get $hbDnsRule disabled] . " dynamic=" . [/ip firewall nat get $hbDnsRule dynamic] . " invalid=" . [/ip firewall nat get $hbDnsRule invalid]) }
+:local hbRadius [/radius find where comment="HotBando FreeRADIUS" and service="hotspot"]
+:put ("HB_CHECK radius=" . [:len $hbRadius])
+:local hbPoll [/system scheduler find where name="hotbando-poll" and comment="HotBando poll v3" and disabled=no]
+:local hbHeartbeat [/system scheduler find where name="hotbando-heartbeat" and comment="HotBando heartbeat v3" and disabled=no]
+:put ("HB_CHECK poll_scheduler=" . [:len $hbPoll] . " heartbeat_scheduler=" . [:len $hbHeartbeat])
+:if ([:len $hbHeartbeat] = 1) do={ :put ("HB_HEARTBEAT_INTERVAL=" . [/system scheduler get $hbHeartbeat interval]) }
+:put "HOTBANDO_DIAGNOSTIC_END"
+:put "Expected: WAN default route=1; named service/file checks=1; bridge ports>=1; DNS UDP/TCP candidates=1 each with disabled=false dynamic=false invalid=false."
+:put "These checks show configured state only; verify captive access with a separate unauthenticated Wi-Fi client."
+`;
+}
+
 // Compatibility name: this now emits Step 1 only, never a multi-step bootstrap.
 function generateBootstrapScript(options = {}) {
     return generatePreparationScript(options);
@@ -631,7 +697,7 @@ function generateWaitScript({ routerID, routerName, assignedIp, credentials }) {
   :do { /file remove [find name=$hbPackageFile] } on-error={}
 } comment="HotBando poll v3"
 
-/system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
+/system scheduler add name="hotbando-heartbeat" interval=1m start-time=startup on-event={
   :local hbRouterId "${sanitize(routerID)}"
   :local hbHeartbeatToken "${sanitize(credentials.heartbeatToken)}"
   :onerror hbHeartbeatError in={
@@ -750,7 +816,7 @@ function generatePollerRefreshScript({ routerID, routerName, assignedIp, credent
 :do { /system scheduler remove [find name="hotbando-heartbeat-next" comment="HotBando heartbeat refresh v1"] } on-error={}
 /system scheduler add name="hotbando-poll-next" interval=2m start-time=startup disabled=yes on-event={${pollCandidateEvent}
 } comment="HotBando poll refresh v1"
-/system scheduler add name="hotbando-heartbeat-next" interval=2m start-time=startup disabled=yes on-event={${heartbeatCandidateEvent}
+/system scheduler add name="hotbando-heartbeat-next" interval=1m start-time=startup disabled=yes on-event={${heartbeatCandidateEvent}
 } comment="HotBando heartbeat refresh v1"
 
 :local hbVerifyFile "hb-refresh-verify.txt"
@@ -1702,8 +1768,8 @@ ${wifiBridgeMigration}
 
 # ----------------------------------------------------------------------------
 # 5. HEARTBEAT + REMOTE CONFIG PULL
-#    Phones home hourly. The server can push updated config via the
-#    /api/zero-touch/provision endpoint when router settings change.
+#    Heartbeat runs every minute; configuration polling runs every two minutes.
+#    Approved configuration is delivered by the existing authenticated poller.
 # ----------------------------------------------------------------------------
 :global hbPollUrl ""
 
@@ -1724,7 +1790,7 @@ ${wifiBridgeMigration}
 # Install the completion heartbeat only after all required setup commands and
 # the captive portal file have been applied. The server still verifies WG.
 /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v3"]
-/system scheduler add name="hotbando-heartbeat" interval=2m start-time=startup on-event={
+/system scheduler add name="hotbando-heartbeat" interval=1m start-time=startup on-event={
   :local hbHeartbeatCredential "${sanitize(credentials.heartbeatToken)}"
   :local hbHeartbeatRouter [:convert "${sanitize(routerID)}" to=url]
   :do { /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/heartbeat" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("credential=" . [:convert $hbHeartbeatCredential to=url] . "&router_id=" . $hbHeartbeatRouter . "&setup_complete=1") mode=https keep-result=no check-certificate=yes } on-error={}
@@ -1808,6 +1874,7 @@ module.exports = {
     generateBootstrapScript,
     generatePreparationScript,
     generateRegistrationScript,
+    generateRouterPostRegistrationCheckScript,
     generateWaitScript,
     generatePollerRefreshScript,
     generateProvisioningPackage,

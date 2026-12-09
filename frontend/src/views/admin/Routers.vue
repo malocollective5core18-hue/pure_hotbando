@@ -224,9 +224,15 @@
             <div class="section-header"><h3 class="section-title"><i class="fas fa-satellite-dish" style="color: #FF7A30"></i> Start router enrollment</h3></div>
             <div class="section-body space-y-3">
               <p class="text-xs" style="color: #9ca3af">Enrollment is split into independent scripts. Each next step stays locked until the server verifies the prior step.</p>
+              <p class="text-xs" style="color:#93c5fd">Keep this page open during enrollment. HotBando checks each step automatically every 5 seconds; no ChatGPT troubleshooting is needed.</p>
               <label class="block text-xs" style="color: #9ca3af">RouterBOARD serial number
                 <input v-model.trim="enrollmentSerial" class="form-input mt-1 w-full" autocomplete="off" placeholder="Enter the serial printed on the router" :disabled="!!activeEnrollment" />
               </label>
+              <div class="text-xs space-y-1" style="color:#6b7280">
+                <p>To read the serial from the router, copy this command into RouterOS Terminal:</p>
+                <code class="block rounded-lg p-2 overflow-x-auto" style="background:#111118;color:#9ca3af">{{ routerIdentityCommand }}</code>
+                <button @click="copyEnrollmentScript(routerIdentityCommand, 'Router identity check')" class="btn btn-secondary btn-sm">Copy serial check</button>
+              </div>
               <button @click="createEnrollment" :disabled="creatingEnrollment || !enrollmentSerial || !!activeEnrollment" class="btn btn-primary btn-sm">
                 <i class="fas mr-1" :class="creatingEnrollment ? 'fa-spinner fa-spin' : 'fa-key'"></i> Create enrollment session
               </button>
@@ -250,7 +256,7 @@
                 <button @click="copyEnrollmentScript(preparationScript, 'Step 1')" class="btn btn-secondary btn-sm">Copy Script</button>
                 <button @click="downloadEnrollmentScript(preparationScript, 'hotbando-step-1-preparation.rsc')" class="btn btn-secondary btn-sm">Download .rsc</button>
                 <button @click="markPreparationExecuted" class="btn btn-secondary btn-sm">Mark as Executed</button>
-                <button @click="refreshEnrollmentVerification" class="btn btn-primary btn-sm">Check Verification</button>
+                <button @click="resumeEnrollmentChecks" class="btn btn-primary btn-sm">Check Verification</button>
               </div>
               <p v-if="preparationReported && !preparationVerified" class="text-xs" style="color:#fbbf24">Your click is only a report. The server unlocks Step 2 only after the router POST verifies.</p>
             </div>
@@ -268,7 +274,7 @@
                 <button @click="copyEnrollmentScript(registrationScript, 'Step 2')" class="btn btn-secondary btn-sm">Copy Script</button>
                 <button @click="downloadEnrollmentScript(registrationScript, 'hotbando-step-2-registration.rsc')" class="btn btn-secondary btn-sm">Download .rsc</button>
                 <button @click="markRegistrationExecuted" class="btn btn-secondary btn-sm">Mark as Executed</button>
-                <button @click="refreshEnrollmentVerification" class="btn btn-primary btn-sm">Verify Registration</button>
+                <button @click="resumeEnrollmentChecks" class="btn btn-primary btn-sm">Verify Registration</button>
               </div>
               <p v-if="registrationError" class="text-xs" style="color:#f87171">{{ registrationError }}</p>
             </div>
@@ -279,7 +285,7 @@
             <div class="section-body space-y-2">
               <p class="text-xs" style="color:#9ca3af">The server confirms the credential was consumed once, the serial matches, and the router row was committed pending. “Mark as Executed” does not count as verification.</p>
               <div class="text-xs text-white">{{ registrationVerified ? (enrollmentVerification?.router_name || enrollmentVerification?.router_id) : 'No committed registration found' }} · {{ enrollmentVerification?.serial_number || activeEnrollment?.serialNumber }} · {{ enrollmentVerification?.setup_status || activeEnrollment?.sessionId }}</div>
-              <button v-if="!registrationVerified" @click="refreshEnrollmentVerification" class="btn btn-primary btn-sm">Check registration status</button>
+              <button v-if="!registrationVerified" @click="resumeEnrollmentChecks" class="btn btn-primary btn-sm">Check registration status</button>
             </div>
           </div>
 
@@ -294,11 +300,34 @@
               <div>Last heartbeat: <span class="text-white">{{ formatDate(enrollmentVerification?.last_heartbeat_at) }}</span></div>
               <div>Last successful WireGuard handshake: <span class="text-white">{{ formatDate(enrolledRouter?.last_handshake) }}</span></div>
               <div>Operational connectivity: <span class="text-white">{{ enrolledRouter?.status === 'online' ? 'Verified by router API or live WireGuard handshake' : 'Not verified' }}</span></div>
+              <p v-if="enrollmentAutoPollPaused" class="text-xs" style="color:#fbbf24">Automatic enrollment checks paused after 10 minutes. Select “Refresh state” to continue checking.</p>
               <div class="flex gap-2 flex-wrap mt-2">
                 <button v-if="enrollmentVerification?.setup_status === 'pending'" @click="connectRouter(enrolledRouter || enrollmentVerification)" class="btn btn-primary btn-sm">Approve and provision</button>
                 <button @click="recoverPendingScript" class="btn btn-secondary btn-sm">Download pending router script</button>
-                <button @click="refreshEnrollmentVerification" class="btn btn-secondary btn-sm">Refresh state</button>
+                <button @click="resumeEnrollmentChecks" class="btn btn-secondary btn-sm">Refresh state</button>
               </div>
+            </div>
+          </div>
+
+          <div v-if="registrationVerified" class="section-card">
+            <div class="section-header">
+              <h3 class="section-title">Read-only router check</h3>
+              <span class="text-xs" style="color:#93c5fd">NO SETTINGS CHANGED</span>
+            </div>
+            <div class="section-body space-y-2">
+              <p class="text-xs" style="color:#9ca3af">Owner approval triggers the complete HotBando configuration automatically through the router poller. You do not need to import another configuration script. Use this optional diagnostic if a setup check fails; it reports WAN, WireGuard, Wi-Fi bridge, DHCP, HotSpot, DNS, RADIUS and scheduler state without changing settings or displaying credentials.</p>
+              <button @click="loadPostRegistrationDiagnostics" :disabled="loadingDiagnosticScript" class="btn btn-secondary btn-sm">
+                <i class="fas mr-1" :class="loadingDiagnosticScript ? 'fa-spinner fa-spin' : 'fa-stethoscope'"></i>
+                {{ loadingDiagnosticScript ? 'Preparing check…' : diagnosticScript ? 'Refresh read-only check' : 'Generate read-only check script' }}
+              </button>
+              <template v-if="diagnosticScript">
+                <pre class="p-3 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto" style="background:#111118;border:1px solid var(--border);color:#9ca3af">{{ diagnosticScript }}</pre>
+                <div class="flex gap-2 flex-wrap">
+                  <button @click="copyEnrollmentScript(diagnosticScript, 'Read-only check')" class="btn btn-secondary btn-sm">Copy check script</button>
+                  <button @click="downloadEnrollmentScript(diagnosticScript, 'hotbando-read-only-router-check.rsc')" class="btn btn-secondary btn-sm">Download .rsc</button>
+                </div>
+                <p class="text-xs" style="color:#fbbf24">Run in the intended router’s Terminal. A PASS means the setting exists; verify actual captive access with a separate unauthenticated Wi-Fi device.</p>
+              </template>
             </div>
           </div>
         </div>
@@ -401,25 +430,29 @@
               <p class="flex items-center gap-2"><i class="fas fa-wifi w-4 text-center" style="color: #4b5563"></i> {{ r.ssid || '---' }}</p>
               <p class="flex items-center gap-2"><i class="fas fa-map-marker-alt w-4 text-center" style="color: #4b5563"></i> {{ r.location_name || 'No location' }}</p>
             </div>
-            <div v-if="r.status === 'online'" class="grid grid-cols-2 gap-2 mb-3">
+            <div class="grid grid-cols-2 gap-2 mb-3">
               <div class="p-2 rounded-lg" style="background: rgba(59,130,246,0.08)">
-                <p class="text-xs" style="color: #6b7280">CPU</p>
+                <p class="text-xs" style="color: #6b7280">CPU <span v-if="r.apiReachable && hasMetric(r.cpu_load)" class="text-green-400">LIVE</span></p>
                 <div class="flex items-center gap-2 mt-1">
                   <div class="flex-1 h-1.5 rounded-full" style="background: #1e1e2a">
-                    <div class="h-full rounded-full" :style="{ width: (r.cpu_load || 0) + '%', background: (r.cpu_load || 0) > 80 ? '#f87171' : '#60a5fa' }"></div>
+                    <div class="h-full rounded-full transition-all duration-500" :style="{ width: r.apiReachable && hasMetric(r.cpu_load) ? r.cpu_load + '%' : '0%', background: (r.cpu_load || 0) > 80 ? '#f87171' : '#60a5fa' }"></div>
                   </div>
-                  <span class="text-xs font-mono text-white">{{ r.apiReachable ? `${r.cpu_load || 0}%` : '—' }}</span>
+                  <span class="text-xs font-mono text-white">{{ r.apiReachable && hasMetric(r.cpu_load) ? `${r.cpu_load}%` : '—' }}</span>
                 </div>
               </div>
               <div class="p-2 rounded-lg" style="background: rgba(139,92,246,0.08)">
-                <p class="text-xs" style="color: #6b7280">Memory</p>
+                <p class="text-xs" style="color: #6b7280">Memory <span v-if="r.apiReachable && hasMetric(r.memory_usage)" class="text-green-400">LIVE</span></p>
                 <div class="flex items-center gap-2 mt-1">
                   <div class="flex-1 h-1.5 rounded-full" style="background: #1e1e2a">
-                    <div class="h-full rounded-full" :style="{ width: (r.memory_usage || 0) + '%', background: (r.memory_usage || 0) > 80 ? '#f87171' : '#a78bfa' }"></div>
+                    <div class="h-full rounded-full transition-all duration-500" :style="{ width: r.apiReachable && hasMetric(r.memory_usage) ? r.memory_usage + '%' : '0%', background: (r.memory_usage || 0) > 80 ? '#f87171' : '#a78bfa' }"></div>
                   </div>
-                  <span class="text-xs font-mono text-white">{{ r.apiReachable ? `${r.memory_usage || 0}%` : '—' }}</span>
+                  <span class="text-xs font-mono text-white">{{ r.apiReachable && hasMetric(r.memory_usage) ? `${r.memory_usage}%` : '—' }}</span>
                 </div>
               </div>
+              <p v-if="!r.apiReachable" class="col-span-2 text-[11px] text-white/40">
+                {{ r.telemetryStatus === 'checking' ? 'Checking live RouterOS metrics…' : r.wireGuardStatus === 'online' ? 'Live RouterOS metrics unavailable; retrying automatically.' : 'Live metrics require the WireGuard management tunnel.' }}
+              </p>
+              <p v-else-if="r.live_checked_at" class="col-span-2 text-[10px] text-white/35">Updated {{ formatDate(r.live_checked_at) }}</p>
             </div>
             <div class="flex items-center justify-between pt-3" style="border-top: 1px solid var(--border)">
               <div class="flex items-center gap-3">
@@ -658,7 +691,11 @@ const statusFilter = ref('')
 const toast = ref(null)
 let liveRefreshTimer = null
 let enrollmentExpiryTimer = null
+let enrollmentPollingTimer = null
+let enrollmentPollingStartedAt = 0
 let routerStatusRequestId = 0
+let telemetryRefreshRunning = false
+const routerTelemetryAttemptedAt = new Map()
 const currentTime = ref(Date.now())
 
 // Detect
@@ -755,11 +792,15 @@ function showToast(message, type = 'success') {
   setTimeout(() => { toast.value = null }, 3000)
 }
 
+function hasMetric(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
 onMounted(async () => {
   loading.value = true
   await Promise.all([loadRouters(), loadLocations(), loadWGStatus(), loadProvisioningSessions()])
   loading.value = false
-  liveRefreshTimer = window.setInterval(() => loadRouters(), 60000)
+  liveRefreshTimer = window.setInterval(() => loadRouters(), 15000)
   enrollmentExpiryTimer = window.setInterval(() => {
     currentTime.value = Date.now()
     if (rotationRouterId.value && rotationExpiresAt.value && new Date(rotationExpiresAt.value).getTime() <= currentTime.value) {
@@ -772,6 +813,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.clearInterval(liveRefreshTimer)
   window.clearInterval(enrollmentExpiryTimer)
+  if (enrollmentPollingTimer) clearTimeout(enrollmentPollingTimer)
   preparationScript.value = ''
   registrationScript.value = ''
 })
@@ -795,31 +837,89 @@ async function loadRouters() {
       return
     }
     const liveById = new Map((statusResult.value.routers || []).map(item => [String(item.routerId), item]))
+    const previousById = new Map(routers.value.map(router => [String(router.router_id), router]))
     routers.value = sourceRouters.map(router => {
       const current = liveById.get(String(router.router_id))
+      const previous = previousById.get(String(router.router_id))
       if (!current) return { ...router, status: 'unknown', operationalState: 'unknown' }
       return {
         ...router,
         status: current.internetStatus || 'unknown',
         operationalState: current.operationalState || 'unknown',
         wireGuardStatus: current.wireGuardStatus || 'unknown',
-        apiReachable: current.apiReachable === true,
+        // status-all is heartbeat/WireGuard evidence only; preserve the most
+        // recent direct RouterOS result until the separate telemetry refresh.
+        apiReachable: current.wireGuardStatus === 'online' && previous?.apiReachable === true,
+        telemetryStatus: current.wireGuardStatus === 'online'
+          ? (previous?.telemetryStatus || 'checking')
+          : 'unavailable',
         total_users: Number(current.totalUsers ?? router.customer_count ?? 0),
-        active_users: current.apiReachable === true ? current.activeUsers : null,
-        cpu_load: current.apiReachable === true ? current.cpu : null,
-        memory_usage: current.apiReachable === true ? current.memory : null,
-        live_checked_at: successfulRouterStatusChecks.get(router.router_id)?.lastChecked || router.live_checked_at || null,
+        active_users: current.wireGuardStatus === 'online' && previous?.apiReachable === true
+          ? previous.active_users
+          : null,
+        cpu_load: current.wireGuardStatus === 'online' && previous?.apiReachable === true ? previous.cpu_load : null,
+        memory_usage: current.wireGuardStatus === 'online' && previous?.apiReachable === true ? previous.memory_usage : null,
+        live_checked_at: current.wireGuardStatus === 'online'
+          ? (previous?.live_checked_at || successfulRouterStatusChecks.get(router.router_id)?.lastChecked || router.live_checked_at || null)
+          : null,
         last_handshake: current.lastHandshakeAt || null,
         last_heartbeat_at: current.lastHeartbeatAt || null,
         last_poll_at: current.lastPollAt || null,
         setup_completed_at: current.lastConfigurationVerifiedAt || null,
       }
     })
+    void refreshRouterTelemetry()
   }
   catch (e) {
     console.error(e)
     routers.value = routers.value.map(router => ({ ...router, status: 'unknown', operationalState: 'unknown' }))
     showToast('Live router status could not be refreshed; displayed states are unknown.', 'error')
+  }
+}
+
+async function refreshRouterTelemetry() {
+  if (telemetryRefreshRunning) return
+  telemetryRefreshRunning = true
+  try {
+    const now = Date.now()
+    const candidates = routers.value.filter(router => router.wireGuardStatus === 'online' &&
+      now - (routerTelemetryAttemptedAt.get(String(router.router_id)) || 0) >= 60000)
+    for (const router of candidates) routerTelemetryAttemptedAt.set(String(router.router_id), now)
+    const eligibleIds = new Set(candidates.map(router => String(router.router_id)))
+    routers.value = routers.value.map(router => eligibleIds.has(String(router.router_id))
+      ? { ...router, telemetryStatus: router.apiReachable ? router.telemetryStatus : 'checking' }
+      : { ...router, apiReachable: false, telemetryStatus: 'unavailable', cpu_load: null, memory_usage: null })
+
+    // Limit simultaneous RouterOS API sessions on both the host agent and
+    // routers, while ensuring every reachable fleet peer receives a check.
+    for (let offset = 0; offset < candidates.length; offset += 3) {
+      await Promise.all(candidates.slice(offset, offset + 3).map(async router => {
+        const routerID = router.router_id
+        try {
+          const response = await adminGet(`/routers/${encodeURIComponent(routerID)}/status`)
+          if (!response?.success || response.status?.managementReachable !== true) throw new Error('RouterOS telemetry unavailable')
+          const live = response.status
+          const checkedAt = live.lastChecked || new Date().toISOString()
+          successfulRouterStatusChecks.set(routerID, { lastChecked: checkedAt })
+          const index = routers.value.findIndex(item => item.router_id === routerID)
+          if (index >= 0) routers.value[index] = {
+            ...routers.value[index], apiReachable: true, telemetryStatus: 'available',
+            cpu_load: typeof live.cpu === 'number' && Number.isFinite(live.cpu) ? live.cpu : null,
+            memory_usage: typeof live.memory === 'number' && Number.isFinite(live.memory) ? live.memory : null,
+            active_users: typeof live.activeUsers === 'number' && Number.isFinite(live.activeUsers) ? live.activeUsers : null,
+            live_checked_at: checkedAt
+          }
+        } catch (_) {
+          const index = routers.value.findIndex(item => item.router_id === routerID)
+          if (index >= 0) routers.value[index] = {
+            ...routers.value[index], apiReachable: false, telemetryStatus: 'unavailable',
+            cpu_load: null, memory_usage: null
+          }
+        }
+      }))
+    }
+  } finally {
+    telemetryRefreshRunning = false
   }
 }
 
@@ -1048,6 +1148,10 @@ const enrollmentSerial = ref('')
 const activeEnrollment = ref(null)
 const preparationScript = ref('')
 const registrationScript = ref('')
+const diagnosticScript = ref('')
+const loadingDiagnosticScript = ref(false)
+const routerIdentityCommand = ':put ("serial=" . [/system routerboard get serial-number] . " model=" . [/system resource get board-name] . " routeros=" . [/system resource get version])'
+const enrollmentAutoPollPaused = ref(false)
 const preparationReported = ref(false)
 const registrationReported = ref(false)
 const enrollmentVerification = ref(null)
@@ -1083,6 +1187,7 @@ async function createEnrollment() {
   activeEnrollment.value = null
   preparationScript.value = ''
   registrationScript.value = ''
+  diagnosticScript.value = ''
   enrollmentVerification.value = null
   preparationReported.value = false
   registrationReported.value = false
@@ -1092,6 +1197,7 @@ async function createEnrollment() {
     activeEnrollment.value = { ...result.session, state: 'issued' }
     preparationScript.value = result.preparationScript
     await loadProvisioningSessions()
+    startEnrollmentPolling()
     showToast('Step 1 is ready. No router configuration has been changed.', 'success')
   } catch (e) {
     showToast(e.response?.data?.message || 'Failed to create enrollment session', 'error')
@@ -1105,17 +1211,19 @@ async function resumeEnrollment(session) {
   }
   enrollmentSerial.value = session.target_serial_normalized
   registrationScript.value = ''
+  diagnosticScript.value = ''
   enrollmentVerification.value = null
   try {
     const step = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(session.session_id)}/preparation-script`)
     preparationScript.value = step.script || ''
   } catch (e) { preparationScript.value = '' }
   await refreshEnrollmentVerification()
+  startEnrollmentPolling()
 }
 
-async function refreshEnrollmentVerification() {
+async function refreshEnrollmentVerification({ refreshLists = true } = {}) {
   if (!activeEnrollment.value?.sessionId) return
-  registrationError.value = ''
+  if (refreshLists) registrationError.value = ''
   try {
     const result = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/verification`)
     enrollmentVerification.value = result.verification
@@ -1123,21 +1231,65 @@ async function refreshEnrollmentVerification() {
       const step = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/registration-script`)
       registrationScript.value = step.script || ''
     }
-    if (result.verification?.registration_verified) await loadRouters()
-    await loadProvisioningSessions()
+    if (refreshLists && result.verification?.registration_verified) await loadRouters()
+    if (refreshLists) await loadProvisioningSessions()
   } catch (e) {
-    registrationError.value = e.response?.data?.message || 'The server could not verify this step yet.'
+    if (refreshLists) registrationError.value = e.response?.data?.message || 'The server could not verify this step yet.'
+  }
+}
+
+function startEnrollmentPolling() {
+  if (enrollmentPollingTimer) clearTimeout(enrollmentPollingTimer)
+  enrollmentPollingStartedAt = Date.now()
+  enrollmentAutoPollPaused.value = false
+  const poll = async () => {
+    if (!activeEnrollment.value?.sessionId) return
+    await refreshEnrollmentVerification({ refreshLists: false })
+    const verification = enrollmentVerification.value
+    const terminal = ['expired', 'revoked', 'failed'].includes(verification?.state)
+    const fullyOperational = verification?.setup_status === 'configured' && verification?.router_status === 'online'
+    if (terminal || fullyOperational || !activeEnrollment.value?.sessionId) {
+      enrollmentPollingTimer = null
+      return
+    }
+    if (Date.now() - enrollmentPollingStartedAt >= 10 * 60 * 1000) {
+      enrollmentPollingTimer = null
+      enrollmentAutoPollPaused.value = true
+      return
+    }
+    enrollmentPollingTimer = setTimeout(poll, 5000)
+  }
+  void poll()
+}
+
+async function loadPostRegistrationDiagnostics() {
+  if (!activeEnrollment.value?.sessionId || loadingDiagnosticScript.value) return
+  loadingDiagnosticScript.value = true
+  try {
+    const result = await adminGet(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/diagnostics-script`)
+    diagnosticScript.value = result.script || ''
+  } catch (e) {
+    showToast(e.response?.data?.message || 'Unable to prepare the read-only router check', 'error')
+  } finally {
+    loadingDiagnosticScript.value = false
   }
 }
 
 async function markPreparationExecuted() {
   preparationReported.value = true
   await refreshEnrollmentVerification()
+  startEnrollmentPolling()
 }
 
 async function markRegistrationExecuted() {
   registrationReported.value = true
   await refreshEnrollmentVerification()
+  startEnrollmentPolling()
+}
+
+async function resumeEnrollmentChecks() {
+  await refreshEnrollmentVerification()
+  startEnrollmentPolling()
 }
 
 async function copyEnrollmentScript(script, step) {
@@ -1168,6 +1320,8 @@ async function recoverPendingScript() {
 
 async function closeActiveEnrollment() {
   if (!activeEnrollment.value) return
+  if (enrollmentPollingTimer) clearTimeout(enrollmentPollingTimer)
+  enrollmentPollingTimer = null
   if (activeEnrollment.value.state === 'issued') {
     try {
       await adminPost(`/router-provisioning/sessions/${encodeURIComponent(activeEnrollment.value.sessionId)}/revoke`, {})
@@ -1177,6 +1331,7 @@ async function closeActiveEnrollment() {
   activeEnrollment.value = null
   preparationScript.value = ''
   registrationScript.value = ''
+  diagnosticScript.value = ''
   enrollmentVerification.value = null
   preparationReported.value = false
   registrationReported.value = false
@@ -1187,9 +1342,12 @@ async function revokeProvisioningSession(session) {
     await adminPost(`/router-provisioning/sessions/${encodeURIComponent(session.session_id)}/revoke`, {})
     await loadProvisioningSessions()
     if (activeEnrollment.value?.sessionId === session.session_id) {
+      if (enrollmentPollingTimer) clearTimeout(enrollmentPollingTimer)
+      enrollmentPollingTimer = null
       activeEnrollment.value = null
       preparationScript.value = ''
       registrationScript.value = ''
+      diagnosticScript.value = ''
     }
     showToast('Enrollment session revoked', 'success')
   } catch (e) { showToast('Unable to revoke provisioning session', 'error') }
@@ -1364,7 +1522,10 @@ async function connectRouter(r) {
   try {
     const res = await adminPost('/routers/' + r.router_id + '/connect')
     showToast(res.message || 'Router approved — configuring')
-    if (activeEnrollment.value?.sessionId) await refreshEnrollmentVerification()
+    if (activeEnrollment.value?.sessionId) {
+      await refreshEnrollmentVerification()
+      startEnrollmentPolling()
+    }
     else await loadRouters()
   } catch (e) { showToast(e.response?.data?.message || e.message || 'Connect failed', 'error') }
 }

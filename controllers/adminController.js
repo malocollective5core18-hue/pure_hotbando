@@ -1430,7 +1430,11 @@ async getAdViewsForAnalytics(req, res) {
     try {
       const [routers] = await db.execute(`
         SELECT m.router_id, m.router_name, m.setup_status, m.wireguard_configured, m.status,
-               m.last_seen, m.last_heartbeat_at, m.last_poll_at, m.setup_completed_at,
+               m.last_seen, m.last_heartbeat_at,
+               CASE WHEN m.last_heartbeat_at IS NULL THEN NULL
+                    ELSE EXTRACT(EPOCH FROM (NOW() - m.last_heartbeat_at))
+               END AS heartbeat_age_seconds,
+               m.last_poll_at, m.setup_completed_at,
                m.firmware_version, m.model, m.serial_number,
                (SELECT COUNT(*) FROM users u WHERE u.last_router_id = m.router_id AND u.role = 'customer') AS total_users,
                (SELECT COUNT(*) FROM users u WHERE u.last_router_id = m.router_id
@@ -1450,10 +1454,14 @@ async getAdViewsForAnalytics(req, res) {
           status: router.status,
           setup_status: router.setup_status,
           last_heartbeat_at: router.last_heartbeat_at,
+          heartbeat_age_seconds: router.heartbeat_age_seconds,
           handshakeEpochSeconds,
           vpnRunning: wgResult.runtimeAvailable ? true : null
         });
-        const internetStatus = deriveInternetStatus({ last_heartbeat_at: router.last_heartbeat_at });
+        const internetStatus = deriveInternetStatus({
+          last_heartbeat_at: router.last_heartbeat_at,
+          heartbeat_age_seconds: router.heartbeat_age_seconds
+        });
         const wireGuardStatus = !wgResult.runtimeAvailable
           ? 'unknown'
           : peer?.status === 'online' ? 'online' : 'offline';

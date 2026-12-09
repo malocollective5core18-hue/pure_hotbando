@@ -527,7 +527,7 @@ onMounted(async () => {
   await Promise.all([loadLocations(), loadRouters(), loadBranches()])
   if (activeTab.value === 'map') await nextTick(initMap)
   loading.value = false
-  liveRefreshTimer = window.setInterval(() => loadRouters(), 60000)
+  liveRefreshTimer = window.setInterval(() => loadRouters(), 15000)
 })
 onUnmounted(() => window.clearInterval(liveRefreshTimer))
 

@@ -4,7 +4,7 @@ const router = express.Router();
 const { adminAuth } = require('../middleware/authMiddleware');
 const sessions = require('../services/routerProvisioningSessions');
 const credentials = require('../services/routerCredentials');
-const { generateBootstrapScript, generateRegistrationScript, generateWaitScript } = require('../utils/routerProvision');
+const { generateBootstrapScript, generateRegistrationScript, generateWaitScript, generateRouterPostRegistrationCheckScript } = require('../utils/routerProvision');
 const logger = require('../utils/logger');
 const { rateLimit } = require('../middleware/security');
 
@@ -157,6 +157,27 @@ router.get('/sessions/:sessionId/pending-script', ownerProvisionLimit, async (re
             requestId: req.requestId || null, sessionId: req.params.sessionId, ownerId: req.user?.id, message: error.message
         });
         res.status(500).json({ success: false, message: 'Unable to recover the pending router script' });
+    }
+});
+
+router.get('/sessions/:sessionId/diagnostics-script', ownerProvisionLimit, async (req, res) => {
+    try {
+        const verification = await sessions.getRegistrationVerification({ sessionId: req.params.sessionId, ...ownerContext(req) });
+        if (!verification.registration_verified || !verification.router_id) {
+            return res.status(409).json({ success: false, message: 'Verify router registration before requesting the read-only diagnostic script' });
+        }
+        const script = generateRouterPostRegistrationCheckScript({
+            routerID: verification.router_id,
+            assignedIp: verification.wireguard_ip
+        });
+        return res.set('Cache-Control', 'no-store, private').set('Pragma', 'no-cache')
+            .json({ success: true, script, routerId: verification.router_id, readOnly: true });
+    } catch (error) {
+        logger.error('Router post-registration diagnostic script generation failed', {
+            requestId: req.requestId || null, sessionId: req.params.sessionId,
+            ownerId: req.user?.id, message: error.message
+        });
+        return res.status(500).json({ success: false, message: 'Unable to generate the router diagnostic script' });
     }
 });
 
