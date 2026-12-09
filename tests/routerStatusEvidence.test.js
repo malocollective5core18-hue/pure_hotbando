@@ -35,6 +35,7 @@ describe('router status evidence API', () => {
     const router = res.body.routers[0];
     expect(router.operationalState).toBe('degraded');
     expect(router.isOnline).toBe(false);
+    expect(router.internetStatus).toBe('unknown');
     expect(router.lastHeartbeatAt).toBeNull();
     expect(router.apiReachable).toBeNull();
     expect(router.cpu).toBeNull();
@@ -59,6 +60,8 @@ describe('router status evidence API', () => {
     await controller.getAllRoutersStatus({}, res);
     const router = res.body.routers[0];
     expect(router.operationalState).toBe('online');
+    expect(router.internetStatus).toBe('online');
+    expect(router.wireGuardStatus).toBe('online');
     expect(router.isOnline).toBe(true);
     expect(router.apiReachable).toBeNull();
     expect(router.lastHeartbeatAt).toBeTruthy();
@@ -67,6 +70,24 @@ describe('router status evidence API', () => {
     expect(router.routerOsVersion).toBe('7.19');
     expect(router.model).toBe('RB2011UiAS-2HnD');
     expect(router.activeUsers).toBeNull();
+  });
+
+  test('recent authenticated heartbeat reports internet online separately from a missing tunnel', async () => {
+    const now = Date.now();
+    db.execute.mockResolvedValueOnce([[
+      { router_id: 'RT-HEARTBEAT', router_name: 'Heartbeat only', setup_status: 'configured', status: 'offline',
+        last_heartbeat_at: new Date(now - 20_000).toISOString(), last_poll_at: null, setup_completed_at: null,
+        total_users: 0, active_users: 0 }
+    ]]);
+    wireguardService.getWireGuardPeers.mockResolvedValue({ success: true, runtimeAvailable: true, peers: [] });
+
+    const res = response();
+    await controller.getAllRoutersStatus({}, res);
+    const router = res.body.routers[0];
+    expect(router.internetStatus).toBe('online');
+    expect(router.isOnline).toBe(true);
+    expect(router.operationalState).toBe('degraded');
+    expect(router.wireGuardStatus).toBe('offline');
   });
 
   test('live RouterOS endpoint returns 503 when verified telemetry is unavailable', async () => {

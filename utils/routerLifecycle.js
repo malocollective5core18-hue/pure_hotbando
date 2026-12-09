@@ -57,6 +57,13 @@ function isFreshHeartbeat(lastSeen, { now = Date.now(), maxAgeMs = HEARTBEAT_MAX
     return age <= maxAgeMs;
 }
 
+/** Report the router's authenticated HTTPS path to HotBando independently of its VPN tunnel. */
+function deriveInternetStatus({ last_heartbeat_at, now = Date.now() } = {}) {
+    if (isFreshHeartbeat(last_heartbeat_at, { now })) return 'online';
+    if (Number.isFinite(toEpochMs(last_heartbeat_at))) return 'offline';
+    return 'unknown';
+}
+
 /** WireGuard status file stores epoch seconds with 0 meaning "never". */
 function isFreshHandshake(handshakeEpochSeconds, { now = Date.now(), maxAgeMs = HANDSHAKE_MAX_AGE_MS } = {}) {
     const seconds = Number(handshakeEpochSeconds);
@@ -128,6 +135,7 @@ module.exports = {
     toDatabaseState,
     toEpochMs,
     isFreshHeartbeat,
+    deriveInternetStatus,
     isFreshHandshake,
     deriveOperationalState,
     canPromoteToOnline

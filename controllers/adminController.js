@@ -1440,7 +1440,7 @@ async getAdViewsForAnalytics(req, res) {
       const wireguardService = require('../utils/wireguard');
       const wgResult = await wireguardService.getWireGuardPeers();
       const wgPeers = new Map((wgResult.peers || []).map(peer => [String(peer.routerId), peer]));
-      const { deriveOperationalState } = require('../utils/routerLifecycle');
+      const { deriveOperationalState, deriveInternetStatus } = require('../utils/routerLifecycle');
       const statusPromises = routers.map(async (router) => {
         const peer = wgPeers.get(String(router.router_id));
         const handshakeEpochSeconds = wgResult.runtimeAvailable
@@ -1453,18 +1453,27 @@ async getAdViewsForAnalytics(req, res) {
           handshakeEpochSeconds,
           vpnRunning: wgResult.runtimeAvailable ? true : null
         });
+        const internetStatus = deriveInternetStatus({ last_heartbeat_at: router.last_heartbeat_at });
+        const wireGuardStatus = !wgResult.runtimeAvailable
+          ? 'unknown'
+          : peer?.status === 'online' ? 'online' : 'offline';
         return {
           routerId: router.router_id,
           routerName: router.router_name,
           setupStatus: router.setup_status,
           operationalState,
+          internetStatus,
+          internetReachable: internetStatus === 'online',
+          wireGuardStatus,
           lastSeenAt: router.last_seen || null,
           lastHeartbeatAt: router.last_heartbeat_at || null,
           lastPollAt: router.last_poll_at || null,
           lastConfigurationVerifiedAt: router.setup_completed_at || null,
           lastHandshakeAt: peer?.lastHandshakeAt || null,
           wireGuardRuntimeAvailable: wgResult.runtimeAvailable === true,
-          isOnline: operationalState === 'online',
+          // `isOnline` describes the authenticated internet path; operational
+          // readiness remains separate and includes WireGuard evidence.
+          isOnline: internetStatus === 'online',
           // Fleet listing performs no RouterOS API call. Null means not checked.
           apiReachable: null,
           totalUsers: Number(router.total_users) || 0,

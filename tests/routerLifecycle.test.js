@@ -3,6 +3,7 @@ const {
     canPromoteToOnline,
     isFreshHeartbeat,
     isFreshHandshake,
+    deriveInternetStatus,
     toDatabaseState,
     toEpochMs
 } = require('../utils/routerLifecycle');
@@ -18,6 +19,12 @@ describe('heartbeat / handshake freshness', () => {
         expect(isFreshHeartbeat(fresh, { now: NOW })).toBe(true);
         expect(isFreshHeartbeat(stale, { now: NOW })).toBe(false);
         expect(isFreshHeartbeat(null, { now: NOW })).toBe(false);
+    });
+
+    test('internet state follows authenticated heartbeat freshness independently', () => {
+        expect(deriveInternetStatus({ last_heartbeat_at: fresh, now: NOW })).toBe('online');
+        expect(deriveInternetStatus({ last_heartbeat_at: stale, now: NOW })).toBe('offline');
+        expect(deriveInternetStatus({ last_heartbeat_at: null, now: NOW })).toBe('unknown');
     });
 
     test('DB timezone ahead of UTC is tolerated, not treated as the future', () => {

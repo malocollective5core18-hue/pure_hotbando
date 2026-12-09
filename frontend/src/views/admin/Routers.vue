@@ -376,8 +376,8 @@
             @click="viewRouter(r)">
             <div class="flex items-center justify-between mb-3">
               <div class="flex items-center gap-2.5">
-                <div class="relative">
-                  <div class="w-3 h-3 rounded-full" :class="r.status === 'online' ? 'bg-green-500' : r.status === 'degraded' ? 'bg-yellow-500' : r.status === 'unknown' ? 'bg-gray-500' : 'bg-red-500'"></div>
+                <div class="relative" title="Internet path: recent authenticated heartbeat to HotBando">
+                  <div class="w-3 h-3 rounded-full" :class="r.status === 'online' ? 'bg-green-500' : r.status === 'unknown' ? 'bg-gray-500' : 'bg-red-500'"></div>
                   <div v-if="r.status === 'online'" class="pulse-online absolute inset-0"></div>
                 </div>
                 <span class="font-semibold text-white group-hover:text-[#FF7A30] transition-colors">{{ r.router_name || r.router_id }}</span>
@@ -392,7 +392,7 @@
                 <span v-else-if="r.setup_status === 'configuring'" class="text-xs px-2 py-0.5 rounded-full" style="background: rgba(59,130,246,0.15); color: #60a5fa" title="Config pushed, router pulling">
                   CONNECTING
                 </span>
-                <span v-else class="text-xs px-2 py-0.5 rounded-full" :class="r.status === 'online' ? 'bg-green-500/10 text-green-400' : r.status === 'degraded' ? 'bg-yellow-500/10 text-yellow-400' : r.status === 'unknown' ? 'bg-gray-500/10 text-gray-400' : 'bg-red-500/10 text-red-400'">{{ (r.status || 'unknown').toUpperCase() }}</span>
+                <span v-else class="text-xs px-2 py-0.5 rounded-full" :class="r.status === 'online' ? 'bg-green-500/10 text-green-400' : r.status === 'unknown' ? 'bg-gray-500/10 text-gray-400' : 'bg-red-500/10 text-red-400'" title="Online means the router recently reached HotBando over authenticated HTTPS">{{ (r.status || 'unknown').toUpperCase() }}</span>
               </div>
             </div>
             <div class="text-sm space-y-1.5 mb-3" style="color: #9ca3af">
@@ -719,9 +719,11 @@ const filteredRouters = computed(() => {
   return routers.value.filter(r => {
     const q = search.value.toLowerCase()
     const matchSearch = !q || (r.router_name || '').toLowerCase().includes(q) || (r.router_id || '').toLowerCase().includes(q) || (r.host || '').includes(q)
-    const matchStatus = !statusFilter.value || statusFilter.value === 'pending'
-      ? statusFilter.value === 'pending' ? r.setup_status === 'pending' : true
-      : r.status === statusFilter.value
+    const matchStatus = !statusFilter.value || (statusFilter.value === 'pending'
+      ? r.setup_status === 'pending'
+      : statusFilter.value === 'degraded'
+        ? r.operationalState === 'degraded'
+        : r.status === statusFilter.value)
     return matchSearch && matchStatus
   })
 })
@@ -738,6 +740,9 @@ const detailInfoItems = computed(() => {
     { label: 'Location', value: r.location_name },
     { label: 'WireGuard IP', value: r.wireguard_ip },
     { label: 'WireGuard Configured', value: r.wireguard_configured ? 'Yes' : 'No' },
+    { label: 'Internet path (authenticated heartbeat)', value: r.status || 'unknown' },
+    { label: 'WireGuard tunnel', value: r.wireGuardStatus || 'unknown' },
+    { label: 'Provisioning state', value: r.operationalState || 'unknown' },
     { label: 'Heartbeat', value: r.last_heartbeat_at ? formatDate(r.last_heartbeat_at) : 'Not observed' },
     { label: 'Last authenticated poll', value: r.last_poll_at ? formatDate(r.last_poll_at) : 'Not observed' },
     { label: 'Configuration verified', value: r.setup_completed_at ? formatDate(r.setup_completed_at) : 'Not verified' },
@@ -779,13 +784,25 @@ async function refreshAll() {
 
 async function loadRouters() {
   try {
-    const [r, live] = await Promise.all([adminGet('/routers'), adminGet('/routers/status-all')])
-    const liveById = new Map((live.routers || []).map(item => [String(item.routerId), item]))
-    routers.value = (r.routers || r.data || []).map(router => {
+    const [routerResult, statusResult] = await Promise.allSettled([
+      adminGet('/routers'), adminGet('/routers/status-all')
+    ])
+    if (routerResult.status !== 'fulfilled') throw routerResult.reason
+    const sourceRouters = routerResult.value.routers || routerResult.value.data || []
+    if (statusResult.status !== 'fulfilled') {
+      routers.value = sourceRouters.map(router => ({ ...router, status: 'unknown', operationalState: 'unknown' }))
+      showToast('Live router status is unavailable; displayed states are unknown.', 'error')
+      return
+    }
+    const liveById = new Map((statusResult.value.routers || []).map(item => [String(item.routerId), item]))
+    routers.value = sourceRouters.map(router => {
       const current = liveById.get(String(router.router_id))
-      return current ? {
+      if (!current) return { ...router, status: 'unknown', operationalState: 'unknown' }
+      return {
         ...router,
-        status: current.operationalState || 'unknown',
+        status: current.internetStatus || 'unknown',
+        operationalState: current.operationalState || 'unknown',
+        wireGuardStatus: current.wireGuardStatus || 'unknown',
         apiReachable: current.apiReachable === true,
         total_users: Number(current.totalUsers ?? router.customer_count ?? 0),
         active_users: current.apiReachable === true ? current.activeUsers : null,
@@ -796,10 +813,14 @@ async function loadRouters() {
         last_heartbeat_at: current.lastHeartbeatAt || null,
         last_poll_at: current.lastPollAt || null,
         setup_completed_at: current.lastConfigurationVerifiedAt || null,
-      } : router
+      }
     })
   }
-  catch (e) { console.error(e) }
+  catch (e) {
+    console.error(e)
+    routers.value = routers.value.map(router => ({ ...router, status: 'unknown', operationalState: 'unknown' }))
+    showToast('Live router status could not be refreshed; displayed states are unknown.', 'error')
+  }
 }
 
 async function loadLocations() {
