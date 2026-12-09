@@ -16,11 +16,12 @@ process.env.WG_NETWORK = '10.77.0.0/24';
 
 jest.mock('../config/database', () => ({ execute: jest.fn() }));
 jest.mock('../utils/encryption', () => ({
-    isEncrypted: value => typeof value === 'string' && value.startsWith('enc:'),
-    decrypt: value => String(value).slice(4)
+    isEncrypted: jest.fn(value => typeof value === 'string' && value.startsWith('enc:')),
+    decrypt: jest.fn(value => String(value).slice(4))
 }));
 
 const db = require('../config/database');
+const encryption = require('../utils/encryption');
 const { createHandler, perform } = require('../scripts/hotbando-wg-agent');
 const routerRoutes = require('../routes/routerRoutes');
 
@@ -88,6 +89,8 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
     beforeEach(() => {
         apiConnections = 0;
         apiFailure = null;
+        encryption.isEncrypted.mockImplementation(value => typeof value === 'string' && value.startsWith('enc:'));
+        encryption.decrypt.mockImplementation(value => String(value).slice(4));
         db.execute.mockReset().mockResolvedValue([[{
             router_id: routerId, user: 'hotbando-api', password: `enc:${routerPassword}`,
             port: 8728, wireguard_ip: wireguardIp, wireguard_public_key: publicKey
@@ -106,6 +109,7 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
     test('admin request crosses signed TLS RPC and returns actual RouterOS-shaped telemetry without secrets', async () => {
         const stderr = [];
         const stdout = [];
+        const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => {});
         const oldErr = process.stderr.write;
         const oldOut = process.stdout.write;
         process.stderr.write = chunk => { stderr.push(String(chunk)); return true; };
@@ -122,8 +126,20 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
             expect(JSON.stringify(response.body)).not.toContain(routerPassword);
             expect(stdout.join('') + stderr.join('')).not.toContain(routerPassword);
             expect(stdout.join('') + stderr.join('')).not.toContain(hmacSecret);
+            expect(infoSpy).toHaveBeenCalledWith('routeros_status_credential_lookup', expect.objectContaining({
+                row_found: true,
+                username_type: 'string', username_non_empty: true,
+                password_type: 'string', password_non_empty: true, password_encrypted: true
+            }));
+            expect(infoSpy).toHaveBeenCalledWith('routeros_status_credential_decryption', expect.objectContaining({
+                password_decryption_succeeded: true, decrypted_password_non_empty: true
+            }));
+            expect(JSON.stringify(infoSpy.mock.calls)).not.toContain(routerPassword);
+            expect(JSON.stringify(infoSpy.mock.calls)).not.toContain(`enc:${routerPassword}`);
+            expect(JSON.stringify(infoSpy.mock.calls)).not.toContain('hotbando-api');
             expect(db.execute).toHaveBeenCalledWith(expect.stringMatching(/SELECT router_id, user, password, port, wireguard_ip/), [routerId]);
         } finally {
+            infoSpy.mockRestore();
             process.stderr.write = oldErr;
             process.stdout.write = oldOut;
         }
@@ -134,6 +150,24 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
         expect(response.status).toBe(401);
         expect(db.execute).not.toHaveBeenCalled();
         expect(apiConnections).toBe(0);
+    });
+
+    test('logs only boolean/type metadata when the router row is missing', async () => {
+        db.execute.mockResolvedValueOnce([[], []]);
+        const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => {});
+
+        try {
+            const response = await request(app).get(`/api/routers/${routerId}/status`).set('x-test-admin', 'yes');
+            expect(response.status).toBe(404);
+            expect(response.body.code).toBe('ROUTER_NOT_FOUND');
+            expect(infoSpy).toHaveBeenCalledWith('routeros_status_credential_lookup', expect.objectContaining({
+                row_found: false,
+                username_type: 'undefined', username_non_empty: false,
+                password_type: 'undefined', password_non_empty: false, password_encrypted: false
+            }));
+            expect(infoSpy.mock.calls.some(([event]) => event === 'routeros_status_credential_decryption')).toBe(false);
+            expect(apiConnections).toBe(0);
+        } finally { infoSpy.mockRestore(); }
     });
 
     test('explains missing RouterOS login fields without confusing HotBando poll tokens or contacting the agent', async () => {
@@ -153,6 +187,25 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
         expect(response.body.status.error).toMatch(/RouterOS API username\/password are missing from this router record/);
         expect(response.body.status.error).toMatch(/router_credentials are HotBando polling tokens, not RouterOS login credentials/);
         expect(apiConnections).toBe(0);
+    });
+
+    test('logs decryption failure without logging ciphertext or calling the host agent', async () => {
+        encryption.decrypt.mockImplementation(() => { throw new Error('synthetic decrypt failure'); });
+        const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => {});
+
+        try {
+            const response = await request(app).get(`/api/routers/${routerId}/status`).set('x-test-admin', 'yes');
+            expect(response.status).toBe(503);
+            expect(response.body.code).toBe('ROUTER_API_CREDENTIALS_UNAVAILABLE');
+            expect(infoSpy).toHaveBeenCalledWith('routeros_status_credential_lookup', expect.objectContaining({
+                row_found: true, password_type: 'string', password_non_empty: true, password_encrypted: true
+            }));
+            expect(infoSpy).toHaveBeenCalledWith('routeros_status_credential_decryption', expect.objectContaining({
+                password_decryption_succeeded: false, decrypted_password_non_empty: false
+            }));
+            expect(JSON.stringify(infoSpy.mock.calls)).not.toContain(routerPassword);
+            expect(apiConnections).toBe(0);
+        } finally { infoSpy.mockRestore(); }
     });
 
     test('returns a router timeout distinctly from a host-agent connection failure', async () => {

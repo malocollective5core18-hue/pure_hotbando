@@ -1323,6 +1323,18 @@ class MikrotikService {
                 return unavailable('ROUTER_STATUS_LOOKUP_FAILED', 'backend_error', 'HotBando could not load the registered router details.');
             }
             const router = rows?.[0];
+            const encryption = require('./encryption');
+            const passwordEncrypted = encryption.isEncrypted(router?.password);
+            console.info('routeros_status_credential_lookup', {
+                router_id: routerID,
+                request_id: requestId,
+                row_found: Boolean(router),
+                username_type: typeof router?.user,
+                username_non_empty: typeof router?.user === 'string' && router.user.length > 0,
+                password_type: typeof router?.password,
+                password_non_empty: typeof router?.password === 'string' && router.password.length > 0,
+                password_encrypted: passwordEncrypted
+            });
             if (!router) return unavailable('ROUTER_NOT_FOUND', 'router_not_found', 'The router record was not found.');
             if (!router.wireguard_ip || !router.wireguard_public_key) {
                 return unavailable('ROUTER_WIREGUARD_IDENTITY_MISSING', 'wireguard_peer_not_ready', 'The registered router has no complete WireGuard identity.');
@@ -1330,11 +1342,22 @@ class MikrotikService {
 
             let password;
             try {
-                const encryption = require('./encryption');
-                password = encryption.isEncrypted(router.password) ? encryption.decrypt(router.password) : router.password;
+                password = passwordEncrypted ? encryption.decrypt(router.password) : router.password;
             } catch (_) {
+                console.info('routeros_status_credential_decryption', {
+                    router_id: routerID,
+                    request_id: requestId,
+                    password_decryption_succeeded: false,
+                    decrypted_password_non_empty: false
+                });
                 return unavailable('ROUTER_API_CREDENTIALS_UNAVAILABLE', 'credentials_missing', 'The stored RouterOS credentials could not be decrypted.');
             }
+            console.info('routeros_status_credential_decryption', {
+                router_id: routerID,
+                request_id: requestId,
+                password_decryption_succeeded: true,
+                decrypted_password_non_empty: typeof password === 'string' && password.length > 0
+            });
             if (typeof router.user !== 'string' || !router.user || typeof password !== 'string' || !password) {
                 return unavailable(
                     'ROUTER_API_CREDENTIALS_MISSING',
