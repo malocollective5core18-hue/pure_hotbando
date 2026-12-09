@@ -1,6 +1,7 @@
 // utils/mikrotik.js
 // Extended MikroTik Service with full remote management via WireGuard
 const RouterOSAPI = require('node-routeros').RouterOSAPI;
+const { classifyRouterStatusError } = require('./routerStatusError');
 
 class RouterOSOperationError extends Error {
     constructor(code, command, timeoutMs, cause, message) {
@@ -1263,7 +1264,8 @@ class MikrotikService {
                 }
             };
         } catch (error) {
-            console.error(`❌ Get full status error:`, error.message);
+            const failure = classifyRouterStatusError(error);
+            console.warn('RouterOS live status check failed', { routerID, errorCode: failure.code, category: failure.category });
             return {
                 success: false,
                 status: {
@@ -1271,7 +1273,9 @@ class MikrotikService {
                     managementReachable: false,
                     identity: null,
                     isOnline: false,
-                    error: error.message,
+                    errorCode: failure.code,
+                    errorCategory: failure.category,
+                    error: failure.message,
                     lastChecked: new Date().toISOString()
                 }
             };

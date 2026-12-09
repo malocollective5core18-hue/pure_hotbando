@@ -535,7 +535,14 @@
         </div>
         <div class="p-5 space-y-4">
           <p v-if="detailLoading" class="text-xs" style="color:#9ca3af">Checking RouterOS management API…</p>
-          <p v-else-if="detailError" class="text-xs" style="color:#fbbf24">RouterOS information unavailable: {{ detailError }}</p>
+          <div v-else-if="detailRouter.apiReachable === true" class="text-xs text-green-400" role="status">
+            RouterOS management API is reachable<span v-if="detailRouter.live_checked_at"> · last successful check {{ formatDate(detailRouter.live_checked_at) }}</span>
+          </div>
+          <div v-else-if="detailError" class="text-xs text-amber-300" role="status">
+            <span>RouterOS check failed: {{ detailRouter.apiCheckCategory || 'router unavailable' }} — {{ detailError }}</span>
+            <span v-if="detailRouter.live_checked_at" class="block mt-1 text-gray-400">Last successful check: {{ formatDate(detailRouter.live_checked_at) }}</span>
+          </div>
+          <p v-else-if="detailRouter.live_checked_at" class="text-xs" style="color:#9ca3af">Last successful RouterOS API check: {{ formatDate(detailRouter.live_checked_at) }}</p>
           <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
             <div class="p-3 rounded-xl text-center" style="background: rgba(59,130,246,0.08)" :title="`${detailRouter.active_bundle_users || 0} with active bundles`">
               <p class="text-xl font-bold text-white">{{ detailRouter.customer_count ?? detailRouter.total_users ?? 0 }}</p><p class="text-xs" style="color: #6b7280">Customers</p>
@@ -566,6 +573,9 @@
           </div>
           <div class="flex gap-2 pt-2">
             <button v-if="detailRouter.setup_status === 'pending'" @click="connectRouter(detailRouter); closeDetail()" class="btn btn-primary btn-sm"><i class="fas fa-rotate mr-1"></i> Retry Provisioning</button>
+            <button v-if="detailRouter.router_id" @click="checkRouterStatus(detailRouter)" :disabled="detailLoading" class="btn btn-secondary btn-sm" :aria-busy="detailLoading">
+              <i class="fas mr-1" :class="detailLoading ? 'fa-spinner fa-spin' : 'fa-circle-check'"></i>{{ detailLoading ? 'Checking…' : 'Check Router Status' }}
+            </button>
             <button v-if="['pending', 'configuring', 'configured'].includes(detailRouter.setup_status)" @click="rotateRouterCredentials(detailRouter)" :disabled="rotatingCredentials" class="btn btn-secondary btn-sm"><i class="fas fa-key mr-1"></i>{{ rotatingCredentials ? 'Generating…' : 'Rotate router credentials' }}</button>
             <button @click="editRouter(detailRouter); closeDetail()" class="btn btn-secondary btn-sm"><i class="fas fa-edit mr-1"></i> Edit</button>
             <button @click="deleteRouter(detailRouter)" class="btn btn-secondary btn-sm" style="color: #f87171"><i class="fas fa-trash mr-1"></i> Delete</button>
@@ -640,12 +650,14 @@ const tabs = [
 
 const loading = ref(false)
 const routers = ref([])
+const successfulRouterStatusChecks = new Map()
 const locations = ref([])
 const search = ref('')
 const statusFilter = ref('')
 const toast = ref(null)
 let liveRefreshTimer = null
 let enrollmentExpiryTimer = null
+let routerStatusRequestId = 0
 const currentTime = ref(Date.now())
 
 // Detect
@@ -778,7 +790,7 @@ async function loadRouters() {
         active_users: current.apiReachable === true ? current.activeUsers : null,
         cpu_load: current.apiReachable === true ? current.cpu : null,
         memory_usage: current.apiReachable === true ? current.memory : null,
-        live_checked_at: new Date().toISOString(),
+        live_checked_at: successfulRouterStatusChecks.get(router.router_id)?.lastChecked || router.live_checked_at || null,
         last_handshake: current.lastHandshakeAt || null,
         last_heartbeat_at: current.lastHeartbeatAt || null,
         last_poll_at: current.lastPollAt || null,
@@ -1181,38 +1193,100 @@ function editRouter(r) {
   showForm.value = true
 }
 
-async function viewRouter(r) {
+function viewRouter(r) {
+  // Opening another detail invalidates the previous router's response without
+  // allowing it to overwrite the newly selected router's modal state.
+  routerStatusRequestId += 1
+  detailLoading.value = false
   detailRouter.value = { ...r }
+  detailError.value = ''
+  checkRouterStatus(detailRouter.value, { notify: false })
+}
+
+function routerStatusFailure(error) {
+  const data = error?.response?.data || error?.statusData || {}
+  const status = data.status || {}
+  const httpStatus = error?.response?.status
+  if (httpStatus === 401 || httpStatus === 403) {
+    return { category: 'admin authorization failed', message: 'Your admin session is not authorized. Sign in again and retry.' }
+  }
+  if (!error?.response && !error?.statusData) {
+    return { category: 'application network failure', message: 'HotBando could not be reached; the router was not checked.' }
+  }
+
+  const categoryByCode = {
+    ROUTER_API_TIMEOUT: 'connection timeout',
+    ROUTER_NETWORK_UNREACHABLE: 'network unreachable',
+    ROUTER_CONNECTION_REFUSED: 'connection refused',
+    ROUTER_API_AUTHENTICATION_FAILED: 'router authentication failure',
+    ROUTER_API_CREDENTIALS_MISSING: 'router credentials missing',
+    ROUTER_NOT_FOUND: 'router not found',
+    ROUTER_API_INVALID_RESPONSE: 'invalid RouterOS response',
+    ROUTER_API_UNAVAILABLE: 'router unavailable'
+  }
+  const friendlyCategories = {
+    timeout: 'connection timeout',
+    network_unreachable: 'network unreachable',
+    connection_refused: 'connection refused',
+    authentication_failure: 'router authentication failure',
+    credentials_missing: 'router credentials missing',
+    router_not_found: 'router not found',
+    invalid_response: 'invalid RouterOS response',
+    router_unavailable: 'router unavailable'
+  }
+  const category = friendlyCategories[status.errorCategory || data.category] || categoryByCode[data.code] || 'router unavailable'
+  const message = status.error || data.message || error.message || 'RouterOS management API did not respond.'
+  return { category, message }
+}
+
+async function checkRouterStatus(router = detailRouter.value, { notify = true } = {}) {
+  const routerID = router?.router_id
+  if (!routerID || detailLoading.value) return
+  const requestId = ++routerStatusRequestId
   detailLoading.value = true
   detailError.value = ''
   try {
-    const response = await adminGet(`/routers/${encodeURIComponent(r.router_id)}/status`)
-    if (!response.success || !response.status?.managementReachable) {
-      throw new Error(response.message || 'RouterOS returned no verified telemetry')
+    const response = await adminGet(`/routers/${encodeURIComponent(routerID)}/status`)
+    if (!response?.success || response.status?.managementReachable !== true) {
+      const error = new Error(response?.message || 'RouterOS returned no verified telemetry')
+      error.statusData = response
+      throw error
     }
     const live = response.status
-    if (detailRouter.value?.router_id !== r.router_id) return
-    detailRouter.value = {
+    if (requestId !== routerStatusRequestId || detailRouter.value?.router_id !== routerID) return
+    const updatedRouter = {
       ...detailRouter.value,
       apiReachable: true,
+      apiCheckCategory: 'reachable',
+      apiCheckError: '',
       active_users: live.activeUsers,
       cpu_load: live.cpu,
       memory_usage: live.memory,
       live_version: live.version,
       live_model: live.boardName,
-      live_checked_at: live.lastChecked
+      live_checked_at: live.lastChecked || new Date().toISOString()
     }
+    detailRouter.value = updatedRouter
+    successfulRouterStatusChecks.set(routerID, { lastChecked: updatedRouter.live_checked_at })
+    const routerIndex = routers.value.findIndex(item => item.router_id === routerID)
+    if (routerIndex >= 0) routers.value[routerIndex] = { ...routers.value[routerIndex], ...updatedRouter }
+    if (notify) showToast(`RouterOS management API check succeeded for ${routerID}`, 'success')
   } catch (error) {
-    if (detailRouter.value?.router_id === r.router_id) {
-      detailRouter.value = { ...detailRouter.value, apiReachable: false }
-      detailError.value = error.response?.data?.message || error.message || 'RouterOS management API did not respond'
+    if (requestId === routerStatusRequestId && detailRouter.value?.router_id === routerID) {
+      const failure = routerStatusFailure(error)
+      detailRouter.value = { ...detailRouter.value, apiReachable: false, apiCheckCategory: failure.category, apiCheckError: failure.message }
+      detailError.value = failure.message
+      const routerIndex = routers.value.findIndex(item => item.router_id === routerID)
+      if (routerIndex >= 0) routers.value[routerIndex] = { ...routers.value[routerIndex], apiReachable: false, apiCheckCategory: failure.category, apiCheckError: failure.message }
+      if (notify) showToast(`RouterOS check failed: ${failure.category} — ${failure.message}`, 'error')
     }
   } finally {
-    detailLoading.value = false
+    if (requestId === routerStatusRequestId) detailLoading.value = false
   }
 }
 
 function closeDetail() {
+  routerStatusRequestId += 1
   detailRouter.value = null
   detailLoading.value = false
   detailError.value = ''

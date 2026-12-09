@@ -1487,10 +1487,18 @@ async getAdViewsForAnalytics(req, res) {
 
   async getRouterLiveStatus(req, res) {
     try {
-      const { routerID } = req.params;
+      const { normalizeRouterId } = require('../utils/routerIdentity');
+      let routerID;
+      try { routerID = normalizeRouterId(req.params.routerID); }
+      catch (_) { return res.status(400).json({ success: false, code: 'ROUTER_ID_INVALID', message: 'Router ID is invalid' }); }
+      if (!routerID) return res.status(400).json({ success: false, code: 'ROUTER_ID_REQUIRED', message: 'Router ID is required' });
       const status = await mikrotikService.getFullRouterStatus(routerID);
       if (!status?.success || !status?.status?.managementReachable) {
-        return res.status(503).json({ success: false, status: status?.status || null,
+        return res.status(status?.status?.errorCode === 'ROUTER_NOT_FOUND' ? 404 : 503).json({
+          success: false,
+          code: status?.status?.errorCode || 'ROUTER_API_UNAVAILABLE',
+          category: status?.status?.errorCategory || 'router_unavailable',
+          status: status?.status || null,
           message: status?.status?.error || 'RouterOS management API did not return verified status' });
       }
       return res.json({ success: true, status: status.status });
