@@ -680,15 +680,47 @@ function generatePollerRefreshScript({ routerID, routerName, assignedIp, credent
         :do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v3"] } on-error={}
         /system scheduler set $hbRefreshPoll name="hotbando-poll" comment="HotBando poll v3"
         /system scheduler set $hbRefreshHeartbeat name="hotbando-heartbeat" comment="HotBando heartbeat v3"
+        /system scheduler enable numbers=$hbRefreshHeartbeat
         :log info "HotBando replacement poller activated; previous schedulers retired"
+      } else={
+        :log error ("HotBando activation confirmed but candidate scheduler set is incomplete poll=" . [:len $hbRefreshPoll] . " heartbeat=" . [:len $hbRefreshHeartbeat])
+      }
+    } else={
+      :local hbActivationErrorPosition [:find $hbActivationResponse "# HOTBANDO-ERROR-V1"]
+      :if (([:typeof $hbActivationErrorPosition] != "nil") and ($hbActivationErrorPosition = 0)) do={
+        :local hbActivationErrorId "unavailable"
+        :local hbActivationErrorCode "unavailable"
+        :local hbActivationRequestId "unavailable"
+        :local hbActivationErrorIdPosition [:find $hbActivationResponse "error_id="]
+        :local hbActivationErrorCodePosition [:find $hbActivationResponse "error_code="]
+        :local hbActivationRequestIdPosition [:find $hbActivationResponse "request_id="]
+        :if ([:typeof $hbActivationErrorIdPosition] != "nil") do={
+          :local hbStart ($hbActivationErrorIdPosition + 9)
+          :local hbEnd [:find $hbActivationResponse "\n" $hbStart]
+          :if ([:typeof $hbEnd] != "nil") do={ :set hbActivationErrorId [:pick $hbActivationResponse $hbStart $hbEnd] }
+        }
+        :if ([:typeof $hbActivationErrorCodePosition] != "nil") do={
+          :local hbStart ($hbActivationErrorCodePosition + 11)
+          :local hbEnd [:find $hbActivationResponse "\n" $hbStart]
+          :if ([:typeof $hbEnd] != "nil") do={ :set hbActivationErrorCode [:pick $hbActivationResponse $hbStart $hbEnd] }
+        }
+        :if ([:typeof $hbActivationRequestIdPosition] != "nil") do={
+          :local hbStart ($hbActivationRequestIdPosition + 11)
+          :local hbEnd [:find $hbActivationResponse "\n" $hbStart]
+          :if ([:typeof $hbEnd] != "nil") do={ :set hbActivationRequestId [:pick $hbActivationResponse $hbStart $hbEnd] }
+        }
+        :log error ("HotBando activation rejected error_id=" . $hbActivationErrorId . " error_code=" . $hbActivationErrorCode . " request_id=" . $hbActivationRequestId)
+      } else={
+        :log error ("HotBando activation response missing success marker bytes=" . [:len $hbActivationResponse])
       }
     }
   }
   :do { /file remove [find name=$hbRefreshFile] } on-error={}
 `;
-    const injectPrelude = (event) => `${activationPrelude}${event}`;
-    const pollCandidateEvent = injectPrelude(pollEvent);
-    const heartbeatCandidateEvent = injectPrelude(heartbeatEvent);
+    // Only the replacement poll scheduler retries activation. The refresh
+    // launcher and heartbeat scheduler must not race that one authority.
+    const pollCandidateEvent = `${activationPrelude}${pollEvent}`;
+    const heartbeatCandidateEvent = heartbeatEvent;
     return `:log info "HB_POLLER_REFRESH_V1 router=${id}"
 # Router: ${id} - ${sanitize(routerName)}
 # Reserved WireGuard IP: ${sanitize(assignedIp)}
@@ -726,29 +758,10 @@ function generatePollerRefreshScript({ routerID, routerName, assignedIp, credent
 :local hbCandidatePoll [/system scheduler find where name="hotbando-poll-next" and comment="HotBando poll refresh v1"]
 :local hbCandidateHeartbeat [/system scheduler find where name="hotbando-heartbeat-next" and comment="HotBando heartbeat refresh v1"]
 :if (([:len $hbCandidatePoll] != 1) or ([:len $hbCandidateHeartbeat] != 1)) do={ :error "Verified candidate schedulers are missing; existing schedulers remain active" }
+# The replacement poll scheduler is the sole activation authority. It retries
+# activation on its regular interval if the request or response is interrupted.
 /system scheduler enable numbers=$hbCandidatePoll
-/system scheduler enable numbers=$hbCandidateHeartbeat
-:local hbActivateFile "hb-refresh-activate.txt"
-:do { /file remove [find name=$hbActivateFile] } on-error={}
-:local hbActivateFailed false
-:onerror hbActivateError in={
-  /tool fetch url="${PUBLIC_BASE_URL}/api/zero-touch/poller-refresh/activate" http-method=post http-header-field="Content-Type:application/x-www-form-urlencoded" http-data=("router_id=${id}&credential=" . [:convert "${poll}" to=url]) dst-path=$hbActivateFile mode=https check-certificate=yes idle-timeout=30s
-} do={ :set hbActivateFailed true; :log warning ("HotBando poller activation deferred for retry: " . $hbActivateError) }
-:if (!$hbActivateFailed) do={
-  :local hbActivateResponse [/file get [/file find name=$hbActivateFile] contents as-string]
-  :local hbActivated [:find $hbActivateResponse "# HOTBANDO-REFRESH-ACTIVATED-V1"]
-  :if (([:typeof $hbActivated] != "nil") and ($hbActivated = 0)) do={
-    :do { /system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"] } on-error={}
-    :do { /system scheduler remove [find name="hotbando-heartbeat" comment="HotBando heartbeat v3"] } on-error={}
-    :local hbPollNext [/system scheduler find where name="hotbando-poll-next" and comment="HotBando poll refresh v1"]
-    :local hbHeartbeatNext [/system scheduler find where name="hotbando-heartbeat-next" and comment="HotBando heartbeat refresh v1"]
-    /system scheduler set $hbPollNext name="hotbando-poll" comment="HotBando poll v3"
-    /system scheduler set $hbHeartbeatNext name="hotbando-heartbeat" comment="HotBando heartbeat v3"
-    :log info "HotBando poller refresh verified and activated; old schedulers retired"
-  }
-}
-:do { /file remove [find name=$hbActivateFile] } on-error={}
-:put "HotBando poller refresh staged; existing router enrollment preserved."
+:put "HotBando poller refresh staged; existing schedulers remain until the replacement poller confirms activation."
 `;
 }
 

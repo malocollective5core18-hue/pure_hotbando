@@ -150,12 +150,14 @@ async function activatePendingRotation(routerId, tokenHash) {
            RETURNING router_id
          ) SELECT router_id FROM promoted`, [routerId, tokenHash]
     );
-    if (result[0]) return true;
+    if (result[0]) return { success: true, idempotent: false };
     const [rows] = await db.execute(
         'SELECT router_id FROM router_credentials WHERE router_id = ? AND poll_token_hash = ? AND pending_expires_at IS NULL AND revoked_at IS NULL',
         [routerId, tokenHash]
     );
-    return Boolean(rows[0]); // idempotent retry after an activation response was lost
+    // Idempotent retry after an activation response was lost or a concurrent
+    // activation request committed first.
+    return rows[0] ? { success: true, idempotent: true } : { success: false, idempotent: false };
 }
 
 async function getRouterCredentialSet(routerId) {

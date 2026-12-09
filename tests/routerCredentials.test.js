@@ -62,11 +62,13 @@ describe('per-router credential lifecycle', () => {
         expect(db.execute.mock.calls[1][0]).toMatch(/pending_verified_at = NOW\(\)/);
 
         db.execute.mockResolvedValueOnce([[{ router_id: 'HB-1' }], []]);
-        await expect(credentials.activatePendingRotation('HB-1', hashToken(set.pollToken))).resolves.toBe(true);
+        await expect(credentials.activatePendingRotation('HB-1', hashToken(set.pollToken))).resolves.toEqual({ success: true, idempotent: false });
         const activation = db.execute.mock.calls[2][0];
         expect(activation).toMatch(/pending_verified_at IS NOT NULL/);
         expect(activation).toMatch(/generation = generation \+ 1/);
         expect(activation).toMatch(/pending_expires_at = NULL/);
+        expect(activation).toMatch(/pending_expires_at > NOW\(\)/);
+        expect(activation).toMatch(/revoked_at IS NULL/);
     });
 
     test('repeated rotation staging reuses the existing unexpired staged credential set and router identity', async () => {
@@ -98,10 +100,16 @@ describe('per-router credential lifecycle', () => {
         expect(connection.release).toHaveBeenCalledTimes(1);
     });
 
+    test('activation database errors propagate without reporting success', async () => {
+        db.execute.mockRejectedValueOnce(new Error('database unavailable'));
+        await expect(credentials.activatePendingRotation('HB-1', hashToken('p'.repeat(43))))
+            .rejects.toThrow('database unavailable');
+    });
+
     test('activation retry with already-promoted poll token is idempotent', async () => {
         const set = credentials.createCredentialSet();
         db.execute.mockResolvedValueOnce([[], []]).mockResolvedValueOnce([[{ router_id: 'HB-1' }], []]);
-        await expect(credentials.activatePendingRotation('HB-1', hashToken(set.pollToken))).resolves.toBe(true);
+        await expect(credentials.activatePendingRotation('HB-1', hashToken(set.pollToken))).resolves.toEqual({ success: true, idempotent: true });
         expect(db.execute.mock.calls[0][0]).toMatch(/pending_verified_at IS NOT NULL/);
         expect(db.execute.mock.calls[1][0]).toMatch(/poll_token_hash = \?/);
     });

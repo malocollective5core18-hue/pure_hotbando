@@ -312,26 +312,45 @@ describe('authenticated poller credential replacement', () => {
         credentials: { pollToken: 'p'.repeat(43), heartbeatToken: 'h'.repeat(43), managementToken: 'm'.repeat(43), configMacKey: 'c'.repeat(64) }
     });
 
-    test('installs owned candidates disabled, verifies staged token before enabling, and retires old schedulers only after activation', () => {
+    test('verifies staging, enables only the poll candidate, and retires old schedulers only after poller activation', () => {
         const verify = script.indexOf('/api/zero-touch/poller-refresh/verify');
-        const enable = script.indexOf('/system scheduler enable numbers=$hbCandidatePoll');
-        const activate = script.indexOf('/api/zero-touch/poller-refresh/activate', enable);
-        const retire = script.indexOf('/system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"]', activate);
+        const enablePoll = script.indexOf('/system scheduler enable numbers=$hbCandidatePoll');
+        const pollScheduler = script.indexOf('/system scheduler add name="hotbando-poll-next"');
+        const heartbeatScheduler = script.indexOf('/system scheduler add name="hotbando-heartbeat-next"');
+        const activate = script.indexOf('/api/zero-touch/poller-refresh/activate');
+        const retire = script.indexOf('/system scheduler remove [find name="hotbando-poll" comment="HotBando poll v3"]');
+        const enableHeartbeat = script.indexOf('/system scheduler enable numbers=$hbRefreshHeartbeat');
         expect(script).toContain('name="hotbando-poll-next" interval=2m start-time=startup disabled=yes');
         expect(script).toContain('name="hotbando-heartbeat-next" interval=2m start-time=startup disabled=yes');
         expect(verify).toBeGreaterThan(-1);
-        expect(enable).toBeGreaterThan(verify);
-        expect(activate).toBeGreaterThan(enable);
+        expect(enablePoll).toBeGreaterThan(verify);
+        expect(pollScheduler).toBeGreaterThan(-1);
+        expect(activate).toBeGreaterThan(pollScheduler);
+        expect(activate).toBeLessThan(heartbeatScheduler);
         expect(retire).toBeGreaterThan(activate);
+        expect(enableHeartbeat).toBeGreaterThan(retire);
+        expect(script.slice(heartbeatScheduler)).not.toContain('/api/zero-touch/poller-refresh/activate');
+        expect(script).not.toContain('/system scheduler enable numbers=$hbCandidateHeartbeat');
         expect(script).toContain('# HOTBANDO-REFRESH-VERIFIED-V1');
         expect(script).toContain('# HOTBANDO-REFRESH-ACTIVATED-V1');
+    });
+
+    test('only the replacement poll scheduler calls activation; heartbeat never races staged credential promotion', () => {
+        const packaged = routerProvision.createProvisioningPackage(script).body;
+        expect(packaged.match(/\/api\/zero-touch\/poller-refresh\/activate/g)).toHaveLength(1);
+        const activationPreludeEnd = packaged.indexOf(':local hbRouterId', packaged.indexOf('# HOTBANDO-REFRESH-ACTIVATED-V1'));
+        expect(activationPreludeEnd).toBeGreaterThan(-1);
+        expect(packaged).toContain('HotBando replacement poller activated; previous schedulers retired');
+        expect(packaged).toContain('HotBando activation rejected error_id=');
+        expect(packaged).toContain('error_code=" . $hbActivationErrorCode . " request_id=" . $hbActivationRequestId');
+        expect(packaged).toContain(':put "HotBando poller refresh staged; existing schedulers remain until the replacement poller confirms activation."');
     });
 
     test('complete packaged RouterOS script is delimiter-balanced and both embedded scheduler events remain complete', () => {
         const packaged = routerProvision.createProvisioningPackage(script).body;
         expect(routerOsDelimiterError(packaged)).toBeNull();
         expect(packaged).toContain(':if (!$hbStatusHandled and ((([:typeof $hbReadyPosition] != "nil") and ($hbReadyPosition = 0)) or (([:typeof $hbPendingPosition] != "nil") and ($hbPendingPosition = 0)))) do={');
-        expect(packaged.match(/\/api\/zero-touch\/poller-refresh\/activate/g)).toHaveLength(3);
+        expect(packaged.match(/\/api\/zero-touch\/poller-refresh\/activate/g)).toHaveLength(1);
         expect(packaged).toContain('/api/zero-touch/heartbeat');
         expect(packaged).toContain('/api/zero-touch/provision/status');
         expect(packaged).toContain('name="hotbando-poll-next" interval=2m start-time=startup disabled=yes');
@@ -342,8 +361,9 @@ describe('authenticated poller credential replacement', () => {
         expect(script).toContain('Duplicate candidate poll schedulers; left unchanged');
         expect(script).toContain('Candidate heartbeat scheduler ownership conflict; left unchanged');
         expect(script).toContain('HotBando poller activation retry failed: ');
-        expect(script).toContain('HotBando poller refresh verified and activated; old schedulers retired');
+        expect(script).toContain('HotBando replacement poller activated; previous schedulers retired');
         expect(script).toMatch(/:if \(\(\[:len \$hbRefreshPoll\] = 1\) and \(\[:len \$hbRefreshHeartbeat\] = 1\)\) do=\{[\s\S]*?system scheduler remove \[find name="hotbando-poll" comment="HotBando poll v3"\]/);
+        expect(script.match(/\/api\/zero-touch\/poller-refresh\/activate/g)).toHaveLength(1);
         expect(script).not.toContain('hbPollToken . $');
         expect(script).not.toContain(':log info $hbPollToken');
     });

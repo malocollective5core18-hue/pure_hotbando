@@ -493,6 +493,10 @@ router.post('/poller-refresh/verify', routerApiRateLimit, authRouterScope('poll'
                 routerProtocol: true, status: 401, errorCode: 'HB_POLLER_REFRESH_VERIFY_REJECTED', safeMessage: 'Staged poller verification was rejected'
             });
         }
+        logger.info('Router poller refresh staged credential verified', {
+            requestId: req.requestId || null, routerID: req.routerID,
+            credentialKind: req.routerAuth?.credentialKind || 'unknown', outcome: 'verified'
+        });
         return res.set('Cache-Control', 'no-store, private').type('text/plain')
             .set('X-HotBando-Outcome', 'verified').send('# HOTBANDO-REFRESH-VERIFIED-V1\n');
     } catch (error) {
@@ -504,9 +508,15 @@ router.post('/poller-refresh/verify', routerApiRateLimit, authRouterScope('poll'
 
 router.post('/poller-refresh/activate', routerApiRateLimit, authRouterScope('poll', { routerProtocol: true, allowPending: true }), async (req, res) => {
     try {
-        const activated = await activatePendingRotation(req.routerID, hashToken(String(req.body.credential)));
-        if (!activated) return sendRouterError(req, res, 'Staged poller activation rejected', new Error('Poller rotation has not been verified or has expired'), {
+        const activation = await activatePendingRotation(req.routerID, hashToken(String(req.body.credential)));
+        if (!activation?.success) return sendRouterError(req, res, 'Staged poller activation rejected', new Error('Poller rotation has not been verified or has expired'), {
             routerProtocol: true, status: 409, errorCode: 'HB_POLLER_REFRESH_ACTIVATE_REJECTED', safeMessage: 'Poller activation requires a verified staged credential'
+        });
+        logger.info('Router poller refresh activation accepted', {
+            requestId: req.requestId || null, routerID: req.routerID,
+            credentialKind: req.routerAuth?.credentialKind || 'unknown',
+            outcome: activation.idempotent ? 'idempotent_retry' : 'credentials_promoted',
+            generation: req.routerAuth?.generation ?? null
         });
         return res.set('Cache-Control', 'no-store, private').type('text/plain')
             .set('X-HotBando-Outcome', 'activated').send('# HOTBANDO-REFRESH-ACTIVATED-V1\n');
