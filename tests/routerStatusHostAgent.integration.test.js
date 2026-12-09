@@ -92,7 +92,7 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
         encryption.isEncrypted.mockImplementation(value => typeof value === 'string' && value.startsWith('enc:'));
         encryption.decrypt.mockImplementation(value => String(value).slice(4));
         db.execute.mockReset().mockResolvedValue([[{
-            router_id: routerId, user: 'hotbando-api', password: `enc:${routerPassword}`,
+            router_id: routerId, routeros_username: 'hotbando-api', routeros_password: `enc:${routerPassword}`,
             port: 8728, wireguard_ip: wireguardIp, wireguard_public_key: publicKey
         }], []]);
     });
@@ -137,7 +137,7 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
             expect(JSON.stringify(infoSpy.mock.calls)).not.toContain(routerPassword);
             expect(JSON.stringify(infoSpy.mock.calls)).not.toContain(`enc:${routerPassword}`);
             expect(JSON.stringify(infoSpy.mock.calls)).not.toContain('hotbando-api');
-            expect(db.execute).toHaveBeenCalledWith(expect.stringMatching(/SELECT router_id, user, password, port, wireguard_ip/), [routerId]);
+            expect(db.execute).toHaveBeenCalledWith(expect.stringMatching(/SELECT router_id, user AS routeros_username, password AS routeros_password, port, wireguard_ip, wireguard_public_key FROM public\.mikrotiks WHERE router_id = \?/), [routerId]);
         } finally {
             infoSpy.mockRestore();
             process.stderr.write = oldErr;
@@ -172,7 +172,7 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
 
     test('explains missing RouterOS login fields without confusing HotBando poll tokens or contacting the agent', async () => {
         db.execute.mockResolvedValueOnce([[{
-            router_id: routerId, user: 'admin', password: '',
+            router_id: routerId, routeros_username: 'admin', routeros_password: '',
             port: 8728, wireguard_ip: wireguardIp, wireguard_public_key: publicKey
         }], []]);
 
@@ -198,7 +198,8 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
             expect(response.status).toBe(503);
             expect(response.body.code).toBe('ROUTER_API_CREDENTIALS_UNAVAILABLE');
             expect(infoSpy).toHaveBeenCalledWith('routeros_status_credential_lookup', expect.objectContaining({
-                row_found: true, password_type: 'string', password_non_empty: true, password_encrypted: true
+                row_found: true, username_type: 'string', username_non_empty: true,
+                password_type: 'string', password_non_empty: true, password_encrypted: true
             }));
             expect(infoSpy).toHaveBeenCalledWith('routeros_status_credential_decryption', expect.objectContaining({
                 password_decryption_succeeded: false, decrypted_password_non_empty: false

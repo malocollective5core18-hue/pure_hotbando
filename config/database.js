@@ -181,7 +181,7 @@ function rewriteSql(sql, params = []) {
         if (c === '-' && n === '-') { state = 'line'; out += c + n; i++; continue; }
         if (c === '/' && n === '*') { state = 'block'; out += c + n; i++; continue; }
         const reservedUser = /^user\b/i.exec(sql.slice(i));
-        if (reservedUser) { out += '"user"'; i += reservedUser[0].length; continue; }
+        if (reservedUser) { out += '"user"'; i += reservedUser[0].length - 1; continue; }
         if (c === '?') { out += `$${++parameter}`; continue; }
         out += c;
     }

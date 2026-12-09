@@ -1313,7 +1313,7 @@ class MikrotikService {
             let rows;
             try {
                 [rows] = await db.execute(
-                    'SELECT router_id, user, password, port, wireguard_ip, wireguard_public_key FROM mikrotiks WHERE router_id = ?',
+                    'SELECT router_id, user AS routeros_username, password AS routeros_password, port, wireguard_ip, wireguard_public_key FROM public.mikrotiks WHERE router_id = ?',
                     [routerID]
                 );
             } catch (error) {
@@ -1324,15 +1324,15 @@ class MikrotikService {
             }
             const router = rows?.[0];
             const encryption = require('./encryption');
-            const passwordEncrypted = encryption.isEncrypted(router?.password);
+            const passwordEncrypted = encryption.isEncrypted(router?.routeros_password);
             console.info('routeros_status_credential_lookup', {
                 router_id: routerID,
                 request_id: requestId,
                 row_found: Boolean(router),
-                username_type: typeof router?.user,
-                username_non_empty: typeof router?.user === 'string' && router.user.length > 0,
-                password_type: typeof router?.password,
-                password_non_empty: typeof router?.password === 'string' && router.password.length > 0,
+                username_type: typeof router?.routeros_username,
+                username_non_empty: typeof router?.routeros_username === 'string' && router.routeros_username.length > 0,
+                password_type: typeof router?.routeros_password,
+                password_non_empty: typeof router?.routeros_password === 'string' && router.routeros_password.length > 0,
                 password_encrypted: passwordEncrypted
             });
             if (!router) return unavailable('ROUTER_NOT_FOUND', 'router_not_found', 'The router record was not found.');
@@ -1342,7 +1342,7 @@ class MikrotikService {
 
             let password;
             try {
-                password = passwordEncrypted ? encryption.decrypt(router.password) : router.password;
+                password = passwordEncrypted ? encryption.decrypt(router.routeros_password) : router.routeros_password;
             } catch (_) {
                 console.info('routeros_status_credential_decryption', {
                     router_id: routerID,
@@ -1358,7 +1358,7 @@ class MikrotikService {
                 password_decryption_succeeded: true,
                 decrypted_password_non_empty: typeof password === 'string' && password.length > 0
             });
-            if (typeof router.user !== 'string' || !router.user || typeof password !== 'string' || !password) {
+            if (typeof router.routeros_username !== 'string' || !router.routeros_username || typeof password !== 'string' || !password) {
                 return unavailable(
                     'ROUTER_API_CREDENTIALS_MISSING',
                     'credentials_missing',
@@ -1371,7 +1371,7 @@ class MikrotikService {
                 routerId: router.router_id,
                 wireguardIp: router.wireguard_ip,
                 publicKey: router.wireguard_public_key,
-                username: router.user,
+                username: router.routeros_username,
                 password,
                 port: Number(router.port) || 8728
             });

@@ -76,6 +76,30 @@ describe('PostgreSQL SQL compatibility adapter', () => {
             .toMatch(/^UPDATE mikrotiks SET "user"\s*= \$1 WHERE id = \$2$/);
     });
 
+    test('preserves SELECT delimiters after quoting user and keeps explicit RouterOS credential aliases', async () => {
+        const routerId = 'HB-SYNTHETIC';
+        const plainSql = 'SELECT router_id, user, password, port, wireguard_ip, wireguard_public_key FROM mikrotiks WHERE router_id = ?';
+        expect(rewriteSql(plainSql, [routerId]).text).toBe(
+            'SELECT router_id, "user", password, port, wireguard_ip, wireguard_public_key FROM mikrotiks WHERE router_id = $1'
+        );
+
+        const sql = 'SELECT router_id, user AS routeros_username, password AS routeros_password, port, wireguard_ip, wireguard_public_key FROM public.mikrotiks WHERE router_id = ?';
+        const expectedText = 'SELECT router_id, "user" AS routeros_username, password AS routeros_password, port, wireguard_ip, wireguard_public_key FROM public.mikrotiks WHERE router_id = $1';
+        const rows = [{ router_id: routerId, routeros_username: 'synthetic-user', routeros_password: 'synthetic-ciphertext' }];
+        database.pool.query = jest.fn().mockResolvedValue({
+            rows,
+            fields: [{ name: 'router_id' }, { name: 'routeros_username' }, { name: 'routeros_password' }],
+            rowCount: 1,
+            command: 'SELECT'
+        });
+
+        const result = await database.execute(sql, [routerId]);
+
+        expect(database.pool.query).toHaveBeenCalledWith(expectedText, [routerId]);
+        expect(result[0]).toEqual(rows);
+        expect(Object.keys(result[0][0])).toEqual(['router_id', 'routeros_username', 'routeros_password']);
+    });
+
     test('converts JSON extraction, IF, and timestamp differences', () => {
         const q = rewriteSql("SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.data.value')), IF(active = 1, 'yes', 'no'), TIMESTAMPDIFF(MINUTE, started_at, NOW()) FROM t");
         expect(q.text).toContain("payload::jsonb #>> '{data,value}'");
