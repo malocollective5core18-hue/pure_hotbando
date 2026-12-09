@@ -540,6 +540,7 @@
           </div>
           <div v-else-if="detailError" class="text-xs text-amber-300" role="status">
             <span>RouterOS check failed: {{ detailRouter.apiCheckCategory || 'router unavailable' }} — {{ detailError }}</span>
+            <span v-if="detailRouter.apiCheckErrorId" class="block mt-1 text-gray-400">Diagnostic ID: {{ detailRouter.apiCheckErrorId }}</span>
             <span v-if="detailRouter.live_checked_at" class="block mt-1 text-gray-400">Last successful check: {{ formatDate(detailRouter.live_checked_at) }}</span>
           </div>
           <p v-else-if="detailRouter.live_checked_at" class="text-xs" style="color:#9ca3af">Last successful RouterOS API check: {{ formatDate(detailRouter.live_checked_at) }}</p>
@@ -1208,13 +1209,20 @@ function routerStatusFailure(error) {
   const status = data.status || {}
   const httpStatus = error?.response?.status
   if (httpStatus === 401 || httpStatus === 403) {
-    return { category: 'admin authorization failed', message: 'Your admin session is not authorized. Sign in again and retry.' }
+    return { category: 'admin authorization failed', message: 'Your admin session is not authorized. Sign in again and retry.', diagnosticId: null }
   }
   if (!error?.response && !error?.statusData) {
-    return { category: 'application network failure', message: 'HotBando could not be reached; the router was not checked.' }
+    return { category: 'application network failure', message: 'HotBando could not be reached; the router was not checked.', diagnosticId: null }
   }
 
   const categoryByCode = {
+    ROUTER_STATUS_AGENT_UNAVAILABLE: 'host agent unavailable',
+    ROUTER_STATUS_AGENT_EXECUTION_FAILED: 'host agent execution failed',
+    ROUTER_STATUS_AGENT_AUTHENTICATION_FAILED: 'host agent authentication failed',
+    ROUTER_STATUS_AGENT_INVALID_RESPONSE: 'invalid host agent response',
+    ROUTER_WIREGUARD_IDENTITY_MISMATCH: 'WireGuard identity mismatch',
+    ROUTER_WIREGUARD_PEER_NOT_ACTIVE: 'WireGuard peer not ready',
+    ROUTER_WIREGUARD_IDENTITY_MISSING: 'WireGuard identity missing',
     ROUTER_API_TIMEOUT: 'connection timeout',
     ROUTER_NETWORK_UNREACHABLE: 'network unreachable',
     ROUTER_CONNECTION_REFUSED: 'connection refused',
@@ -1225,6 +1233,10 @@ function routerStatusFailure(error) {
     ROUTER_API_UNAVAILABLE: 'router unavailable'
   }
   const friendlyCategories = {
+    agent_unavailable: 'host agent unavailable',
+    agent_execution_failed: 'host agent execution failed',
+    agent_authentication_failure: 'host agent authentication failed',
+    wireguard_peer_not_ready: 'WireGuard peer not ready',
     timeout: 'connection timeout',
     network_unreachable: 'network unreachable',
     connection_refused: 'connection refused',
@@ -1236,7 +1248,7 @@ function routerStatusFailure(error) {
   }
   const category = friendlyCategories[status.errorCategory || data.category] || categoryByCode[data.code] || 'router unavailable'
   const message = status.error || data.message || error.message || 'RouterOS management API did not respond.'
-  return { category, message }
+  return { category, message, diagnosticId: status.errorId || data.error_id || status.requestId || data.requestId || null }
 }
 
 async function checkRouterStatus(router = detailRouter.value, { notify = true } = {}) {
@@ -1259,6 +1271,7 @@ async function checkRouterStatus(router = detailRouter.value, { notify = true } 
       apiReachable: true,
       apiCheckCategory: 'reachable',
       apiCheckError: '',
+      apiCheckErrorId: '',
       active_users: live.activeUsers,
       cpu_load: live.cpu,
       memory_usage: live.memory,
@@ -1274,10 +1287,10 @@ async function checkRouterStatus(router = detailRouter.value, { notify = true } 
   } catch (error) {
     if (requestId === routerStatusRequestId && detailRouter.value?.router_id === routerID) {
       const failure = routerStatusFailure(error)
-      detailRouter.value = { ...detailRouter.value, apiReachable: false, apiCheckCategory: failure.category, apiCheckError: failure.message }
+      detailRouter.value = { ...detailRouter.value, apiReachable: false, apiCheckCategory: failure.category, apiCheckError: failure.message, apiCheckErrorId: failure.diagnosticId || '' }
       detailError.value = failure.message
       const routerIndex = routers.value.findIndex(item => item.router_id === routerID)
-      if (routerIndex >= 0) routers.value[routerIndex] = { ...routers.value[routerIndex], apiReachable: false, apiCheckCategory: failure.category, apiCheckError: failure.message }
+      if (routerIndex >= 0) routers.value[routerIndex] = { ...routers.value[routerIndex], apiReachable: false, apiCheckCategory: failure.category, apiCheckError: failure.message, apiCheckErrorId: failure.diagnosticId || '' }
       if (notify) showToast(`RouterOS check failed: ${failure.category} — ${failure.message}`, 'error')
     }
   } finally {

@@ -10,9 +10,13 @@ The agent accepts fixed operations only and invokes the existing peer-preserving
 `hotbando-wg-apply` watcher; it does not accept shell commands or RouterOS text.
 
 ```text
-Browser / MikroTik --HTTPS--> Render app --HTTPS + HMAC--> Linux WG host
-                                 |                          | wg0 + private key
-                                 +-- PostgreSQL             + UDP 51820 <--> routers
+Admin browser --HTTPS--> Render app --PostgreSQL--> Supabase
+                             |
+                             | Check Router Status: HTTPS + HMAC
+                             v
+                        Linux host agent --TCP 8728 over wg0--> MikroTik
+                             | wg0 + private server key
+                             + UDP WG endpoint <--> managed router peers
 ```
 
 Render does not run a WireGuard interface and must not receive the server
@@ -119,10 +123,32 @@ or unconfirmed peer fails closed and does not release the RouterOS config.
   watcher preflight continues to block changes that would lose unrelated live
   peers.
 
-The Render admin server-status endpoint reads runtime state from the host agent.
-If it cannot reach the agent, status is `running: false` and includes a safe
-diagnostic. The service never reports a config file alone as proof of a live
-interface.
+The admin **Check Router Status** endpoint uses the same authenticated,
+replay-protected HTTPS host-agent RPC. Render loads the registered router's
+encrypted API credential from PostgreSQL, decrypts it for this one request,
+and sends it only in the TLS-protected request body. The body is not persisted
+as a job and is never logged or returned. The agent ignores any caller-supplied
+target host: it resolves the router ID, tunnel address, and public key from its
+owned peer descriptor, then verifies the exact `/32` is present on live `wg0`
+before opening a bounded, read-only RouterOS API connection. It closes the
+connection after collecting telemetry. No new database table, polling daemon,
+public RouterOS port, or router-side configuration is introduced.
+
+The response distinguishes host-agent unavailable/authentication/execution
+failures, missing or inactive WireGuard peer identity, RouterOS timeout,
+network failure, refused connection, rejected credentials, and malformed
+telemetry. Only actual RouterOS identity/resource/session/interface responses
+are reported as a successful live check. Duplicate simultaneous checks for a
+router share one in-flight operation; later checks perform a fresh read.
+Request IDs and host error IDs correlate safe logs without recording API
+credentials or peer keys. The service never reports a config file alone as
+proof of a live interface.
+
+The host agent now requires the `node-routeros` package already declared by
+the application to be resolvable from its installed repository directory for
+this operation. Install/update the host-agent source and its production
+dependencies before enabling the dashboard check; this source change does not
+automatically update or restart the Ubuntu service.
 
 ## Recovery and rollback
 

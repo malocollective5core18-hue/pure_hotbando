@@ -1,5 +1,5 @@
 jest.mock('../config/database', () => ({ execute: jest.fn() }));
-jest.mock('../utils/mikrotik', () => ({ getFullRouterStatus: jest.fn(), getRouterHealth: jest.fn() }));
+jest.mock('../utils/mikrotik', () => ({ getFullRouterStatus: jest.fn(), getFullRouterStatusViaHostAgent: jest.fn(), getRouterHealth: jest.fn() }));
 jest.mock('../utils/wireguard', () => ({ getWireGuardPeers: jest.fn() }));
 
 const db = require('../config/database');
@@ -70,7 +70,7 @@ describe('router status evidence API', () => {
   });
 
   test('live RouterOS endpoint returns 503 when verified telemetry is unavailable', async () => {
-    mikrotikService.getFullRouterStatus.mockResolvedValue({
+    mikrotikService.getFullRouterStatusViaHostAgent.mockResolvedValue({
       success: false, status: { managementReachable: false, error: 'connection refused' }
     });
     const res = response();
@@ -78,5 +78,22 @@ describe('router status evidence API', () => {
     expect(res.statusCode).toBe(503);
     expect(res.body.success).toBe(false);
     expect(res.body.message).toBe('connection refused');
+    expect(mikrotikService.getFullRouterStatusViaHostAgent).toHaveBeenCalledWith('RT-3');
+    expect(mikrotikService.getFullRouterStatus).not.toHaveBeenCalled();
+  });
+
+  test('live RouterOS endpoint returns telemetry obtained through the host agent', async () => {
+    mikrotikService.getFullRouterStatusViaHostAgent.mockResolvedValue({
+      success: true,
+      status: { routerID: 'RT-4', managementReachable: true, identity: 'shop-router', version: '7.19', activeUsers: 2 }
+    });
+    const res = response();
+    await controller.getRouterLiveStatus({ params: { routerID: 'RT-4' } }, res);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ success: true, status: expect.objectContaining({
+      routerID: 'RT-4', managementReachable: true, version: '7.19'
+    }) });
+    expect(mikrotikService.getFullRouterStatusViaHostAgent).toHaveBeenCalledWith('RT-4');
+    expect(mikrotikService.getFullRouterStatus).not.toHaveBeenCalled();
   });
 });

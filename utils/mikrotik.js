@@ -1,7 +1,9 @@
 // utils/mikrotik.js
 // Extended MikroTik Service with full remote management via WireGuard
+const crypto = require('crypto');
 const RouterOSAPI = require('node-routeros').RouterOSAPI;
 const { classifyRouterStatusError } = require('./routerStatusError');
+const hostAgent = require('./wireguardHostAgentClient');
 
 class RouterOSOperationError extends Error {
     constructor(code, command, timeoutMs, cause, message) {
@@ -60,6 +62,7 @@ process.on('unhandledRejection', (reason, promise) => {
 class MikrotikService {
     constructor() {
         this.connections = new Map();
+        this.routerStatusChecks = new Map();
         this.connectionTimeout = 10000; // 10 seconds
         // Hard cap for any single router operation. getRouterConnection can
         // retry the router password several times (5s each) when WireGuard
@@ -1279,6 +1282,95 @@ class MikrotikService {
                     lastChecked: new Date().toISOString()
                 }
             };
+        }
+    }
+
+    /**
+     * Obtain fresh RouterOS telemetry from the Linux host that owns wg0.
+     * Render cannot route to the MikroTik WireGuard address. The API
+     * credential is decrypted from the existing PostgreSQL row and sent only
+     * in the body of the existing TLS + HMAC authenticated host-agent RPC; it
+     * is neither persisted as a job nor included in logs or the response.
+     */
+    async getFullRouterStatusViaHostAgent(routerID) {
+        const key = String(routerID);
+        if (this.routerStatusChecks.has(key)) return this.routerStatusChecks.get(key);
+        const check = this._getFullRouterStatusViaHostAgent(key);
+        this.routerStatusChecks.set(key, check);
+        try { return await check; }
+        finally { if (this.routerStatusChecks.get(key) === check) this.routerStatusChecks.delete(key); }
+    }
+
+    async _getFullRouterStatusViaHostAgent(routerID) {
+        const requestId = crypto.randomUUID();
+        const unavailable = (errorCode, errorCategory, error, errorId = null) => ({
+            success: false,
+            status: { routerID, requestId, managementReachable: false, identity: null, isOnline: false,
+                errorCode, errorCategory, error, errorId, lastChecked: new Date().toISOString() }
+        });
+        try {
+            const db = require('../config/database');
+            let rows;
+            try {
+                [rows] = await db.execute(
+                    'SELECT router_id, user, password, port, wireguard_ip, wireguard_public_key FROM mikrotiks WHERE router_id = ?',
+                    [routerID]
+                );
+            } catch (error) {
+                console.warn('RouterOS status router lookup failed', {
+                    router_id: routerID, request_id: requestId, error_code: error?.code || 'DATABASE_LOOKUP_FAILED'
+                });
+                return unavailable('ROUTER_STATUS_LOOKUP_FAILED', 'backend_error', 'HotBando could not load the registered router details.');
+            }
+            const router = rows?.[0];
+            if (!router) return unavailable('ROUTER_NOT_FOUND', 'router_not_found', 'The router record was not found.');
+            if (!router.wireguard_ip || !router.wireguard_public_key) {
+                return unavailable('ROUTER_WIREGUARD_IDENTITY_MISSING', 'wireguard_peer_not_ready', 'The registered router has no complete WireGuard identity.');
+            }
+
+            let password;
+            try {
+                const encryption = require('./encryption');
+                password = encryption.isEncrypted(router.password) ? encryption.decrypt(router.password) : router.password;
+            } catch (_) {
+                return unavailable('ROUTER_API_CREDENTIALS_UNAVAILABLE', 'credentials_missing', 'The stored RouterOS credentials could not be decrypted.');
+            }
+            if (typeof router.user !== 'string' || !router.user || typeof password !== 'string' || !password) {
+                return unavailable('ROUTER_API_CREDENTIALS_MISSING', 'credentials_missing', 'Router management credentials are not configured.');
+            }
+
+            const response = await hostAgent.request('routeros-status', {
+                requestId,
+                routerId: router.router_id,
+                wireguardIp: router.wireguard_ip,
+                publicKey: router.wireguard_public_key,
+                username: router.user,
+                password,
+                port: Number(router.port) || 8728
+            });
+            const status = response?.result;
+            if (!status || status.requestId !== requestId || status.routerId !== router.router_id || typeof status.managementReachable !== 'boolean') {
+                return unavailable('ROUTER_STATUS_AGENT_INVALID_RESPONSE', 'agent_execution_failed', 'The host agent returned an incomplete RouterOS status response.');
+            }
+            if (!status.managementReachable) {
+                return { success: false, status: { ...status, routerID, lastChecked: status.lastChecked || new Date().toISOString() } };
+            }
+            return { success: true, status: { ...status, routerID, source: 'live-routeros-via-host-agent' } };
+        } catch (error) {
+            const agentRejected = Boolean(error?.errorId);
+            const authRejected = /^AUTH_/.test(String(error?.code || ''));
+            const errorCategory = agentRejected ? 'agent_execution_failed' : authRejected ? 'agent_authentication_failure' : 'agent_unavailable';
+            const errorCode = agentRejected ? 'ROUTER_STATUS_AGENT_EXECUTION_FAILED' : authRejected ? 'ROUTER_STATUS_AGENT_AUTHENTICATION_FAILED' : 'ROUTER_STATUS_AGENT_UNAVAILABLE';
+            const message = agentRejected
+                ? 'The WireGuard host agent could not execute the RouterOS status check.'
+                : authRejected
+                    ? 'Render could not authenticate its status request to the WireGuard host agent.'
+                    : 'HotBando could not reach the WireGuard host agent; the router was not checked.';
+            console.warn('RouterOS status check through host agent failed', {
+                router_id: routerID, request_id: requestId, error_code: errorCode,
+                host_error_code: error?.code || null, error_id: error?.errorId || null
+            });
+            return unavailable(errorCode, errorCategory, message, error?.errorId || null);
         }
     }
 

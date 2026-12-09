@@ -11,6 +11,7 @@ process.env.WG_PEERS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-agent-peers
 const { createHandler, verifyDescriptor, writeAndApplyPeer, syncPeerDescriptors, applyPeerDescriptor,
     validatePeerAllocations, parseAllowedIpOutput, parseConfigPeerAllocations, parseInterfaceAddressOutput,
     isValidKey, isValidIpv4, ipInNetwork, writeApplyMarker, filesystemDiagnostic,
+    validateRouterStatusRequest, collectRouterOsStatus, performRouterOsStatus,
     DEFAULT_BIND, BIND, NETWORK } = require('../scripts/hotbando-wg-agent');
 const { signedHeaders } = require('../utils/wireguardHostAgentClient');
 
@@ -246,5 +247,101 @@ describe('WireGuard host-agent authentication and validation', () => {
             .rejects.toThrow(/watcher refused; host peer rollback apply also failed: watcher unavailable/);
         expect(fs.readFileSync(target, 'utf8')).toBe(previous);
         fs.rmSync(dir, { recursive: true, force: true });
+    });
+});
+
+describe('host-agent RouterOS live status', () => {
+    const publicKey = Buffer.alloc(32, 29).toString('base64');
+    const request = { requestId: '3f5b2c71-ec36-47ae-a22f-45cb8889dc01', routerId: 'HB-STATUS-1',
+        wireguardIp: '10.77.0.9', publicKey, username: 'hb-api', password: 'test-only-router-password', port: 8728 };
+    const dependencies = (RouterOSAPI, allowed = new Map([[publicKey, ['10.77.0.9/32']]])) => ({
+        peersDir: '/test/peer-dir',
+        readManagedDescriptors: () => [{ routerId: request.routerId, ip: request.wireguardIp, publicKey }],
+        liveAllowedIps: async () => allowed,
+        RouterOSAPI
+    });
+
+    test('checks the descriptor and live wg0 mapping before reading real-shaped RouterOS telemetry', async () => {
+        const calls = [];
+        class FakeRouterOSAPI {
+            constructor(options) { this.options = options; calls.push({ type: 'construct', options }); }
+            async connect() { calls.push({ type: 'connect' }); }
+            async write(command) {
+                calls.push({ type: 'read', command });
+                if (command === '/system/identity/print') return [{ name: 'branch-router' }];
+                if (command === '/system/resource/print') return [{ version: '7.19', uptime: '1d', 'cpu-load': '4', 'free-memory': '78.8MiB', 'total-memory': '128MiB', platform: 'MikroTik', 'board-name': 'RB2011UiAS-2HnD' }];
+                if (command === '/ip/hotspot/active/print') return [{ name: 'client-1' }, { name: 'client-2' }];
+                if (command === '/interface/print') return [{ name: 'ether1', disabled: 'false' }, { name: 'wlan1', disabled: 'true' }];
+                throw new Error('unexpected command');
+            }
+            close() { calls.push({ type: 'close' }); }
+        }
+        const status = await collectRouterOsStatus(request, dependencies(FakeRouterOSAPI));
+        expect(status).toEqual(expect.objectContaining({ requestId: request.requestId, routerId: request.routerId,
+            managementReachable: true, identity: 'branch-router', version: '7.19', activeUsers: 2,
+            interfaces: 1, totalInterfaces: 2, boardName: 'RB2011UiAS-2HnD' }));
+        expect(calls[0].options).toEqual(expect.objectContaining({ host: request.wireguardIp,
+            user: request.username, password: request.password, port: request.port }));
+        expect(calls.filter(call => call.type === 'read').map(call => call.command)).toEqual([
+            '/system/identity/print', '/system/resource/print', '/ip/hotspot/active/print', '/interface/print'
+        ]);
+        expect(calls.at(-1).type).toBe('close');
+        expect(JSON.stringify(status)).not.toContain(request.password);
+    });
+
+    test('does not connect unless the managed descriptor and live WireGuard peer exactly match', async () => {
+        class MustNotConnect { constructor() { throw new Error('must not connect'); } }
+        const mismatch = await collectRouterOsStatus(request, {
+            ...dependencies(MustNotConnect), readManagedDescriptors: () => []
+        });
+        expect(mismatch).toMatchObject({ managementReachable: false, errorCode: 'ROUTER_WIREGUARD_IDENTITY_MISMATCH' });
+        const absent = await collectRouterOsStatus(request, dependencies(MustNotConnect, new Map()));
+        expect(absent).toMatchObject({ managementReachable: false, errorCode: 'ROUTER_WIREGUARD_PEER_NOT_ACTIVE' });
+    });
+
+    test('classifies timeout and authentication failures without returning router-client error text', async () => {
+        class FailingRouterOSAPI {
+            constructor() {}
+            async connect() { throw Object.assign(new Error(`login failed password=${request.password}`), { code: 'EACCES' }); }
+            close() {}
+        }
+        const status = await collectRouterOsStatus(request, dependencies(FailingRouterOSAPI));
+        expect(status).toMatchObject({ errorCode: 'ROUTER_API_AUTHENTICATION_FAILED', errorCategory: 'authentication_failure' });
+        expect(JSON.stringify(status)).not.toContain(request.password);
+        expect(require('../scripts/hotbando-wg-agent').classifyRouterOsFailure({ code: 'ETIMEDOUT' })).toMatchObject({
+            code: 'ROUTER_API_TIMEOUT', category: 'timeout'
+        });
+    });
+
+    test('coalesces a duplicate in-flight request and rejects request ID reuse for different credentials', async () => {
+        let releaseConnect;
+        let instances = 0;
+        class DelayedRouterOSAPI {
+            constructor() { instances += 1; }
+            connect() { return new Promise(resolve => { releaseConnect = resolve; }); }
+            async write(command) {
+                if (command === '/system/identity/print') return [{ name: 'r' }];
+                if (command === '/system/resource/print') return [{ version: '7.19', 'free-memory': '1MiB', 'total-memory': '2MiB' }];
+                return [];
+            }
+            close() {}
+        }
+        const first = performRouterOsStatus(request, dependencies(DelayedRouterOSAPI));
+        await new Promise(resolve => setImmediate(resolve));
+        const second = performRouterOsStatus(request, dependencies(DelayedRouterOSAPI));
+        await expect(performRouterOsStatus({ ...request, password: 'different-password' }, dependencies(DelayedRouterOSAPI)))
+            .rejects.toMatchObject({ code: 'ROUTER_STATUS_REQUEST_ID_CONFLICT' });
+        expect(instances).toBe(1);
+        releaseConnect();
+        await expect(Promise.all([first, second])).resolves.toEqual([
+            expect.objectContaining({ managementReachable: true }), expect.objectContaining({ managementReachable: true })
+        ]);
+        expect(instances).toBe(1);
+    });
+
+    test('rejects caller-supplied network targets and malformed identity/credentials', () => {
+        expect(() => validateRouterStatusRequest({ ...request, host: '127.0.0.1' })).toThrow(/target must be resolved/);
+        expect(() => validateRouterStatusRequest({ ...request, wireguardIp: '127.0.0.1' })).toThrow(/WireGuard identity/);
+        expect(() => validateRouterStatusRequest({ ...request, password: '' })).toThrow(/password/);
     });
 });

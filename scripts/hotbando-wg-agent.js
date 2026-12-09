@@ -48,6 +48,7 @@ const HMAC_SECRET = String(process.env.WG_HOST_AGENT_HMAC_SECRET || '');
 const CLOCK_SKEW_SECONDS = 60;
 const BODY_LIMIT = 256 * 1024;
 let mutationQueue = Promise.resolve();
+const routerStatusInFlight = new Map();
 
 function timingSafeEqualHex(left, right) {
     if (!/^[a-f0-9]{64}$/.test(left || '') || !/^[a-f0-9]{64}$/.test(right || '')) return false;
@@ -546,6 +547,116 @@ async function liveAllowedIps() {
     }));
 }
 
+function validateRouterStatusRequest(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Object.assign(new Error('Router status request is malformed'), { statusCode: 400, code: 'ROUTER_STATUS_REQUEST_INVALID' });
+    if (payload.host !== undefined) throw Object.assign(new Error('Router status target must be resolved from the managed peer descriptor'), { statusCode: 400, code: 'ROUTER_STATUS_TARGET_NOT_ALLOWED' });
+    if (typeof payload.requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(payload.requestId)) throw Object.assign(new Error('requestId must be a UUID'), { statusCode: 400, code: 'ROUTER_STATUS_REQUEST_INVALID' });
+    if (typeof payload.routerId !== 'string' || !/^[A-Za-z0-9_.:-]{1,96}$/.test(payload.routerId)) throw Object.assign(new Error('routerId is invalid'), { statusCode: 400, code: 'ROUTER_STATUS_REQUEST_INVALID' });
+    if (!isValidIpv4(payload.wireguardIp) || !ipInNetwork(payload.wireguardIp) || !isValidKey(payload.publicKey)) throw Object.assign(new Error('Router WireGuard identity is invalid'), { statusCode: 400, code: 'ROUTER_STATUS_REQUEST_INVALID' });
+    if (typeof payload.username !== 'string' || !payload.username || payload.username.length > 100 || /[\u0000-\u001f\u007f]/.test(payload.username)) throw Object.assign(new Error('Router API username is invalid'), { statusCode: 400, code: 'ROUTER_STATUS_CREDENTIALS_INVALID' });
+    if (typeof payload.password !== 'string' || !payload.password || Buffer.byteLength(payload.password) > 1024) throw Object.assign(new Error('Router API password is invalid'), { statusCode: 400, code: 'ROUTER_STATUS_CREDENTIALS_INVALID' });
+    const port = Number(payload.port || 8728);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Object.assign(new Error('Router API port is invalid'), { statusCode: 400, code: 'ROUTER_STATUS_REQUEST_INVALID' });
+    return { requestId: payload.requestId, routerId: payload.routerId, wireguardIp: payload.wireguardIp,
+        publicKey: payload.publicKey, username: payload.username, password: payload.password, port };
+}
+
+function routerStatusFailure(request, category, code, message) {
+    const errorId = `HB-ROS-${crypto.randomUUID()}`;
+    process.stderr.write(`${JSON.stringify({ event: 'routeros_live_status_failed', request_id: request.requestId,
+        error_id: errorId, router_id: request.routerId, category, code })}\n`);
+    return { requestId: request.requestId, routerId: request.routerId, managementReachable: false,
+        errorId, errorCode: code, errorCategory: category, error: message, lastChecked: new Date().toISOString() };
+}
+
+function classifyRouterOsFailure(error) {
+    const code = String(error?.code || error?.errno || '').toUpperCase();
+    const message = String(error?.message || '');
+    if (['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'SOCKTMOUT', 'HB-ROS-TIMEOUT'].includes(code) || /connect-timeout|timed?\s*out|timeout/i.test(message)) {
+        return { category: 'timeout', code: 'ROUTER_API_TIMEOUT', message: 'RouterOS management API timed out from the WireGuard host.' };
+    }
+    if (['ENETUNREACH', 'EHOSTUNREACH', 'EAI_AGAIN', 'ENOTFOUND'].includes(code)) {
+        return { category: 'network_unreachable', code: 'ROUTER_NETWORK_UNREACHABLE', message: 'The router is not reachable through the host WireGuard network.' };
+    }
+    if (code === 'ECONNREFUSED') return { category: 'connection_refused', code: 'ROUTER_CONNECTION_REFUSED', message: 'The router refused the management API connection.' };
+    if (/authentication|login failed|cannot log in|not authorized|invalid user|bad password|credential rejected/i.test(message)) {
+        return { category: 'authentication_failure', code: 'ROUTER_API_AUTHENTICATION_FAILED', message: 'RouterOS rejected the stored management credentials.' };
+    }
+    if (code === 'HB-ROS-MALFORMED-RESPONSE') return { category: 'invalid_response', code: 'ROUTER_API_INVALID_RESPONSE', message: 'RouterOS returned incomplete or invalid status data.' };
+    return { category: 'router_unavailable', code: 'ROUTER_API_UNAVAILABLE', message: 'RouterOS management API is unavailable.' };
+}
+
+async function collectRouterOsStatus(payload, dependencies = {}) {
+    const request = validateRouterStatusRequest(payload);
+    const descriptors = (dependencies.readManagedDescriptors || readManagedDescriptors)(dependencies.peersDir || PEERS_DIR);
+    const peer = descriptors.find(item => item.routerId === request.routerId);
+    if (!peer || peer.ip !== request.wireguardIp || peer.publicKey !== request.publicKey) {
+        return routerStatusFailure(request, 'wireguard_peer_not_ready', 'ROUTER_WIREGUARD_IDENTITY_MISMATCH', 'The host has no managed WireGuard peer matching this router record.');
+    }
+    const allowedIps = await (dependencies.liveAllowedIps || liveAllowedIps)();
+    if (!(allowedIps.get(peer.publicKey) || []).includes(`${peer.ip}/32`)) {
+        return routerStatusFailure(request, 'wireguard_peer_not_ready', 'ROUTER_WIREGUARD_PEER_NOT_ACTIVE', 'The router WireGuard peer is not present with its assigned tunnel address on the live host interface.');
+    }
+
+    let RouterOSAPI = dependencies.RouterOSAPI;
+    if (!RouterOSAPI) {
+        try { RouterOSAPI = require('node-routeros').RouterOSAPI; }
+        catch (_) { throw Object.assign(new Error('RouterOS API client is unavailable on the host agent'), { code: 'ROUTER_API_CLIENT_UNAVAILABLE' }); }
+    }
+    const connection = new RouterOSAPI({ host: peer.ip, user: request.username, password: request.password, port: request.port, timeout: 6 });
+    let timeout;
+    try {
+        const check = (async () => {
+            await connection.connect();
+            const [identityRows, resourceRows, sessionRows, interfaceRows] = await Promise.all([
+                connection.write('/system/identity/print'), connection.write('/system/resource/print'),
+                connection.write('/ip/hotspot/active/print'), connection.write('/interface/print')
+            ]);
+            const identity = identityRows?.[0]; const resource = resourceRows?.[0];
+            const totalMemory = Number.parseInt(resource?.['total-memory'], 10);
+            const freeMemory = Number.parseInt(resource?.['free-memory'], 10);
+            if (!identity?.name || !resource?.version || !Array.isArray(sessionRows) || !Array.isArray(interfaceRows) ||
+                !Number.isFinite(totalMemory) || totalMemory <= 0 || !Number.isFinite(freeMemory) || freeMemory < 0) {
+                throw Object.assign(new Error('RouterOS telemetry response is incomplete'), { code: 'HB-ROS-MALFORMED-RESPONSE' });
+            }
+            return { requestId: request.requestId, routerId: request.routerId, managementReachable: true,
+                identity: identity.name, isOnline: true, uptime: resource.uptime || null, version: resource.version,
+                cpu: Number.isFinite(Number(resource['cpu-load'])) ? Number(resource['cpu-load']) : null,
+                memory: Math.round(((totalMemory - freeMemory) / totalMemory) * 100),
+                activeUsers: sessionRows.length, interfaces: interfaceRows.filter(item => String(item.disabled).toLowerCase() !== 'true').length,
+                totalInterfaces: interfaceRows.length, platform: resource.platform || null,
+                boardName: resource['board-name'] || null, lastChecked: new Date().toISOString() };
+        })();
+        const deadline = new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(Object.assign(new Error('RouterOS API request timed out'), { code: 'HB-ROS-TIMEOUT' })), 8000);
+            if (timeout.unref) timeout.unref();
+        });
+        return await Promise.race([check, deadline]).catch(error => {
+            const failure = classifyRouterOsFailure(error);
+            return routerStatusFailure(request, failure.category, failure.code, failure.message);
+        });
+    } finally {
+        if (timeout) clearTimeout(timeout);
+        try { if (connection && typeof connection.close === 'function') connection.close(); } catch (_) { /* socket already closed */ }
+    }
+}
+
+async function performRouterOsStatus(payload, dependencies = {}) {
+    const request = validateRouterStatusRequest(payload);
+    // The request fingerprint is HMACed, never logged or persisted. It lets a
+    // duplicated in-flight delivery share one read-only API check.
+    const fingerprint = crypto.createHmac('sha256', HMAC_SECRET).update(JSON.stringify(request)).digest('hex');
+    const existing = routerStatusInFlight.get(request.requestId);
+    if (existing) {
+        if (existing.fingerprint !== fingerprint) throw Object.assign(new Error('requestId was reused for a different router status request'), { statusCode: 409, code: 'ROUTER_STATUS_REQUEST_ID_CONFLICT' });
+        return existing.promise;
+    }
+    const promise = collectRouterOsStatus(request, dependencies);
+    routerStatusInFlight.set(request.requestId, { fingerprint, promise });
+    try { return await promise; }
+    finally { if (routerStatusInFlight.get(request.requestId)?.promise === promise) routerStatusInFlight.delete(request.requestId); }
+}
+
 function assertPeersApplied(peers, actual) {
     for (const peer of peers) {
         const ips = actual.get(peer.publicKey) || [];
@@ -589,7 +700,7 @@ function writeApplyMarker(peersDir = PEERS_DIR) {
         () => fs.renameSync(temp, marker), marker);
 }
 
-async function perform(operation, payload) {
+async function perform(operation, payload, dependencies = {}) {
     switch (operation) {
     case 'health': {
         const running = (await run('/usr/bin/ip', ['link', 'show', INTERFACE]).then(() => true).catch(() => false));
@@ -700,6 +811,13 @@ async function perform(operation, payload) {
         const status = await perform('interface-status', {});
         return { updatedAt: status.updatedAt, handshakes: status.peerHandshakes || {}, activePeers: status.activePeers || 0 };
     }
+    case 'routeros-status': {
+        const status = await performRouterOsStatus(payload, dependencies);
+        process.stdout.write(`${JSON.stringify({ event: 'routeros_live_status_completed', request_id: status.requestId,
+            router_id: status.routerId, management_reachable: status.managementReachable,
+            error_id: status.errorId || null, error_code: status.errorCode || null, category: status.errorCategory || 'success' })}\n`);
+        return status;
+    }
     default: throw Object.assign(new Error('Unsupported host-agent operation'), { statusCode: 404, code: 'WG_AGENT_OPERATION_UNKNOWN' });
     }
 }
@@ -777,4 +895,6 @@ if (require.main === module) start();
 module.exports = { createHandler, perform, verifyDescriptor, writeAndApplyPeer, writeAndApplyPeers, syncPeerDescriptors,
     applyPeerDescriptor, validatePeerAllocations, parseAllowedIpOutput, parseConfigPeerAllocations,
     parseInterfaceAddressOutput, readManagedDescriptors, isValidKey, isValidIpv4, ipInNetwork,
-    timingSafeEqualHex, writeApplyMarker, filesystemDiagnostic, DEFAULT_BIND, BIND, NETWORK_CIDR, NETWORK, RESERVED_CIDRS, start };
+    timingSafeEqualHex, writeApplyMarker, filesystemDiagnostic, validateRouterStatusRequest,
+    collectRouterOsStatus, performRouterOsStatus, classifyRouterOsFailure,
+    DEFAULT_BIND, BIND, NETWORK_CIDR, NETWORK, RESERVED_CIDRS, start };
