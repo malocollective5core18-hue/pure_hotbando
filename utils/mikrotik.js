@@ -1336,7 +1336,11 @@ class MikrotikService {
                 return unavailable('ROUTER_API_CREDENTIALS_UNAVAILABLE', 'credentials_missing', 'The stored RouterOS credentials could not be decrypted.');
             }
             if (typeof router.user !== 'string' || !router.user || typeof password !== 'string' || !password) {
-                return unavailable('ROUTER_API_CREDENTIALS_MISSING', 'credentials_missing', 'Router management credentials are not configured.');
+                return unavailable(
+                    'ROUTER_API_CREDENTIALS_MISSING',
+                    'credentials_missing',
+                    'RouterOS API username/password are missing from this router record. Zero-touch credentials in router_credentials are HotBando polling tokens, not RouterOS login credentials. Configure a dedicated RouterOS API credential for this router.'
+                );
             }
 
             const response = await hostAgent.request('routeros-status', {

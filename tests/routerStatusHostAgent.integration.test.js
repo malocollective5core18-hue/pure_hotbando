@@ -136,6 +136,25 @@ describe('admin live RouterOS status over the authenticated host-agent HTTPS cha
         expect(apiConnections).toBe(0);
     });
 
+    test('explains missing RouterOS login fields without confusing HotBando poll tokens or contacting the agent', async () => {
+        db.execute.mockResolvedValueOnce([[{
+            router_id: routerId, user: 'admin', password: '',
+            port: 8728, wireguard_ip: wireguardIp, wireguard_public_key: publicKey
+        }], []]);
+
+        const response = await request(app).get(`/api/routers/${routerId}/status`).set('x-test-admin', 'yes');
+
+        expect(response.status).toBe(503);
+        expect(response.body).toMatchObject({
+            success: false,
+            code: 'ROUTER_API_CREDENTIALS_MISSING',
+            category: 'credentials_missing'
+        });
+        expect(response.body.status.error).toMatch(/RouterOS API username\/password are missing from this router record/);
+        expect(response.body.status.error).toMatch(/router_credentials are HotBando polling tokens, not RouterOS login credentials/);
+        expect(apiConnections).toBe(0);
+    });
+
     test('returns a router timeout distinctly from a host-agent connection failure', async () => {
         apiFailure = { code: 'ETIMEDOUT' };
         const routerTimeout = await request(app).get(`/api/routers/${routerId}/status`).set('x-test-admin', 'yes');
